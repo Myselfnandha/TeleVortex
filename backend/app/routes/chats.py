@@ -9,7 +9,7 @@ import logging
 import tempfile
 from datetime import datetime
 from pathlib import Path
-from typing import List, Optional, Union, Any, Dict, NoReturn
+from typing import List, Optional, Union, Any, Dict, NoReturn, Tuple
 from pydantic import BaseModel, Field
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Request, UploadFile
 from fastapi.responses import FileResponse, Response
@@ -812,6 +812,10 @@ class ReconcileChatRequest(BaseModel):
     fetch_all: bool = True
 
 
+class HydrateMessagesRequest(BaseModel):
+    message_ids: List[int] = Field(..., min_length=1, max_length=50)
+
+
 class EditMessageRequest(BaseModel):
     text: str
 
@@ -880,6 +884,8 @@ async def _resolve_chat_client(request: Optional[Request] = None, account_id: Op
 
 
 async def _require_authorized_chat_client(request: Request, account_id: Optional[str] = None):
+    if account_id is not None and str(account_id).strip() not in ("", "default"):
+        await _authorize_account_param(request, account_id)
     client = await _resolve_chat_client(request, account_id=account_id)
     if not await client.is_user_authorized():
         raise HTTPException(status_code=401, detail="Telegram account not authorized.")
@@ -1233,6 +1239,30 @@ def _is_valid_message_obj(msg: Any) -> bool:
     return bool(msg is not None and type(msg).__name__ != "MessageEmpty" and isinstance(getattr(msg, "id", None), int))
 
 
+async def _verify_messages_by_ids(
+    client: Any,
+    entity: Any,
+    target_ids: List[int],
+    *,
+    max_batch: int = 200,
+) -> Tuple[List[Any], List[int]]:
+    """Retrieves exact messages by ID without emitting false tombstones on partial RPC replies."""
+    clean_ids = sorted({int(mid) for mid in target_ids if isinstance(mid, int) and mid > 0})[:max_batch]
+    if not clean_ids or not _supports_ids_lookup(client):
+        return [], []
+    probe_res = await client.get_messages(entity, ids=clean_ids)
+    if not isinstance(probe_res, list) or len(probe_res) != len(clean_ids):
+        return [], []
+    found_msgs: List[Any] = []
+    missing_ids: List[int] = []
+    for pid, item in zip(clean_ids, probe_res):
+        if _is_valid_message_obj(item):
+            found_msgs.append(item)
+        else:
+            missing_ids.append(pid)
+    return found_msgs, missing_ids
+
+
 @router.post("/chats/{chat_id}/reconcile")
 async def reconcile_chat_state(
     chat_id: str,
@@ -1299,14 +1329,9 @@ async def reconcile_chat_state(
         ids_to_probe = sorted(set(candidate_deleted) | set(older_known_to_verify[-100:]))
         if ids_to_probe and supports_ids:
             try:
-                probe_res = await client.get_messages(entity, ids=ids_to_probe[:200])
-                if isinstance(probe_res, list) and len(probe_res) == len(ids_to_probe[:200]):
-                    for pid, item in zip(ids_to_probe[:200], probe_res):
-                        if _is_valid_message_obj(item):
-                            extra_verified_msgs.append(item)
-                        else:
-                            deleted_ids.append(pid)
-                # On length mismatch/None, emit ZERO false tombstones
+                extra_verified_msgs, deleted_ids = await _verify_messages_by_ids(
+                    client, entity, ids_to_probe, max_batch=200
+                )
             except Exception as probe_err:
                 logger.debug(f"Exact IDs verification failed (preserving without false tombstones): {probe_err}")
                 deleted_ids = []
@@ -1358,6 +1383,47 @@ async def reconcile_chat_state(
         }
     except Exception as e:
         _raise_chat_telegram_error(e, "reconciling chat state", str(chat_id))
+
+
+@router.post("/chats/{chat_id}/messages/hydrate")
+async def hydrate_chat_messages(
+    chat_id: str,
+    payload: HydrateMessagesRequest,
+    request: Request,
+    account_id: Optional[str] = Query(None),
+):
+    """Retrieves exact, untruncated message bodies for bounded legacy truncated IDs."""
+    client = await _require_authorized_chat_client(request, account_id=account_id)
+    try:
+        resolved, tenant_uid, acct_str = await _resolve_chat_target(client, chat_id, request=request)
+        entity = _effective_peer_arg(resolved, _parse_peer_id(chat_id))
+        canon_cid = resolved.canonical_peer_id
+        is_channel = resolved.peer_type == "channel"
+
+        clean_ids = sorted({int(mid) for mid in payload.message_ids if isinstance(mid, int) and mid > 0})[:50]
+        if not clean_ids:
+            raise ValueError("At least one positive message ID is required for hydration.")
+
+        found_msgs, deleted_ids = await _verify_messages_by_ids(client, entity, clean_ids, max_batch=50)
+        reply_lookup = await _build_reply_lookup(client, entity, found_msgs)
+        hydrated = [_serialize_message(m, canon_cid, reply_lookup) for m in found_msgs]
+
+        valid_ids = [int(m.id) for m in found_msgs if int(m.id) > 0]
+        if valid_ids:
+            await sync_journal.index_messages_batch(
+                [(tenant_uid, acct_str, mid, canon_cid, is_channel) for mid in valid_ids]
+            )
+
+        return {
+            "version": PROTOCOL_VERSION,
+            "chat_id": str(chat_id),
+            "canonical_peer_id": canon_cid,
+            "account_id": acct_str,
+            "messages": hydrated,
+            "deleted_ids": deleted_ids,
+        }
+    except Exception as e:
+        _raise_chat_telegram_error(e, "hydrating incomplete messages", str(chat_id))
 
 
 @router.get("/sync/replay")

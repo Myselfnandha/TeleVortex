@@ -92,6 +92,7 @@ export interface ChatMessage {
   buttons?: ChatMessageButton[][];
   client_nonce?: string;
   delivery_state?: 'sending' | 'confirmed' | 'failed';
+  text_truncated?: boolean;
 }
 
 export interface ChatSyncMeta {
@@ -115,6 +116,15 @@ export interface ChatReconcileResponse {
   deleted_ids: number[];
   has_more_forward: boolean;
   sync_meta: ChatSyncMeta;
+}
+
+export interface HydrateMessagesResponse {
+  version: number;
+  chat_id: string;
+  canonical_peer_id: string;
+  account_id: string;
+  messages: ChatMessage[];
+  deleted_ids: number[];
 }
 
 export interface ChatInfo {

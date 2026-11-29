@@ -43,7 +43,8 @@ from app.main import app  # noqa: E402
 from app.services.cinema_catalog import CinemaCatalog  # noqa: E402
 from app.services.peer_identity import peer_registry  # noqa: E402
 from app.services.sync_journal import (  # noqa: E402
-    MAX_JOURNAL_TEXT_CHARS,
+    DEFAULT_MAX_JOURNAL_BYTES_PER_SCOPE,
+    MAX_DIALOG_PREVIEW_CHARS,
     SyncJournal,
 )
 from app.services.sync_migration import migrate_cinema_cache  # noqa: E402
@@ -621,8 +622,14 @@ async def test_ws4_account_authorization_request_bounds_and_index_pruning(tmp_pa
     assert idx_cnt <= 25
     assert ev_cnt <= 50
     stored_ev = json.loads(row_p)
-    assert len(stored_ev["message"]["text"]) == MAX_JOURNAL_TEXT_CHARS
-    assert stored_ev["message"]["text_truncated"] is True
+    assert stored_ev["message"]["text"] == long_text
+    assert len(stored_ev["message"]["text"]) == 2000
+    assert "text_truncated" not in stored_ev["message"]
+    dlg_p = sqlite3.connect(str(tmp_path / "ws4_bounds.db")).execute(
+        "SELECT payload_json FROM sync_event_journal WHERE event_name='chats:dialog_delta' ORDER BY seq DESC LIMIT 1"
+    ).fetchone()[0]
+    dlg_ev = json.loads(dlg_p)
+    assert len(dlg_ev["delta"]["last_message"]) == MAX_DIALOG_PREVIEW_CHARS
 
     # 2. Cross-tenant & unauthorized account_id access rejection + request size validation
     from app import socket_handlers as sh
@@ -668,5 +675,182 @@ async def test_ws4_account_authorization_request_bounds_and_index_pruning(tmp_pa
                         json={"window_size": 250},
                     )
                 ).status_code == 422
+                assert (
+                    await http.post(
+                        "/api/chats/-100123/messages/hydrate",
+                        json={"message_ids": list(range(1, 55))},
+                    )
+                ).status_code == 422
+                assert (
+                    await http.post(
+                        "/api/chats/-100123/messages/hydrate?account_id=22222",
+                        json={"message_ids": [1, 2]},
+                    )
+                ).status_code == 403
 
     await coord.stop()
+
+
+@pytest.mark.asyncio
+async def test_rc3_lossless_journal_unicode_captions_byte_budget_and_hydration_api(tmp_path, monkeypatch):
+    """RC3 WS-1/WS-2/WS-4: Verifies lossless 511/512/513/710/4096 + Tamil/Unicode/emoji + caption preservation,
+    byte-budget eviction + cursor_expired advancement, multi-page restart replay, redaction, and /hydrate API."""
+    db_file = tmp_path / "rc3_lossless.db"
+    monkeypatch.setattr(cfg, "DB_PATH", db_file)
+
+    # 1. Pre-existing schema lacking `payload_bytes` migrates seamlessly in `ensure_initialized()`
+    pre = sqlite3.connect(str(db_file))
+    pre.execute(
+        """
+        CREATE TABLE sync_event_journal (
+            seq INTEGER PRIMARY KEY AUTOINCREMENT,
+            event_id TEXT NOT NULL UNIQUE,
+            tenant_id TEXT NOT NULL,
+            account_id TEXT NOT NULL,
+            event_name TEXT NOT NULL,
+            canonical_peer_id TEXT NOT NULL,
+            revision INTEGER NOT NULL,
+            payload_json TEXT NOT NULL,
+            created_at REAL NOT NULL
+        );
+        """
+    )
+    legacy_payload = {"version": 2, "chat_id": "8001", "message": {"id": 1, "text": "legacy"}}
+    pre.execute(
+        "INSERT INTO sync_event_journal VALUES (1, 'leg1', 'default', '7001', 'chat:message_new', '8001', 1, ?, 100.0)",
+        (json.dumps(legacy_payload),),
+    )
+    pre.commit()
+    pre.close()
+
+    journal = SyncJournal(max_events_per_scope=500, ttl_seconds=3600, max_index_per_scope=200)
+    monkeypatch.setattr("app.services.sync_journal.sync_journal", journal)
+    monkeypatch.setattr("app.routes.chats.sync_journal", journal)
+    monkeypatch.setattr("app.services.telegram_sync.sync_journal", journal)
+
+    from tests.test_sync_v2_comprehensive import _FakeTelethonClient
+
+    coord = TelegramSyncCoordinator()
+    client = _FakeTelethonClient(7001)
+    peer = PeerUser(8001)
+    peer_ent = User(id=8001, first_name="Peer8001")
+    client.entities_by_id[8001] = peer_ent
+    client.messages_by_peer[8001] = []
+    coord.attach_to_client(client, tenant_id="default", account_id=7001, trigger_catch_up=False)
+
+    tamil_tail = " தமிழ் உரை சிறப்பு செய்தி 🎬🔥✅🚀"
+    samples = [
+        (10, "A" * 511),
+        (11, "B" * 512),
+        (12, "C" * 513),
+        (13, ("D" * 670) + tamil_tail),
+        (14, ("E" * 4060) + tamil_tail[:36]),  # 4096 chars total with Tamil/emoji
+    ]
+    with patch("app.socket_handlers.emit_scoped_event", AsyncMock()), \
+         patch("app.services.cinema_catalog.cinema_catalog.process_incoming_video_message", AsyncMock()):
+        for mid, txt in samples:
+            m = _mk_msg(mid, txt, out=False, peer=peer, video=(mid == 13))
+            client.messages_by_peer[8001].append(m)
+            await client.emit(events.NewMessage, SimpleNamespace(message=m, chat=peer_ent))
+
+        # Long edited caption (1200 chars + Tamil/emoji)
+        edited_13_text = ("CAPTION_EDITED_" + tamil_tail + "_") * 30
+        edited_13 = _mk_msg(13, edited_13_text, out=False, peer=peer, edited=True, video=True)
+        client.messages_by_peer[8001][3] = edited_13
+        await client.emit(events.MessageEdited, SimpleNamespace(message=edited_13, chat=peer_ent))
+
+    # Multi-page replay AFTER simulated backend restart (`SyncJournal` re-instantiated cleanly!)
+    restarted_journal = SyncJournal(max_events_per_scope=500, ttl_seconds=3600, max_index_per_scope=200)
+    replayed_events = []
+    cursor = 1  # past legacy seq 1 (expired on first prune or read forward)
+    while True:
+        batch = await restarted_journal.replay_since(tenant_id="default", account_id="7001", since_seq=cursor, limit=2)
+        replayed_events.extend(batch["events"])
+        if not batch["has_more"]:
+            break
+        cursor = batch["next_seq"]
+
+    by_ev_id = {e["event_id"]: e for e in replayed_events}
+    for mid, txt in samples:
+        ev = by_ev_id[f"msg_new:default:7001:8001:{mid}"]
+        assert ev["message"]["text"] == txt
+        assert "text_truncated" not in ev["message"]
+        if mid == 13:
+            assert ev["message"]["media"] is not None
+            assert ev["message"]["media"]["file_name"] == "clip_13.mp4"
+
+    edit_ev = next(e for e in replayed_events if e["event_name"] == "chat:message_edited" and e["message"]["id"] == 13)
+    assert edit_ev["message"]["text"] == edited_13_text
+    assert "text_truncated" not in edit_ev["message"]
+
+    # Check deletion redaction updates full text to [deleted] cleanly
+    with patch("app.socket_handlers.emit_scoped_event", AsyncMock()), \
+         patch("app.services.cinema_catalog.cinema_catalog.remove_deleted_video", AsyncMock()):
+        await client.emit(events.MessageDeleted, SimpleNamespace(deleted_ids=[14], chat_id=None, peer=None))
+
+    c_chk = sqlite3.connect(str(db_file))
+    row14 = json.loads(
+        c_chk.execute(
+            "SELECT payload_json FROM sync_event_journal WHERE event_id='msg_new:default:7001:8001:14'"
+        ).fetchone()[0]
+    )
+    assert row14["message"]["text"] == "[deleted]"
+    assert row14["message"].get("deleted") is True
+    c_chk.close()
+
+    # Exact-ID hydration API check (returns complete 4096-char text & safe deleted_ids, rejects cross-tenant)
+    async def mock_get_messages_ids(entity, limit=35, offset_id=0, min_id=0, max_id=0, reverse=False, ids=None, **_):
+        if ids is not None:
+            pool = {m.id: m for m in client.messages_by_peer[8001]}
+            return [pool.get(i) for i in ids]
+        return []
+
+    client.get_messages = mock_get_messages_ids
+    with patch("app.auth.is_authenticated", return_value=True), \
+         patch("app.routes.chats._resolve_chat_client", AsyncMock(return_value=client)):
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as http:
+            r_hyd = await http.post("/api/chats/8001/messages/hydrate", json={"message_ids": [13, 14, 9999]})
+            assert r_hyd.status_code == 200
+            h_data = r_hyd.json()
+            assert h_data["canonical_peer_id"] == "8001"
+            h_by_id = {m["id"]: m for m in h_data["messages"]}
+            assert h_by_id[13]["text"] == edited_13_text
+            assert h_by_id[14]["text"] == samples[4][1]
+            assert 9999 in h_data["deleted_ids"]
+            assert 13 not in h_data["deleted_ids"]
+
+    await coord.stop()
+
+    # 2. Byte-budget eviction & replay cursor expiration check
+    budget_db = tmp_path / "rc3_budget.db"
+    monkeypatch.setattr(cfg, "DB_PATH", budget_db)
+    budget_journal = SyncJournal(max_events_per_scope=100, ttl_seconds=3600, max_bytes_per_scope=3200)
+    seqs = []
+    for i in range(1, 7):
+        res = await budget_journal.record_event(
+            tenant_id="t_budget",
+            account_id="9001",
+            event_name="chat:message_new",
+            canonical_peer_id="8001",
+            payload={"chat_id": "8001", "message": {"id": i, "text": f"M{i}_" + ("Z" * 1000)}},
+            revision=i,
+            event_id=f"b_{i}",
+        )
+        seqs.append(res["seq"])
+
+    b_conn = sqlite3.connect(str(budget_db))
+    row_sum = b_conn.execute(
+        "SELECT COUNT(*), COALESCE(SUM(payload_bytes), 0) FROM sync_event_journal WHERE tenant_id='t_budget' AND account_id='9001'"
+    ).fetchone()
+    b_conn.close()
+    assert row_sum[1] <= 3200
+    assert row_sum[0] < 6
+
+    expired_rep = await budget_journal.replay_since(tenant_id="t_budget", account_id="9001", since_seq=0, limit=50)
+    assert expired_rep["reconcile_required"] is True
+    assert expired_rep["reason"] == "cursor_expired"
+    valid_rep = await budget_journal.replay_since(
+        tenant_id="t_budget", account_id="9001", since_seq=expired_rep["purged_before_seq"], limit=50
+    )
+    assert valid_rep["reconcile_required"] is False
+    assert len(valid_rep["events"]) == row_sum[0]

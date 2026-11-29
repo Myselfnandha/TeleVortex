@@ -475,6 +475,20 @@ class MultiTenantTelegramManager:
                             await dc.disconnect()
                     except Exception:
                         pass
+                try:
+                    from app.socket_handlers import emit_scoped_event
+                    await emit_scoped_event(
+                        "sync:account_changed",
+                        {
+                            "version": 2,
+                            "tenant_id": str(principal.user_id),
+                            "account_id": str(account_id),
+                            "reason": "account_replaced",
+                        },
+                        user_id=str(principal.user_id),
+                    )
+                except Exception:
+                    pass
                 await audit_repo.log_event(
                     event_type="telegram.primary_swapped",
                     user_id=principal.user_id,

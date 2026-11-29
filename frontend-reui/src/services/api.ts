@@ -8,6 +8,7 @@ import type {
   ChatItem,
   ChatMessagesResponse,
   ChatReconcileResponse,
+  HydrateMessagesResponse,
   CinemaVideo,
   ContinueWatchingItem,
   SnifferFeedItem,
@@ -21,15 +22,20 @@ export class ApiRequestError extends Error {
   method: string;
   endpoint: string;
   detail: string;
+  retryAfter?: number;
   timestamp: string;
 
-  constructor(message: string, opts: { status: number; method: string; endpoint: string; detail?: string }) {
+  constructor(
+    message: string,
+    opts: { status: number; method: string; endpoint: string; detail?: string; retryAfter?: number }
+  ) {
     super(message);
     this.name = 'ApiRequestError';
     this.status = opts.status;
     this.method = opts.method;
     this.endpoint = opts.endpoint;
     this.detail = opts.detail || message;
+    this.retryAfter = opts.retryAfter;
     this.timestamp = new Date().toISOString();
   }
 }
@@ -62,6 +68,7 @@ export function toContextualError(
 class ApiService {
   private authErrorListeners = new Set<() => void>();
   private tokenChangeListeners = new Set<(token: string) => void>();
+  private accountResetListeners = new Set<(reason: string) => void>();
 
   constructor() {
     this.scrubLegacyInsecureTokens();
@@ -75,6 +82,15 @@ class ApiService {
   public onTokenChange(fn: (token: string) => void) {
     this.tokenChangeListeners.add(fn);
     return () => this.tokenChangeListeners.delete(fn);
+  }
+
+  public onAccountReset(fn: (reason: string) => void) {
+    this.accountResetListeners.add(fn);
+    return () => this.accountResetListeners.delete(fn);
+  }
+
+  private notifyAccountReset(reason: string) {
+    this.accountResetListeners.forEach((fn) => fn(reason));
   }
 
   private scrubLegacyInsecureTokens() {
@@ -146,6 +162,9 @@ class ApiService {
         },
       });
     } catch (networkErr: any) {
+      if (networkErr?.name === 'AbortError') {
+        throw networkErr;
+      }
       throw new ApiRequestError(
         networkErr?.message || `Network failure connecting to ${endpoint}`,
         { status: 0, method, endpoint, detail: networkErr?.message || 'Unable to reach backend server.' }
@@ -158,8 +177,16 @@ class ApiService {
 
     if (!res.ok) {
       let errorMsg = `HTTP Error ${res.status}`;
+      const rawRetry = res.headers?.get?.('Retry-After');
+      let retryAfter = rawRetry ? Number(rawRetry) : undefined;
+      if (retryAfter !== undefined && (!Number.isFinite(retryAfter) || retryAfter <= 0)) {
+        retryAfter = undefined;
+      }
       try {
         const errorData = await res.json();
+        if (typeof errorData.retry_after === 'number' && errorData.retry_after > 0) {
+          retryAfter = errorData.retry_after;
+        }
         if (Array.isArray(errorData.detail)) {
           errorMsg = errorData.detail
             .map((d: any) => {
@@ -180,6 +207,7 @@ class ApiService {
         method,
         endpoint,
         detail: errorMsg,
+        retryAfter,
       });
     }
 
@@ -250,6 +278,7 @@ class ApiService {
   }
 
   async logout(): Promise<{ success: boolean }> {
+    this.notifyAccountReset('logout');
     return this.request('/api/auth/logout', { method: 'POST' });
   }
 
@@ -417,6 +446,26 @@ class ApiService {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload),
+      }
+    );
+  }
+
+  async hydrateChatMessages(
+    chatId: string | number,
+    messageIds: number[],
+    options?: { accountId?: string; signal?: AbortSignal }
+  ): Promise<HydrateMessagesResponse> {
+    const acctQuery =
+      options?.accountId && options.accountId !== 'default'
+        ? `?account_id=${encodeURIComponent(options.accountId)}`
+        : '';
+    return this.request<HydrateMessagesResponse>(
+      `/api/chats/${encodeURIComponent(chatId)}/messages/hydrate${acctQuery}`,
+      {
+        method: 'POST',
+        signal: options?.signal,
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ message_ids: messageIds }),
       }
     );
   }
@@ -904,6 +953,7 @@ class ApiService {
   }
 
   async v3Logout(): Promise<void> {
+    this.notifyAccountReset('v3_logout');
     try {
       await this.request('/api/v3/auth/logout', { method: 'POST' });
     } finally {

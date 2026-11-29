@@ -32,6 +32,7 @@ class SocketService {
   private syncRecoveryStartedListeners = new Set<Listener<any>>();
   private syncHealthChangedListeners = new Set<Listener<any>>();
   private syncReconcileRequiredListeners = new Set<Listener<any>>();
+  private syncAccountChangedListeners = new Set<Listener<any>>();
   private continueWatchingListeners = new Set<Listener<any>>();
   private floodWaitListeners = new Set<Listener<{ active: boolean; seconds: number; message?: string }>>();
   private networkStatusListeners = new Set<Listener<{ online: boolean; reason?: string; ip?: string }>>();
@@ -98,10 +99,39 @@ class SocketService {
       }
     });
 
-    this.socket.on('sync:hello', (hello: any) => {
-      if (hello?.account_id && String(hello.account_id) !== 'default') {
-        this.activeAccountId = String(hello.account_id);
+    const handleAccountSignal = (nextAccountId?: any, explicitChanged = false, reason = 'account_changed') => {
+      const nextStr =
+        nextAccountId !== undefined && nextAccountId !== null && String(nextAccountId).trim() !== ''
+          ? String(nextAccountId).trim()
+          : '';
+      const concreteSwap =
+        Boolean(nextStr) &&
+        nextStr !== 'default' &&
+        this.activeAccountId !== 'default' &&
+        this.activeAccountId !== nextStr;
+      if (concreteSwap || explicitChanged) {
+        this.lastAppliedSeq = 0;
+        this.replayCursor = 0;
+        this.replayHighLiveSeq = 0;
+        this.isReplaying = false;
+        this.seenEventIds.clear();
+        this.activeAccountId = reason === 'account_cleared' ? 'default' : nextStr || 'default';
+        this.syncAccountChangedListeners.forEach((fn) =>
+          fn({ account_id: this.activeAccountId, reason })
+        );
+        return;
       }
+      if (nextStr && nextStr !== 'default') {
+        this.activeAccountId = nextStr;
+      }
+    };
+
+    this.socket.on('sync:hello', (hello: any) => {
+      handleAccountSignal(hello?.account_id, false, 'sync_hello');
+    });
+
+    this.socket.on('sync:account_changed', (data: any) => {
+      handleAccountSignal(data?.account_id, true, String(data?.reason || 'account_changed'));
     });
 
     this.socket.on('disconnect', () => {
@@ -154,7 +184,7 @@ class SocketService {
         }
       }
       if (data && data.account_id) {
-        this.activeAccountId = String(data.account_id);
+        handleAccountSignal(data.account_id, false, 'event_account_swap');
       }
     };
 
@@ -193,22 +223,22 @@ class SocketService {
     this.socket.on('chats:dialog_delta', (data: any) => dispatchSyncEvent('chats:dialog_delta', data));
 
     this.socket.on('sync:recovery_started', (data: any) => {
-      if (data?.account_id) this.activeAccountId = String(data.account_id);
+      handleAccountSignal(data?.account_id, false, 'recovery_started');
       this.syncRecoveryStartedListeners.forEach((fn) => fn(data));
     });
 
     this.socket.on('sync:health_changed', (data: any) => {
-      if (data?.account_id) this.activeAccountId = String(data.account_id);
+      handleAccountSignal(data?.account_id, false, 'health_changed');
       this.syncHealthChangedListeners.forEach((fn) => fn(data));
     });
 
     this.socket.on('sync:recovery_completed', (data: any) => {
-      if (data?.account_id) this.activeAccountId = String(data.account_id);
+      handleAccountSignal(data?.account_id, false, 'recovery_completed');
       this.syncRecoveryListeners.forEach((fn) => fn(data));
     });
 
     this.socket.on('sync:replay_batch', (batch: any) => {
-      if (batch?.account_id) this.activeAccountId = String(batch.account_id);
+      handleAccountSignal(batch?.account_id, false, 'replay_batch');
       if (batch?.reconcile_required) {
         this.isReplaying = false;
         this.syncReconcileRequiredListeners.forEach((fn) => fn(batch));
@@ -357,6 +387,11 @@ class SocketService {
   onSyncReconcileRequired(fn: Listener<any>): () => void {
     this.syncReconcileRequiredListeners.add(fn);
     return () => this.syncReconcileRequiredListeners.delete(fn);
+  }
+
+  onSyncAccountChanged(fn: Listener<any>): () => void {
+    this.syncAccountChangedListeners.add(fn);
+    return () => this.syncAccountChangedListeners.delete(fn);
   }
 
   emitSyncResume(sinceSeq?: number) {

@@ -28,6 +28,8 @@ export interface ThreadSyncState {
   optimisticByNonce: Map<string, ChatMessage>;
   orderedMessages: ChatMessage[];
   deletedIds: Set<number>;
+  incompleteIds: Set<number>;
+  msgRevisions: Map<number, number>;
   highestObservedId: number;
   reconciledBoundaryId: number;
   nextCursor: number;
@@ -70,6 +72,8 @@ function createEmptyThread(scopeKey: string, accountId: string, canonicalPeerId:
     optimisticByNonce: new Map(),
     orderedMessages: [],
     deletedIds: new Set(),
+    incompleteIds: new Set(),
+    msgRevisions: new Map(),
     highestObservedId: 0,
     reconciledBoundaryId: 0,
     nextCursor: 0,
@@ -134,6 +138,10 @@ class ChatSyncStore {
   private pollAttempt = 0;
   private lastHiddenAt = 0;
   private socketDisconnectedSince = 0;
+  private accountEpoch = 0;
+  private hydrationControllers = new Map<string, AbortController>();
+  private hydrationTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  private hydrationAttempts = new Map<string, number>();
 
   // Exposed counters for observability & performance benchmarks
   public stats = {
@@ -144,6 +152,10 @@ class ChatSyncStore {
     wsDeletesApplied: 0,
     dialogDeltasApplied: 0,
     fallbackPollsExecuted: 0,
+    hydrationCalls: 0,
+    hydratedMessagesApplied: 0,
+    staleHydrationsRejected: 0,
+    canceledHydrations: 0,
   };
 
   subscribe = (fn: () => void): (() => void) => {
@@ -221,6 +233,12 @@ class ChatSyncStore {
       socketService.onSyncReconcileRequired(() => {
         this.syncHealth = 'reconciling';
         void this.reconcileActive('cursor_expired');
+      }),
+      socketService.onSyncAccountChanged((ev) => {
+        this.resetForAccountChange(String(ev?.reason || 'socket_account_changed'));
+      }),
+      api.onAccountReset((reason) => {
+        this.resetForAccountChange(reason);
       })
     );
 
@@ -235,6 +253,12 @@ class ChatSyncStore {
           socketService.emitSyncResume();
           void this.reconcileActive('visibility_restored');
         }
+        if (this.activeScopeKey) {
+          const activeThread = this.threads.get(this.activeScopeKey);
+          if (activeThread && activeThread.incompleteIds.size > 0) {
+            void this.hydrateIncomplete(this.activeScopeKey, 'visibility_restored');
+          }
+        }
         this.evaluatePollingNeed();
       }
     };
@@ -243,6 +267,10 @@ class ChatSyncStore {
       if (this.activeScopeKey) {
         socketService.emitSyncResume();
         void this.reconcileActive('browser_online');
+        const activeThread = this.threads.get(this.activeScopeKey);
+        if (activeThread && activeThread.incompleteIds.size > 0) {
+          void this.hydrateIncomplete(this.activeScopeKey, 'browser_online');
+        }
       }
     };
 
@@ -265,6 +293,7 @@ class ChatSyncStore {
 
   destroy(): void {
     this.stopFallbackPolling();
+    this.cancelAllHydrations();
     for (const u of this.unsubs) {
       try {
         u();
@@ -274,6 +303,44 @@ class ChatSyncStore {
     }
     this.unsubs = [];
     this.started = false;
+  }
+
+  private cancelAllHydrations(): void {
+    for (const timer of this.hydrationTimers.values()) {
+      clearTimeout(timer);
+    }
+    this.hydrationTimers.clear();
+    for (const ctrl of this.hydrationControllers.values()) {
+      if (!ctrl.signal.aborted) {
+        ctrl.abort();
+        this.stats.canceledHydrations += 1;
+      }
+    }
+    this.hydrationControllers.clear();
+    this.hydrationAttempts.clear();
+  }
+
+  resetForAccountChange(_reason: string): void {
+    this.accountEpoch += 1;
+    this.stopFallbackPolling();
+    this.cancelAllHydrations();
+    for (const key of Array.from(this.inFlightRequests.keys())) {
+      if (key.startsWith('hydrate:') || key.startsWith('rec:')) {
+        this.inFlightRequests.delete(key);
+      }
+    }
+    this.threads.clear();
+    this.aliasIndex.clear();
+    this.dialogDeltaWatermarks.clear();
+    this.dialogs = [];
+    this.activeScopeKey = null;
+    this.syncHealth = 'degraded';
+    this.emitChange();
+  }
+
+  getIncompleteIds(scopeKey: string): number[] {
+    const t = this.threads.get(scopeKey);
+    return t ? Array.from(t.incompleteIds).sort((a, b) => a - b) : [];
   }
 
   resolveScopeForChat(chat: Pick<ChatItem, 'id' | 'canonical_peer_id' | 'account_id' | 'aliases' | 'type'>): {
@@ -345,6 +412,9 @@ class ChatSyncStore {
     this.pollAttempt = 0;
     this.evaluatePollingNeed();
     this.emitChange();
+    if (thread.incompleteIds.size > 0) {
+      void this.hydrateIncomplete(scopeKey, 'thread_activated');
+    }
     return scopeKey;
   }
 
@@ -379,28 +449,43 @@ class ChatSyncStore {
     }
   }
 
+  private clampReconciledBoundary(thread: ThreadSyncState, candidate: number): number {
+    if (thread.incompleteIds.size === 0) return candidate;
+    const minIncomplete = Math.min(...thread.incompleteIds);
+    return Math.min(candidate, Math.max(0, minIncomplete - 1));
+  }
+
   private applySyncMeta(thread: ThreadSyncState, meta?: ChatSyncMeta): void {
     if (!meta) return;
     if (typeof meta.highest_observed_id === 'number') {
       thread.highestObservedId = Math.max(thread.highestObservedId, meta.highest_observed_id);
     }
     if (typeof meta.reconciled_boundary_id === 'number') {
-      thread.reconciledBoundaryId = Math.max(thread.reconciledBoundaryId, meta.reconciled_boundary_id);
+      const bounded = this.clampReconciledBoundary(thread, meta.reconciled_boundary_id);
+      thread.reconciledBoundaryId = Math.max(thread.reconciledBoundaryId, bounded);
     }
     if (typeof meta.next_cursor === 'number' && meta.next_cursor > 0) {
       thread.nextCursor = Math.max(thread.nextCursor, meta.next_cursor);
     }
     if (typeof meta.has_more_forward === 'boolean') {
-      thread.hasMoreForward = meta.has_more_forward;
+      thread.hasMoreForward = thread.incompleteIds.size > 0 ? true : meta.has_more_forward;
+    } else if (thread.incompleteIds.size > 0) {
+      thread.hasMoreForward = true;
     }
     if (typeof meta.revision === 'number') {
       thread.lastRevision = Math.max(thread.lastRevision, meta.revision);
     }
   }
 
-  private upsertSingleMessage(thread: ThreadSyncState, incoming: ChatMessage, _source: 'http' | 'ws' | 'edit'): boolean {
+  private upsertSingleMessage(
+    thread: ThreadSyncState,
+    incoming: ChatMessage,
+    source: 'http' | 'ws' | 'edit' | 'hydrate',
+    evRev?: number
+  ): boolean {
     if (!incoming || typeof incoming.id !== 'number' || incoming.id <= 0) return false;
     if (thread.deletedIds.has(incoming.id)) {
+      thread.incompleteIds.delete(incoming.id);
       return false;
     }
 
@@ -417,15 +502,22 @@ class ChatSyncStore {
     }
 
     const prev = thread.messagesById.get(incoming.id);
+    const prevRev = thread.msgRevisions.get(incoming.id) || 0;
+    const prevEditMs = parseEditDateMs(prev?.edit_date);
+    const inEditMs = parseEditDateMs(incoming.edit_date);
+    const incomingTruncated = Boolean(incoming.text_truncated);
+
     if (prev) {
-      const prevEditMs = parseEditDateMs(prev.edit_date);
-      const inEditMs = parseEditDateMs(incoming.edit_date);
       const isOlderStaleEdit =
         (prev.edited && !incoming.edited) ||
-        (prevEditMs > 0 && inEditMs > 0 && inEditMs < prevEditMs);
+        (prevEditMs > 0 && inEditMs > 0 && inEditMs < prevEditMs) ||
+        (typeof evRev === 'number' && prevRev > 0 && evRev < prevRev && source !== 'http' && source !== 'hydrate');
 
       if (isOlderStaleEdit) {
         // Never allow an older/unedited arrival or reverse-order edit to overwrite a newer edit
+        if (!prev.text_truncated) {
+          thread.incompleteIds.delete(incoming.id);
+        }
         const preserved: ChatMessage = {
           ...prev,
           delivery_state: 'confirmed',
@@ -433,6 +525,18 @@ class ChatSyncStore {
         thread.messagesById.set(incoming.id, preserved);
         thread.highestObservedId = Math.max(thread.highestObservedId, incoming.id);
         return false;
+      }
+
+      // Never overwrite a complete locally cached message with a legacy truncated replay of same/older revision
+      if (!prev.text_truncated && incomingTruncated) {
+        const isStrictlyNewer =
+          (!prev.edited && Boolean(incoming.edited)) ||
+          inEditMs > prevEditMs ||
+          (typeof evRev === 'number' && prevRev > 0 && evRev > prevRev);
+        if (!isStrictlyNewer) {
+          thread.incompleteIds.delete(incoming.id);
+          return false;
+        }
       }
     }
 
@@ -444,12 +548,29 @@ class ChatSyncStore {
         }
       : { ...incoming, delivery_state: 'confirmed' };
 
+    if (incomingTruncated) {
+      merged.text_truncated = true;
+      thread.incompleteIds.add(incoming.id);
+      thread.hasMoreForward = true;
+      thread.reconciledBoundaryId = this.clampReconciledBoundary(thread, thread.reconciledBoundaryId);
+    } else {
+      delete merged.text_truncated;
+      thread.incompleteIds.delete(incoming.id);
+    }
+
+    if (typeof evRev === 'number') {
+      thread.msgRevisions.set(incoming.id, Math.max(prevRev, evRev));
+    }
     thread.messagesById.set(incoming.id, merged);
     thread.highestObservedId = Math.max(thread.highestObservedId, incoming.id);
     return true;
   }
 
-  private upsertMessageList(thread: ThreadSyncState, msgs: ChatMessage[], source: 'http' | 'ws' | 'edit'): boolean {
+  private upsertMessageList(
+    thread: ThreadSyncState,
+    msgs: ChatMessage[],
+    source: 'http' | 'ws' | 'edit' | 'hydrate'
+  ): boolean {
     let anyChanged = false;
     for (const m of msgs) {
       if (this.upsertSingleMessage(thread, m, source)) {
@@ -500,7 +621,10 @@ class ChatSyncStore {
       const topId = Math.max(...msgs.map((m) => m.id));
       thread.highestObservedId = Math.max(thread.highestObservedId, topId);
       if (!opts.isOlderPrepend) {
-        thread.reconciledBoundaryId = Math.max(thread.reconciledBoundaryId, topId);
+        thread.reconciledBoundaryId = Math.max(
+          thread.reconciledBoundaryId,
+          this.clampReconciledBoundary(thread, topId)
+        );
       }
     }
 
@@ -574,6 +698,7 @@ class ChatSyncStore {
   removeMessageLocally(scopeKey: string, msgId: number): void {
     this.mutateThread(scopeKey, (t) => {
       t.deletedIds.add(msgId);
+      t.incompleteIds.delete(msgId);
       return t.messagesById.delete(msgId);
     });
   }
@@ -582,7 +707,10 @@ class ChatSyncStore {
     this.mutateThread(scopeKey, (t) => {
       const m = t.messagesById.get(msgId);
       if (!m) return false;
-      t.messagesById.set(msgId, { ...m, text, edited: true });
+      const updated = { ...m, text, edited: true };
+      delete updated.text_truncated;
+      t.incompleteIds.delete(msgId);
+      t.messagesById.set(msgId, updated);
       return true;
     });
   }
@@ -639,9 +767,13 @@ class ChatSyncStore {
         this.upsertMessageList(thread, resp.upserts || [], 'http');
         for (const delId of resp.deleted_ids || []) {
           thread.deletedIds.add(delId);
+          thread.incompleteIds.delete(delId);
           thread.messagesById.delete(delId);
         }
         this.applySyncMeta(thread, resp.sync_meta);
+        if (thread.incompleteIds.size > 0) {
+          void this.hydrateIncomplete(scopeKey, 'post_reconcile_incomplete');
+        }
         thread.lastSyncedAt = Date.now();
         thread.error = null;
         thread.orderedMessages = rebuildOrderedMessages(thread);
@@ -674,6 +806,163 @@ class ChatSyncStore {
     return p;
   }
 
+  private scheduleHydrationRetry(scopeKey: string, explicitDelayMs?: number): void {
+    const existing = this.hydrationTimers.get(scopeKey);
+    if (existing) clearTimeout(existing);
+    const attempt = this.hydrationAttempts.get(scopeKey) || 0;
+    const baseDelay = [1000, 2000, 5000, 10000, 30000][Math.min(attempt, 4)];
+    const delayMs = explicitDelayMs !== undefined ? Math.max(50, Math.min(explicitDelayMs, 60000)) : baseDelay;
+    this.hydrationAttempts.set(scopeKey, Math.min(attempt + 1, 10));
+    const epochAtSchedule = this.accountEpoch;
+    const timer = setTimeout(() => {
+      this.hydrationTimers.delete(scopeKey);
+      if (epochAtSchedule !== this.accountEpoch) return;
+      void this.hydrateIncomplete(scopeKey, 'backoff_retry');
+    }, delayMs);
+    this.hydrationTimers.set(scopeKey, timer);
+  }
+
+  /**
+   * Single-flight bounded exact-ID hydration for legacy truncated journal records.
+   * Zero-cost no-op for lossless journal events (`incompleteIds.size === 0`).
+   */
+  async hydrateIncomplete(scopeKey: string, _reason: string): Promise<void> {
+    const thread = this.threads.get(scopeKey);
+    if (!thread || thread.incompleteIds.size === 0) return;
+
+    const inflightKey = `hydrate:${scopeKey}`;
+    const existing = this.inFlightRequests.get(inflightKey);
+    if (existing) return existing;
+
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+      return;
+    }
+
+    const pendingTimer = this.hydrationTimers.get(scopeKey);
+    if (pendingTimer) {
+      clearTimeout(pendingTimer);
+      this.hydrationTimers.delete(scopeKey);
+    }
+
+    const p = (async () => {
+      const startAccountEpoch = this.accountEpoch;
+      const targetIds = Array.from(thread.incompleteIds)
+        .filter((id) => id > 0 && !thread.deletedIds.has(id))
+        .sort((a, b) => a - b)
+        .slice(0, 50);
+
+      if (targetIds.length === 0) {
+        thread.incompleteIds.clear();
+        return;
+      }
+
+      const startSnap = new Map<number, { rev: number; editMs: number }>();
+      for (const id of targetIds) {
+        startSnap.set(id, {
+          rev: thread.msgRevisions.get(id) || 0,
+          editMs: parseEditDateMs(thread.messagesById.get(id)?.edit_date),
+        });
+      }
+
+      const prevCtrl = this.hydrationControllers.get(scopeKey);
+      if (prevCtrl && !prevCtrl.signal.aborted) {
+        prevCtrl.abort();
+        this.stats.canceledHydrations += 1;
+      }
+      const controller = new AbortController();
+      this.hydrationControllers.set(scopeKey, controller);
+      this.stats.hydrationCalls += 1;
+
+      try {
+        const resp = await api.hydrateChatMessages(thread.canonicalPeerId, targetIds, {
+          accountId: thread.accountId,
+          signal: controller.signal,
+        });
+
+        if (
+          controller.signal.aborted ||
+          startAccountEpoch !== this.accountEpoch ||
+          this.threads.get(scopeKey) !== thread
+        ) {
+          this.stats.staleHydrationsRejected += 1;
+          return;
+        }
+
+        let changed = false;
+        for (const delId of resp.deleted_ids || []) {
+          thread.deletedIds.add(delId);
+          thread.incompleteIds.delete(delId);
+          if (thread.messagesById.delete(delId)) {
+            changed = true;
+          }
+        }
+
+        for (const msg of resp.messages || []) {
+          if (thread.deletedIds.has(msg.id)) {
+            thread.incompleteIds.delete(msg.id);
+            this.stats.staleHydrationsRejected += 1;
+            continue;
+          }
+          const prev = thread.messagesById.get(msg.id);
+          const snap = startSnap.get(msg.id);
+          const curRev = thread.msgRevisions.get(msg.id) || 0;
+          const curEditMs = parseEditDateMs(prev?.edit_date);
+          const hydratedEditMs = parseEditDateMs(msg.edit_date);
+          if (
+            prev &&
+            !prev.text_truncated &&
+            snap &&
+            (curRev > snap.rev || (curEditMs > 0 && curEditMs > hydratedEditMs))
+          ) {
+            thread.incompleteIds.delete(msg.id);
+            this.stats.staleHydrationsRejected += 1;
+            continue;
+          }
+          if (this.upsertSingleMessage(thread, { ...msg, text_truncated: false }, 'hydrate')) {
+            this.stats.hydratedMessagesApplied += 1;
+            changed = true;
+          } else {
+            thread.incompleteIds.delete(msg.id);
+          }
+        }
+
+        if (thread.incompleteIds.size === 0) {
+          this.hydrationAttempts.delete(scopeKey);
+          if (thread.highestObservedId > 0) {
+            thread.reconciledBoundaryId = Math.max(thread.reconciledBoundaryId, thread.highestObservedId);
+          }
+          thread.hasMoreForward = false;
+        } else if ((resp.messages?.length || 0) > 0 || (resp.deleted_ids?.length || 0) > 0) {
+          // Bounded progress towards remaining incomplete IDs (>50) or unreturned items
+          this.scheduleHydrationRetry(scopeKey, 100);
+        } else {
+          this.scheduleHydrationRetry(scopeKey);
+        }
+
+        if (changed || thread.incompleteIds.size === 0) {
+          thread.orderedMessages = rebuildOrderedMessages(thread);
+          this.emitChange();
+        }
+      } catch (err: any) {
+        if (err?.name === 'AbortError' || controller.signal.aborted || startAccountEpoch !== this.accountEpoch) {
+          this.stats.staleHydrationsRejected += 1;
+          return;
+        }
+        const retryAfterSec = typeof err?.retryAfter === 'number' && err.retryAfter > 0 ? err.retryAfter : 0;
+        const explicitMs = retryAfterSec > 0 ? retryAfterSec * 1000 : undefined;
+        this.scheduleHydrationRetry(scopeKey, explicitMs);
+      } finally {
+        if (this.hydrationControllers.get(scopeKey) === controller) {
+          this.hydrationControllers.delete(scopeKey);
+        }
+        this.inFlightRequests.delete(inflightKey);
+      }
+    })();
+
+    this.inFlightRequests.set(inflightKey, p);
+    return p;
+  }
+
   private handleIncomingNewMessage(ev: any): void {
     if (!ev?.message) return;
     const msg: ChatMessage = ev.message;
@@ -685,13 +974,20 @@ class ChatSyncStore {
 
     const prevBoundary = thread.reconciledBoundaryId;
     const prevObserved = thread.highestObservedId;
-    const changed = this.upsertSingleMessage(thread, msg, 'ws');
+    const changed = this.upsertSingleMessage(
+      thread,
+      msg,
+      'ws',
+      typeof ev.rev === 'number' ? ev.rev : undefined
+    );
     if (!changed) return;
 
     this.stats.wsMessagesApplied += 1;
-    // Detect gap if a WS push jumped >10 IDs past reconciledBoundaryId without intermediate catch-up,
-    // OR strictly preserve reconciledBoundaryId behind highestObservedId until reconciled.
-    if (msg.id > prevObserved && prevBoundary > 0 && msg.id - Math.max(prevObserved, prevBoundary) > 1) {
+    // Detect gap if a WS push jumped >1 ID past reconciledBoundaryId or message was truncated in legacy replay
+    if (
+      thread.incompleteIds.size > 0 ||
+      (msg.id > prevObserved && prevBoundary > 0 && msg.id - Math.max(prevObserved, prevBoundary) > 1)
+    ) {
       thread.hasMoreForward = true;
     }
     if (typeof ev.rev === 'number') {
@@ -704,6 +1000,9 @@ class ChatSyncStore {
     this.syncHealth = 'live';
     this.pollAttempt = 0;
     this.emitChange();
+    if (thread.incompleteIds.size > 0) {
+      void this.hydrateIncomplete(scopeKey, 'truncated_new_replay');
+    }
   }
 
   private handleIncomingEditedMessage(ev: any): void {
@@ -716,7 +1015,12 @@ class ChatSyncStore {
 
     const existing = thread.messagesById.get(msg.id);
     if (existing || thread.initialLoaded) {
-      const updated = this.upsertSingleMessage(thread, { ...msg, edited: true }, 'edit');
+      const updated = this.upsertSingleMessage(
+        thread,
+        { ...msg, edited: true },
+        'edit',
+        typeof ev.rev === 'number' ? ev.rev : undefined
+      );
       if (updated) {
         this.stats.wsEditsApplied += 1;
         if (typeof ev.rev === 'number') {
@@ -724,6 +1028,9 @@ class ChatSyncStore {
         }
         thread.orderedMessages = rebuildOrderedMessages(thread);
         this.emitChange();
+        if (thread.incompleteIds.size > 0) {
+          void this.hydrateIncomplete(scopeKey, 'truncated_edit_replay');
+        }
       }
     }
   }
@@ -743,6 +1050,7 @@ class ChatSyncStore {
         let removed = false;
         for (const id of deletedIds) {
           thread.deletedIds.add(id);
+          thread.incompleteIds.delete(id);
           if (thread.messagesById.delete(id)) removed = true;
         }
         if (removed) {
@@ -760,6 +1068,7 @@ class ChatSyncStore {
           // Only private/group threads (non-channel) share account-wide msg IDs
           if (!thread.canonicalPeerId.startsWith('-100') && thread.messagesById.has(id)) {
             thread.deletedIds.add(id);
+            thread.incompleteIds.delete(id);
             thread.messagesById.delete(id);
             this.stats.wsDeletesApplied += 1;
             thread.orderedMessages = rebuildOrderedMessages(thread);
@@ -899,8 +1208,14 @@ class ChatSyncStore {
       } else {
         this.evaluatePollingNeed();
       }
-      if (this.activeScopeKey && wasDisconnected) {
-        void this.reconcileActive('socket_reconnected');
+      if (this.activeScopeKey) {
+        const activeThread = this.threads.get(this.activeScopeKey);
+        if (wasDisconnected) {
+          void this.reconcileActive('socket_reconnected');
+        }
+        if (activeThread && activeThread.incompleteIds.size > 0) {
+          void this.hydrateIncomplete(this.activeScopeKey, 'socket_reconnected');
+        }
       }
       this.emitChange();
     } else {

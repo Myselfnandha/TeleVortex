@@ -1219,8 +1219,25 @@ class TelegramSyncCoordinator:
                 await sess.stop()
                 self._sessions.pop(scope, None)
                 if clear_scope_state:
-                    await sync_journal.clear_account_scope(scope[0], None if scope[1].startswith("pending_") else scope[1])
-                    peer_registry.clear_scope(scope[0], None if scope[1].startswith("pending_") else scope[1])
+                    acct_clean = None if scope[1].startswith("pending_") else scope[1]
+                    await sync_journal.clear_account_scope(scope[0], acct_clean)
+                    peer_registry.clear_scope(scope[0], acct_clean)
+                    try:
+                        from app.socket_handlers import emit_scoped_event
+
+                        await emit_scoped_event(
+                            "sync:account_changed",
+                            {
+                                "version": PROTOCOL_VERSION,
+                                "tenant_id": scope[0],
+                                "account_id": acct_clean or "default",
+                                "reason": "account_cleared",
+                                "sync_health": "disconnected",
+                            },
+                            user_id=_socket_target_user_id(scope[0]),
+                        )
+                    except Exception:
+                        pass
 
     async def on_network_restored(self) -> int:
         """Runs single-flight `catch_up()` + settling verification across active synced accounts."""

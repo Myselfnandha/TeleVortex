@@ -10,6 +10,7 @@ import asyncio
 from contextlib import asynccontextmanager
 import json
 import logging
+import os
 import time
 import uuid
 from typing import Any, AsyncIterator, Dict, Iterable, List, Optional, Set, Tuple
@@ -24,26 +25,29 @@ MAX_JOURNAL_EVENTS_PER_SCOPE = 2000
 JOURNAL_TTL_SECONDS = 3600.0  # 1h hot replay window; stale sessions reconcile via HTTP
 MAX_MSG_INDEX_PER_SCOPE = 50000
 MSG_INDEX_TTL_SECONDS = 7 * 86400.0
-MAX_JOURNAL_TEXT_CHARS = 512
+MAX_DIALOG_PREVIEW_CHARS = 120
+DEFAULT_MAX_JOURNAL_BYTES_PER_SCOPE = int(
+    os.getenv("SYNC_JOURNAL_MAX_BYTES_PER_SCOPE", str(8 * 1024 * 1024))
+)
 
 
 def _redact_payload_for_storage(event_name: str, payload: Dict[str, Any]) -> Dict[str, Any]:
-    """Bounds stored text size in the hot journal while preserving sync metadata cleanly."""
+    """Preserves full message bodies/captions while bounding dialog-delta preview snippets."""
     clean = dict(payload)
-    if event_name in ("chat:message_new", "chat:message_edited") and isinstance(clean.get("message"), dict):
-        msg_copy = dict(clean["message"])
-        txt = msg_copy.get("text")
-        if isinstance(txt, str) and len(txt) > MAX_JOURNAL_TEXT_CHARS:
-            msg_copy["text"] = txt[:MAX_JOURNAL_TEXT_CHARS]
-            msg_copy["text_truncated"] = True
-        clean["message"] = msg_copy
-    elif event_name == "chats:dialog_delta" and isinstance(clean.get("delta"), dict):
+    if event_name == "chats:dialog_delta" and isinstance(clean.get("delta"), dict):
         d_copy = dict(clean["delta"])
         lp = d_copy.get("last_message")
-        if isinstance(lp, str) and len(lp) > 120:
-            d_copy["last_message"] = lp[:120]
+        if isinstance(lp, str) and len(lp) > MAX_DIALOG_PREVIEW_CHARS:
+            d_copy["last_message"] = lp[:MAX_DIALOG_PREVIEW_CHARS]
         clean["delta"] = d_copy
     return clean
+
+
+def _serialize_for_journal(event_name: str, enriched: Dict[str, Any]) -> Tuple[str, int]:
+    """Serializes an enriched event to UTF-8 JSON without message truncation and returns `(json, byte_len)`."""
+    stored = _redact_payload_for_storage(event_name, enriched)
+    raw_json = json.dumps(stored, ensure_ascii=False)
+    return raw_json, len(raw_json.encode("utf-8"))
 
 
 class SyncJournal:
@@ -55,15 +59,18 @@ class SyncJournal:
         max_events_per_scope: int = MAX_JOURNAL_EVENTS_PER_SCOPE,
         ttl_seconds: float = JOURNAL_TTL_SECONDS,
         max_index_per_scope: int = MAX_MSG_INDEX_PER_SCOPE,
+        max_bytes_per_scope: int = DEFAULT_MAX_JOURNAL_BYTES_PER_SCOPE,
     ):
         self.max_events_per_scope = max_events_per_scope
         self.ttl_seconds = ttl_seconds
         self.max_index_per_scope = max_index_per_scope
+        self.max_bytes_per_scope = max(0, int(max_bytes_per_scope))
         self._lock = asyncio.Lock()
         self._initialized_path: Optional[str] = None
         # In-memory fast duplicate guard for `(tenant_id, account_id, event_id)`
         self._recent_event_ids: Set[str] = set()
         self._scope_event_counts: Dict[Tuple[str, str], int] = {}
+        self._scope_byte_totals: Dict[Tuple[str, str], int] = {}
         self._scope_index_counts: Dict[Tuple[str, str], int] = {}
         self._write_ops_count: int = 0
 
@@ -86,6 +93,7 @@ class SyncJournal:
             if self._initialized_path == self._db_path():
                 return
             self._scope_event_counts.clear()
+            self._scope_byte_totals.clear()
             self._scope_index_counts.clear()
             async with self._connect() as db:
                 await db.execute("PRAGMA journal_mode=WAL;")
@@ -100,10 +108,17 @@ class SyncJournal:
                         canonical_peer_id TEXT NOT NULL,
                         revision INTEGER NOT NULL,
                         payload_json TEXT NOT NULL,
+                        payload_bytes INTEGER NOT NULL DEFAULT 0,
                         created_at REAL NOT NULL
                     );
                     """
                 )
+                cols = await (await db.execute("PRAGMA table_info(sync_event_journal);")).fetchall()
+                if "payload_bytes" not in {str(c["name"]) for c in cols}:
+                    await db.execute("ALTER TABLE sync_event_journal ADD COLUMN payload_bytes INTEGER NOT NULL DEFAULT 0;")
+                    await db.execute(
+                        "UPDATE sync_event_journal SET payload_bytes = LENGTH(CAST(payload_json AS BLOB)) WHERE payload_bytes = 0;"
+                    )
                 await db.execute(
                     """
                     CREATE INDEX IF NOT EXISTS idx_sync_journal_scope_seq
@@ -230,14 +245,14 @@ class SyncJournal:
                         "canonical_peer_id": cid,
                         "ts": round(now, 3),
                     }
-                    stored = _redact_payload_for_storage(event_name, enriched)
+                    payload_json, payload_bytes = _serialize_for_journal(event_name, enriched)
                     cur = await db.execute(
                         """
                         INSERT OR IGNORE INTO sync_event_journal (
-                            event_id, tenant_id, account_id, event_name, canonical_peer_id, revision, payload_json, created_at
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                            event_id, tenant_id, account_id, event_name, canonical_peer_id, revision, payload_json, payload_bytes, created_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                         """,
-                        (eid, tid, aid, event_name, cid, rev, json.dumps(stored), now),
+                        (eid, tid, aid, event_name, cid, rev, payload_json, payload_bytes, now),
                     )
                     if cur.rowcount == 0:
                         return None
@@ -247,7 +262,7 @@ class SyncJournal:
                         del_ids = [int(i) for i in (payload.get("deleted_ids") or []) if isinstance(i, int)]
                         if del_ids:
                             await self._redact_deleted_from_journal_locked(db, tid, aid, cid, del_ids)
-                    await self._maybe_prune_scope_locked(db, tid, aid, now, added=1)
+                    await self._maybe_prune_scope_locked(db, tid, aid, now, added=1, added_bytes=payload_bytes)
                     await db.commit()
                     self._write_ops_count += 1
                     if len(self._recent_event_ids) > 10000:
@@ -259,24 +274,41 @@ class SyncJournal:
                     return None
 
     async def _maybe_prune_scope_locked(
-        self, db: aiosqlite.Connection, tid: str, aid: str, now: float, *, added: int = 1
+        self,
+        db: aiosqlite.Connection,
+        tid: str,
+        aid: str,
+        now: float,
+        *,
+        added: int = 1,
+        added_bytes: int = 0,
     ) -> None:
         scope = (tid, aid)
         cached_cnt = self._scope_event_counts.get(scope)
-        if cached_cnt is None:
+        cached_bytes = self._scope_byte_totals.get(scope)
+        if cached_cnt is None or cached_bytes is None:
             row = await (
                 await db.execute(
-                    "SELECT COUNT(*) AS cnt FROM sync_event_journal WHERE tenant_id = ? AND account_id = ?",
+                    """
+                    SELECT
+                        COUNT(*) AS cnt,
+                        COALESCE(SUM(CASE WHEN payload_bytes > 0 THEN payload_bytes ELSE LENGTH(CAST(payload_json AS BLOB)) END), 0) AS total_b
+                    FROM sync_event_journal
+                    WHERE tenant_id = ? AND account_id = ?
+                    """,
                     (tid, aid),
                 )
             ).fetchone()
             cached_cnt = int(row["cnt"]) if row else 0
+            cached_bytes = int(row["total_b"]) if row else 0
         else:
             cached_cnt += added
+            cached_bytes += added_bytes
         self._scope_event_counts[scope] = cached_cnt
-        if cached_cnt > self.max_events_per_scope or (self._write_ops_count % 50 == 0):
+        self._scope_byte_totals[scope] = cached_bytes
+        over_byte_cap = self.max_bytes_per_scope > 0 and cached_bytes > self.max_bytes_per_scope
+        if cached_cnt > self.max_events_per_scope or over_byte_cap or (self._write_ops_count % 50 == 0):
             await self._prune_scope_locked(db, tid, aid, now)
-            self._scope_event_counts[scope] = min(cached_cnt, self.max_events_per_scope)
 
     async def _prune_scope_locked(self, db: aiosqlite.Connection, tid: str, aid: str, now: float) -> None:
         cutoff = now - self.ttl_seconds
@@ -322,7 +354,35 @@ class SyncJournal:
                     (tid, aid, max_count_pruned_seq),
                 )
 
-        purged_hi = max(max_expired_seq, max_count_pruned_seq)
+        max_byte_pruned_seq = 0
+        if self.max_bytes_per_scope > 0:
+            rem_rows = await (
+                await db.execute(
+                    """
+                    SELECT
+                        seq,
+                        CASE WHEN payload_bytes > 0 THEN payload_bytes ELSE LENGTH(CAST(payload_json AS BLOB)) END AS pbytes
+                    FROM sync_event_journal
+                    WHERE tenant_id = ? AND account_id = ?
+                    ORDER BY seq ASC
+                    """,
+                    (tid, aid),
+                )
+            ).fetchall()
+            total_b = sum(int(r["pbytes"] or 0) for r in rem_rows)
+            if total_b > self.max_bytes_per_scope:
+                for r in rem_rows:
+                    if total_b <= self.max_bytes_per_scope:
+                        break
+                    total_b -= int(r["pbytes"] or 0)
+                    max_byte_pruned_seq = int(r["seq"])
+                if max_byte_pruned_seq > 0:
+                    await db.execute(
+                        "DELETE FROM sync_event_journal WHERE tenant_id = ? AND account_id = ? AND seq <= ?",
+                        (tid, aid, max_byte_pruned_seq),
+                    )
+
+        purged_hi = max(max_expired_seq, max_count_pruned_seq, max_byte_pruned_seq)
         if purged_hi > 0:
             await db.execute(
                 """
@@ -333,6 +393,22 @@ class SyncJournal:
                 """,
                 (tid, aid, purged_hi),
             )
+
+        post_row = await (
+            await db.execute(
+                """
+                SELECT
+                    COUNT(*) AS cnt,
+                    COALESCE(SUM(CASE WHEN payload_bytes > 0 THEN payload_bytes ELSE LENGTH(CAST(payload_json AS BLOB)) END), 0) AS total_b
+                FROM sync_event_journal
+                WHERE tenant_id = ? AND account_id = ?
+                """,
+                (tid, aid),
+            )
+        ).fetchone()
+        self._scope_event_counts[(tid, aid)] = int(post_row["cnt"]) if post_row else 0
+        self._scope_byte_totals[(tid, aid)] = int(post_row["total_b"]) if post_row else 0
+
         if self._write_ops_count > 0 and self._write_ops_count % 200 == 0:
             try:
                 await db.execute("PRAGMA wal_checkpoint(PASSIVE);")
@@ -380,11 +456,14 @@ class SyncJournal:
             if isinstance(m, dict) and m.get("id") in id_set and m.get("text") != "[deleted]":
                 m["text"] = "[deleted]"
                 m.pop("media", None)
+                m.pop("text_truncated", None)
                 m["deleted"] = True
+                redacted_json = json.dumps(p, ensure_ascii=False)
                 await db.execute(
-                    "UPDATE sync_event_journal SET payload_json = ? WHERE seq = ?",
-                    (json.dumps(p), int(r["seq"])),
+                    "UPDATE sync_event_journal SET payload_json = ?, payload_bytes = ? WHERE seq = ?",
+                    (redacted_json, len(redacted_json.encode("utf-8")), int(r["seq"])),
                 )
+        self._scope_byte_totals.pop((tid, aid), None)
 
     async def _maybe_prune_msg_index_locked(
         self,
@@ -838,11 +917,12 @@ class SyncJournal:
                     "canonical_peer_id": cid,
                     "ts": round(now, 3),
                 }
+                msg_json, msg_bytes = _serialize_for_journal("chat:message_new", msg_enriched)
                 cur_m = await db.execute(
                     """
                     INSERT OR IGNORE INTO sync_event_journal (
-                        event_id, tenant_id, account_id, event_name, canonical_peer_id, revision, payload_json, created_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                        event_id, tenant_id, account_id, event_name, canonical_peer_id, revision, payload_json, payload_bytes, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         msg_event_id,
@@ -851,16 +931,19 @@ class SyncJournal:
                         "chat:message_new",
                         cid,
                         new_rev,
-                        json.dumps(_redact_payload_for_storage("chat:message_new", msg_enriched)),
+                        msg_json,
+                        msg_bytes,
                         now,
                     ),
                 )
                 added = 0
+                added_bytes = 0
                 if cur_m.rowcount == 0:
                     msg_enriched = None
                 else:
                     msg_enriched["seq"] = int(cur_m.lastrowid)
                     added += 1
+                    added_bytes += msg_bytes
 
                 delta_payload = delta_builder(unread_delta, new_unread)
                 delta_enriched = {
@@ -873,11 +956,12 @@ class SyncJournal:
                     "canonical_peer_id": cid,
                     "ts": round(now, 3),
                 }
+                delta_json, delta_bytes = _serialize_for_journal("chats:dialog_delta", delta_enriched)
                 cur_d = await db.execute(
                     """
                     INSERT OR IGNORE INTO sync_event_journal (
-                        event_id, tenant_id, account_id, event_name, canonical_peer_id, revision, payload_json, created_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                        event_id, tenant_id, account_id, event_name, canonical_peer_id, revision, payload_json, payload_bytes, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         delta_event_id,
@@ -886,7 +970,8 @@ class SyncJournal:
                         "chats:dialog_delta",
                         cid,
                         new_rev,
-                        json.dumps(_redact_payload_for_storage("chats:dialog_delta", delta_enriched)),
+                        delta_json,
+                        delta_bytes,
                         now,
                     ),
                 )
@@ -895,10 +980,11 @@ class SyncJournal:
                 else:
                     delta_enriched["seq"] = int(cur_d.lastrowid)
                     added += 1
+                    added_bytes += delta_bytes
 
                 await self._maybe_prune_msg_index_locked(db, tid, aid, now, added=1)
                 if added > 0:
-                    await self._maybe_prune_scope_locked(db, tid, aid, now, added=added)
+                    await self._maybe_prune_scope_locked(db, tid, aid, now, added=added, added_bytes=added_bytes)
                 await db.commit()
                 self._write_ops_count += 1
 
@@ -917,9 +1003,10 @@ class SyncJournal:
         async with self._lock:
             if account_id is not None:
                 self._scope_event_counts.pop((tid, str(account_id)), None)
+                self._scope_byte_totals.pop((tid, str(account_id)), None)
                 self._scope_index_counts.pop((tid, str(account_id)), None)
             else:
-                for m in (self._scope_event_counts, self._scope_index_counts):
+                for m in (self._scope_event_counts, self._scope_byte_totals, self._scope_index_counts):
                     for k in list(m.keys()):
                         if k[0] == tid:
                             m.pop(k, None)

@@ -105,6 +105,7 @@ class _StagingTelegramClient:
         self.next_id = 101
         self.alpha_delay_s = 0.0
         self.dialogs_delay_s = 0.0
+        self.hydrate_delay_s = 0.0
 
     def is_connected(self) -> bool:
         return True
@@ -178,9 +179,11 @@ class _StagingTelegramClient:
             await asyncio.sleep(self.alpha_delay_s)
         pool = list(self.messages.get(marked, []))
         if ids is not None:
+            if self.hydrate_delay_s > 0:
+                await asyncio.sleep(self.hydrate_delay_s)
             if isinstance(ids, list):
                 by_id = {m.id: m for m in pool}
-                return [by_id[i] for i in ids if i in by_id]
+                return [by_id.get(i) for i in ids]
             return next((m for m in pool if m.id == ids), None)
         if reverse:
             s = sorted(pool, key=lambda m: m.id)
@@ -532,4 +535,279 @@ def test_sync_v2_adversarial_ui_protocols_and_latency(staging_env):
         print(f"UI_LATENCY_MS p50={p50:.2f} p95={p95:.2f} p99={p99:.2f}")
         assert p95 < 500.0, f"E2E UI latency p95={p95:.2f}ms exceeded 500ms budget!"
 
+        browser.close()
+
+
+def test_rc3_lossless_journal_and_legacy_hydration_e2e(staging_env):
+    """RC3 WS-4 E2E Chromium verification:
+    1) Journal-only recovery while /reconcile returns 503 delivers exact 511..4096 chars + Tamil/emoji with 0 hydrations.
+    2) Legacy truncated replay hydrates after transient 503 + 429 Retry-After without losing pending recovery.
+    3) Complete cached message never overwritten by truncated replay.
+    4) Newer live edit & delete arriving mid-hydration reject stale hydration & keep tombstones.
+    5) Account replacement/logout aborts pending hydration cleanly.
+    """
+    import app.socket_handlers as sh_mod
+    from app.services.sync_journal import sync_journal
+
+    tg: _StagingTelegramClient = staging_env.tg
+    loop: asyncio.AbstractEventLoop = staging_env.loop
+
+    def run_on_server(coro):
+        return asyncio.run_coroutine_threadsafe(coro, loop).result(timeout=10)
+
+    with sync_playwright() as p:
+        browser = p.chromium.launch(headless=True)
+        context = browser.new_context(viewport={"width": 1440, "height": 900})
+        page = context.new_page()
+
+        hydrate_requests: list[str] = []
+        page.on("request", lambda req: hydrate_requests.append(req.url) if "/messages/hydrate" in req.url else None)
+
+        dock = page.locator("#telegram-chat-dock")
+        page.goto(staging_env.base_url, wait_until="domcontentloaded")
+        dock.get_by_text("Alpha Sync Peer").first.wait_for(timeout=15000)
+        dock.get_by_text("Alpha Sync Peer").first.click()
+        dock.get_by_text("Alpha Msg #100").first.wait_for(timeout=10000)
+
+        # Seed socket lastAppliedSeq > 0
+        seed_id = tg.next_id
+        tg.next_id += 1
+        seed_msg = _mk_staging_msg(seed_id, "RC3 Seed Msg", peer=PeerUser(tg.alpha_id))
+        tg.messages[tg.alpha_id].append(seed_msg)
+        run_on_server(tg.dispatch(events.NewMessage, SimpleNamespace(message=seed_msg, chat=tg.alpha_entity)))
+        dock.get_by_text("RC3 Seed Msg").first.wait_for(timeout=10000)
+
+        # 1. Pure lossless journal replay (511, 512, 513, 710, 4096 + Tamil/emoji) while /reconcile returns 503!
+        page.route("**/reconcile", lambda route: route.fulfill(status=503, body='{"detail":"FloodWait"}', content_type="application/json"))
+        context.set_offline(True)
+        page.wait_for_timeout(250)
+
+        m4096_id = tg.next_id
+        tg.next_id += 1
+        long_tamil = ("TAMIL_4096_START தமிழ் உரை ✅🔥🎬 " + ("K" * 4030) + " END4096_MARKER")[:4096]
+        msg4096 = _mk_staging_msg(m4096_id, long_tamil, peer=PeerUser(tg.alpha_id))
+        tg.messages[tg.alpha_id].append(msg4096)
+        run_on_server(tg.dispatch(events.NewMessage, SimpleNamespace(message=msg4096, chat=tg.alpha_entity)))
+
+        hydrate_requests.clear()
+        context.set_offline(False)
+        dock.get_by_text("END4096_MARKER").first.wait_for(timeout=15000)
+        page.wait_for_timeout(250)
+        assert "TAMIL_4096_START தமிழ் உரை ✅🔥🎬" in dock.inner_text()
+        assert hydrate_requests == [], f"Lossless replay must emit 0 hydrate requests, saw {hydrate_requests}"
+
+        # 2. Legacy text_truncated: true replay with 503 then 429 Retry-After -> eventual exact hydration!
+        legacy_id = tg.next_id
+        tg.next_id += 1
+        full_legacy_text = "LEGACY_FULL_HEAD_" + ("L" * 680) + "_LEGACY_FULL_TAIL"
+        tg.messages[tg.alpha_id].append(_mk_staging_msg(legacy_id, full_legacy_text, peer=PeerUser(tg.alpha_id)))
+
+        hydrate_attempts = {"n": 0}
+
+        def _flaky_hydrate(route):
+            hydrate_attempts["n"] += 1
+            if hydrate_attempts["n"] == 1:
+                route.fulfill(status=503, body='{"detail":"Upstream 503"}', content_type="application/json")
+            elif hydrate_attempts["n"] == 2:
+                route.fulfill(
+                    status=429,
+                    headers={"Retry-After": "1"},
+                    body='{"detail":"FloodWait 1s","retry_after":1}',
+                    content_type="application/json",
+                )
+            else:
+                route.continue_()
+
+        page.route("**/messages/hydrate*", _flaky_hydrate)
+        run_on_server(
+            sh_mod.emit_scoped_event(
+                "sync:replay_batch",
+                {
+                    "version": 2,
+                    "account_id": str(tg.self_id),
+                    "reconcile_required": False,
+                    "latest_seq": 999001,
+                    "next_seq": 999001,
+                    "has_more": False,
+                    "events": [
+                        {
+                            "version": 2,
+                            "event_name": "chat:message_new",
+                            "event_id": f"leg_trunc_{legacy_id}",
+                            "rev": 1,
+                            "seq": 999001,
+                            "tenant_id": "default",
+                            "account_id": str(tg.self_id),
+                            "canonical_peer_id": str(tg.alpha_id),
+                            "chat_id": str(tg.alpha_id),
+                            "message": {
+                                "id": legacy_id,
+                                "date": datetime.now(timezone.utc).isoformat(),
+                                "text": full_legacy_text[:512],
+                                "text_truncated": True,
+                                "out": False,
+                                "sender_name": "StagingUser",
+                            },
+                        }
+                    ],
+                },
+            )
+        )
+        dock.get_by_text("LEGACY_FULL_HEAD_").first.wait_for(timeout=10000)
+        dock.get_by_text("_LEGACY_FULL_TAIL").first.wait_for(timeout=15000)
+        assert hydrate_attempts["n"] >= 3
+
+        # 3. Complete cached message receiving truncated legacy replay of same/older revision -> preserved & 0 hydrations!
+        page.unroute("**/messages/hydrate*")
+        hydrate_requests.clear()
+        run_on_server(
+            sh_mod.emit_scoped_event(
+                "chat:message_new",
+                {
+                    "version": 2,
+                    "event_id": f"stale_trunc_{legacy_id}",
+                    "rev": 1,
+                    "account_id": str(tg.self_id),
+                    "canonical_peer_id": str(tg.alpha_id),
+                    "chat_id": str(tg.alpha_id),
+                    "message": {
+                        "id": legacy_id,
+                        "date": datetime.now(timezone.utc).isoformat(),
+                        "text": "TRUNCATED_OVERWRITE",
+                        "text_truncated": True,
+                        "out": False,
+                        "sender_name": "StagingUser",
+                    },
+                },
+            )
+        )
+        page.wait_for_timeout(250)
+        assert "_LEGACY_FULL_TAIL" in dock.inner_text()
+        assert "TRUNCATED_OVERWRITE" not in dock.inner_text()
+        assert hydrate_requests == []
+
+        # 4. Newer live edit & deletion arriving while /hydrate is in-flight -> reject stale hydration!
+        mid_race_edit = tg.next_id
+        tg.next_id += 1
+        mid_race_del = tg.next_id
+        tg.next_id += 1
+        old_body_1 = "OLD_HYDRATED_BODY_" + ("Q" * 600) + "_STALE_HYDRATED_TAIL"
+        old_body_2 = "DELETED_MID_HYDRATE_" + ("D" * 600) + "_ZOMBIE_TAIL"
+        tg.messages[tg.alpha_id].append(_mk_staging_msg(mid_race_edit, old_body_1, peer=PeerUser(tg.alpha_id)))
+        tg.messages[tg.alpha_id].append(_mk_staging_msg(mid_race_del, old_body_2, peer=PeerUser(tg.alpha_id)))
+
+        tg.hydrate_delay_s = 0.6
+        run_on_server(
+            sh_mod.emit_scoped_event(
+                "sync:replay_batch",
+                {
+                    "version": 2,
+                    "account_id": str(tg.self_id),
+                    "reconcile_required": False,
+                    "latest_seq": 999003,
+                    "next_seq": 999003,
+                    "has_more": False,
+                    "events": [
+                        {
+                            "version": 2,
+                            "event_name": "chat:message_new",
+                            "event_id": f"race1_{mid_race_edit}",
+                            "rev": 1,
+                            "seq": 999002,
+                            "tenant_id": "default",
+                            "account_id": str(tg.self_id),
+                            "canonical_peer_id": str(tg.alpha_id),
+                            "chat_id": str(tg.alpha_id),
+                            "message": {
+                                "id": mid_race_edit,
+                                "date": datetime.now(timezone.utc).isoformat(),
+                                "text": old_body_1[:512],
+                                "text_truncated": True,
+                                "out": False,
+                                "sender_name": "StagingUser",
+                            },
+                        },
+                        {
+                            "version": 2,
+                            "event_name": "chat:message_new",
+                            "event_id": f"race2_{mid_race_del}",
+                            "rev": 1,
+                            "seq": 999003,
+                            "tenant_id": "default",
+                            "account_id": str(tg.self_id),
+                            "canonical_peer_id": str(tg.alpha_id),
+                            "chat_id": str(tg.alpha_id),
+                            "message": {
+                                "id": mid_race_del,
+                                "date": datetime.now(timezone.utc).isoformat(),
+                                "text": old_body_2[:512],
+                                "text_truncated": True,
+                                "out": False,
+                                "sender_name": "StagingUser",
+                            },
+                        },
+                    ],
+                },
+            )
+        )
+        dock.get_by_text("OLD_HYDRATED_BODY_").first.wait_for(timeout=10000)
+        page.wait_for_timeout(100)  # Ensure /hydrate is mid-flight!
+        newer_live = SimpleNamespace(
+            **{
+                **_mk_staging_msg(mid_race_edit, "LIVE_NEWER_EDIT_WINS", peer=PeerUser(tg.alpha_id)).__dict__,
+                "edited": True,
+                "edit_date": datetime(2026, 11, 30, 15, 30, 0, tzinfo=timezone.utc),
+            }
+        )
+        run_on_server(tg.dispatch(events.MessageEdited, SimpleNamespace(message=newer_live, chat=tg.alpha_entity)))
+        run_on_server(tg.dispatch(events.MessageDeleted, SimpleNamespace(deleted_ids=[mid_race_del], chat_id=None, peer=None)))
+        page.wait_for_timeout(850)  # Allow slow /hydrate response to arrive & be rejected
+        assert "LIVE_NEWER_EDIT_WINS" in dock.inner_text()
+        assert "_STALE_HYDRATED_TAIL" not in dock.inner_text()
+        assert "_ZOMBIE_TAIL" not in dock.inner_text()
+
+        # 5. Account replacement / logout cancels in-flight /hydrate and clears state!
+        mid_cancel = tg.next_id
+        tg.next_id += 1
+        cancel_body = "SHOULD_ABORT_" + ("C" * 600) + "_AFTER_SWAP_MARKER"
+        tg.messages[tg.alpha_id].append(_mk_staging_msg(mid_cancel, cancel_body, peer=PeerUser(tg.alpha_id)))
+        tg.hydrate_delay_s = 0.7
+        run_on_server(
+            sh_mod.emit_scoped_event(
+                "chat:message_new",
+                {
+                    "version": 2,
+                    "event_id": f"swap_{mid_cancel}",
+                    "rev": 1,
+                    "account_id": str(tg.self_id),
+                    "canonical_peer_id": str(tg.alpha_id),
+                    "chat_id": str(tg.alpha_id),
+                    "message": {
+                        "id": mid_cancel,
+                        "date": datetime.now(timezone.utc).isoformat(),
+                        "text": cancel_body[:512],
+                        "text_truncated": True,
+                        "out": False,
+                        "sender_name": "StagingUser",
+                    },
+                },
+            )
+        )
+        page.wait_for_timeout(100)
+        run_on_server(
+            sh_mod.emit_scoped_event(
+                "sync:account_changed",
+                {
+                    "version": 2,
+                    "tenant_id": "default",
+                    "account_id": "999888777",
+                    "reason": "account_replaced",
+                },
+            )
+        )
+        page.wait_for_timeout(900)
+        assert "_AFTER_SWAP_MARKER" not in dock.inner_text()
+
+        tg.hydrate_delay_s = 0.0
+        page.unroute("**/reconcile")
         browser.close()

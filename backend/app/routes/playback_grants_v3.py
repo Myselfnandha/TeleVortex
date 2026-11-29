@@ -37,6 +37,20 @@ async def issue_playback_grant(
     Issues a cryptographically signed, time-limited, revocable Playback Grant
     scoped to the requesting user and designated media item.
     """
+    if req.account_id is not None:
+        from app.services.peer_identity import authorize_account_scope
+
+        allowed, _, deny_reason = await authorize_account_scope(
+            str(principal.user_id),
+            req.account_id,
+            principal=principal,
+        )
+        if not allowed:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail=f"Forbidden: {deny_reason or 'account_id does not belong to authenticated user'}",
+            )
+
     token = playback_grant_service.issue_grant(
         user_id=principal.user_id,
         chat_id=req.chat_id,

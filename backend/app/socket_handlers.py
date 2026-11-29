@@ -217,12 +217,25 @@ async def connect(sid, environ, auth=None):
         await sio.emit("sniffer:status", sniffer_service.get_status(), room=sid)
         await sio.emit("sniffer:feed_snapshot", sniffer_service.recent_feed, room=sid)
 
+    tenant_str = str(principal.user_id) if principal else "default"
+    hello_acct = "default"
+    try:
+        from app.services.telegram_sync import telegram_sync_service
+
+        for (s_tid, s_aid), _ in telegram_sync_service._sessions.items():
+            if s_tid == tenant_str and not s_aid.startswith("pending_"):
+                hello_acct = s_aid
+                break
+    except Exception:
+        pass
+
     await sio.emit(
         "sync:hello",
         {
             "version": 2,
             "room": f"user_{principal.user_id}" if principal else "legacy_admin",
-            "tenant_id": str(principal.user_id) if principal else "default",
+            "tenant_id": tenant_str,
+            "account_id": hello_acct,
         },
         room=sid,
     )
@@ -240,14 +253,14 @@ async def _get_authorized_socket_session(sid: str) -> Optional[Dict[str, Any]]:
 
 @sio.event
 async def sync_resume(sid, data: Any = None):
-    """Server-authoritative event journal replay strictly isolated to the socket's authenticated tenant."""
+    """Server-authoritative event journal replay strictly isolated to the socket's authenticated tenant and account."""
     sess = await _get_authorized_socket_session(sid)
     if not sess:
         return {"reconcile_required": True, "reason": "unauthorized", "events": []}
 
     tenant_id = str(sess["user_id"]) if sess.get("user_id") else "default"
     since_seq = 0
-    account_id = "default"
+    requested_account = "default"
     if isinstance(data, dict):
         try:
             since_seq = max(0, int(data.get("since_seq", 0) or 0))
@@ -255,15 +268,14 @@ async def sync_resume(sid, data: Any = None):
             since_seq = 0
         raw_acc = data.get("account_id")
         if raw_acc is not None and str(raw_acc).strip():
-            account_id = str(raw_acc).strip()
+            requested_account = str(raw_acc).strip()
 
+    from app.services.peer_identity import authorize_account_scope
     from app.services.sync_journal import sync_journal
-    if account_id == "default":
-        from app.services.telegram_sync import telegram_sync_service
-        for (s_tid, s_aid), _ in telegram_sync_service._sessions.items():
-            if s_tid == tenant_id and not s_aid.startswith("pending_"):
-                account_id = s_aid
-                break
+
+    allowed, account_id, deny_reason = await authorize_account_scope(tenant_id, requested_account)
+    if not allowed:
+        return {"reconcile_required": True, "reason": deny_reason or "forbidden_account", "events": []}
 
     replay = await sync_journal.replay_since(
         tenant_id=tenant_id,

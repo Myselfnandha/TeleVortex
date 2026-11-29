@@ -1,3 +1,4 @@
+import inspect
 import os
 import re
 import time
@@ -9,7 +10,7 @@ import tempfile
 from datetime import datetime
 from pathlib import Path
 from typing import List, Optional, Union, Any, Dict, NoReturn
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Request, UploadFile
 from fastapi.responses import FileResponse, Response
 from telethon import errors as tg_errors, utils as tg_utils
@@ -53,6 +54,7 @@ from app.services.message_serializer import (
 from app.services.peer_identity import (
     AmbiguousPeerIdError,
     ResolvedPeer,
+    authorize_account_scope,
     canonical_id_from_entity,
     normalize_tenant_id,
     peer_registry,
@@ -743,13 +745,16 @@ from app.routes.auth import (
 async def list_chats(
     request: Request,
     force_refresh: bool = Query(False, description="Bypass cache and re-fetch from Telegram"),
-    search: Optional[str] = Query(None, description="Search query to filter chats")
+    search: Optional[str] = Query(None, description="Search query to filter chats"),
+    account_id: Optional[str] = Query(None, description="Optional authorized Telegram account ID"),
 ):
     """
     Fetches the user's Telegram dialogs (Saved Messages, Channels, Groups, Direct Chats).
     Cached per authenticated tenant for instant response times without cross-tenant leakage.
     """
     global _chats_cache, _cache_time
+    if account_id is not None:
+        await _authorize_account_param(request, account_id)
 
     principal = getattr(getattr(request, "state", None), "principal", None) if request is not None else None
     tenant_uid = str(principal.user_id) if principal is not None else None
@@ -764,14 +769,14 @@ async def list_chats(
     if cached_list and not force_refresh:
         chats = cached_list
         if (now - cached_ts) > 60:
-            client = await _resolve_chat_client(request)
+            client = await (_resolve_chat_client(request, account_id=account_id) if account_id is not None else _resolve_chat_client(request))
             spawn_background_task(
                 _refresh_chats_background(tenant_uid=tenant_uid, client=client),
                 name="refresh_chats_bg",
                 task_logger=logger,
             )
     else:
-        client = await _resolve_chat_client(request)
+        client = await (_resolve_chat_client(request, account_id=account_id) if account_id is not None else _resolve_chat_client(request))
         try:
             chats = await fetch_dialogs_from_telegram(tenant_uid=tenant_uid, client=client)
         except HTTPException:
@@ -799,11 +804,11 @@ class SendTextMessageRequest(BaseModel):
 
 
 class ReconcileChatRequest(BaseModel):
-    min_id: int = 0
-    max_id: int = 0
-    known_ids: List[int] = []
-    window_size: int = 60
-    limit: int = 100
+    min_id: int = Field(default=0, ge=0)
+    max_id: int = Field(default=0, ge=0)
+    known_ids: List[int] = Field(default_factory=list, max_length=500)
+    window_size: int = Field(default=60, ge=1, le=200)
+    limit: int = Field(default=100, ge=1, le=200)
     fetch_all: bool = True
 
 
@@ -848,15 +853,34 @@ _MEDIA_CACHE_DIR.mkdir(parents=True, exist_ok=True)
 _MAX_INLINE_MEDIA_BYTES = 25 * 1024 * 1024  # Guard RAM/tmp for direct inline chat downloads
 
 
-async def _resolve_chat_client(request: Optional[Request] = None):
+async def _authorize_account_param(request: Optional[Request], account_id: Optional[str] = None) -> Optional[str]:
+    principal = getattr(getattr(request, "state", None), "principal", None) if request is not None else None
+    tenant_uid = str(principal.user_id) if principal is not None else "default"
+    allowed, eff_acct, reason = await authorize_account_scope(tenant_uid, account_id, principal=principal)
+    if not allowed:
+        raise HTTPException(status_code=403, detail=f"Forbidden: {reason or 'unauthorized account_id'}")
+    return eff_acct
+
+
+async def _resolve_chat_client(request: Optional[Request] = None, account_id: Optional[str] = None):
     principal = getattr(request.state, "principal", None) if request is not None else None
+    req_acct_uuid = None
+    if account_id is not None and str(account_id).strip() not in ("", "default"):
+        await _authorize_account_param(request, account_id)
+        try:
+            req_acct_uuid = uuid.UUID(str(account_id).strip())
+        except ValueError:
+            req_acct_uuid = None
     if principal is not None:
+        if req_acct_uuid is not None:
+            from app.telegram.client_manager import multi_tenant_manager
+            return await multi_tenant_manager.get_client(principal, account_id=req_acct_uuid)
         return await TelegramClientManager.get_client(principal=principal)
     return await TelegramClientManager.get_client()
 
 
-async def _require_authorized_chat_client(request: Request):
-    client = await _resolve_chat_client(request)
+async def _require_authorized_chat_client(request: Request, account_id: Optional[str] = None):
+    client = await _resolve_chat_client(request, account_id=account_id)
     if not await client.is_user_authorized():
         raise HTTPException(status_code=401, detail="Telegram account not authorized.")
     return client
@@ -1066,13 +1090,14 @@ async def get_chat_messages(
     reconcile_recent: int = Query(0, ge=0, le=200, description="Also include latest N messages for edit verification"),
     search: Optional[str] = Query(None, description="Server-side Telegram message search query"),
     media_filter: Optional[str] = Query(None, description="Filter media: video|photo|document|audio|voice|link"),
+    account_id: Optional[str] = Query(None, description="Optional authorized Telegram account ID"),
 ):
     """
     Fetches messages with full backward compatibility and Sync v2 forward incremental pagination.
     Separates `highest_observed_id`, `reconciled_boundary_id`, and `next_cursor` so WS pushes never
     advance the contiguous HTTP reconciliation boundary over gaps.
     """
-    client = await _require_authorized_chat_client(request)
+    client = await (_require_authorized_chat_client(request, account_id=account_id) if account_id is not None else _require_authorized_chat_client(request))
     limit = limit if isinstance(limit, int) else 35
     offset_id = offset_id if isinstance(offset_id, int) else 0
     min_id = min_id if isinstance(min_id, int) else 0
@@ -1193,10 +1218,30 @@ async def get_chat_messages(
         _raise_chat_telegram_error(e, "fetching messages", str(chat_id))
 
 
+def _supports_ids_lookup(client: Any) -> bool:
+    fn = getattr(client, "get_messages", None)
+    if not callable(fn):
+        return False
+    try:
+        sig = inspect.signature(fn)
+        return "ids" in sig.parameters
+    except Exception:
+        return False
+
+
+def _is_valid_message_obj(msg: Any) -> bool:
+    return bool(msg is not None and type(msg).__name__ != "MessageEmpty" and isinstance(getattr(msg, "id", None), int))
+
+
 @router.post("/chats/{chat_id}/reconcile")
-async def reconcile_chat_state(chat_id: str, payload: ReconcileChatRequest, request: Request):
+async def reconcile_chat_state(
+    chat_id: str,
+    payload: ReconcileChatRequest,
+    request: Request,
+    account_id: Optional[str] = Query(None),
+):
     """Unified gap, edit, deletion, and watermark reconciliation for one chat."""
-    client = await _require_authorized_chat_client(request)
+    client = await _require_authorized_chat_client(request, account_id=account_id)
     try:
         resolved, tenant_uid, acct_str = await _resolve_chat_target(client, chat_id, request=request)
         entity = _effective_peer_arg(resolved, _parse_peer_id(chat_id))
@@ -1215,22 +1260,62 @@ async def reconcile_chat_state(chat_id: str, payload: ReconcileChatRequest, requ
                 fetch_all=payload.fetch_all,
             )
 
-        # Fetch bounded recent window to detect both missed edits and incomplete deletions
+        # Fetch bounded recent window from tip (`offset_id=0`) to detect edits and candidate deletions
         win_limit = max(1, min(payload.window_size, 200))
         recent_raw = await client.get_messages(entity, limit=win_limit, offset_id=0)
-        recent_msgs = [m for m in (recent_raw or []) if m and isinstance(getattr(m, "id", None), int)]
-        recent_ids = {int(m.id) for m in recent_msgs}
+        if not isinstance(recent_raw, list):
+            raise RuntimeError("Incomplete Telegram response for recent reconciliation window.")
 
+        reported_total = getattr(recent_raw, "total", None)
+        recent_msgs = [m for m in recent_raw if _is_valid_message_obj(m)]
+        # Guard against an incomplete/malformed empty batch when Telegram reports non-zero history total
+        if isinstance(reported_total, int) and reported_total > 0 and len(recent_msgs) == 0:
+            raise RuntimeError("Incomplete empty response from Telegram while total history > 0.")
+
+        recent_ids = {int(m.id) for m in recent_msgs}
+        clean_known = sorted({int(kid) for kid in payload.known_ids if isinstance(kid, int) and kid > 0})
+        candidate_deleted: List[int] = []
+        older_known_to_verify: List[int] = []
+
+        if clean_known:
+            if recent_ids:
+                win_min = min(recent_ids)
+                for kid in clean_known:
+                    if kid not in recent_ids:
+                        # Any ID >= win_min (including newest message > win_max!) OR all remaining if reached bottom of history
+                        if kid >= win_min or len(recent_msgs) < win_limit:
+                            candidate_deleted.append(kid)
+                        else:
+                            older_known_to_verify.append(kid)
+            elif len(new_msgs) == 0:
+                # Chat returned zero messages cleanly (empty chat): check all known_ids carefully
+                candidate_deleted = list(clean_known)
+
+        supports_ids = _supports_ids_lookup(client)
+        extra_verified_msgs: List[Any] = []
         deleted_ids: List[int] = []
-        if payload.known_ids and recent_ids:
-            win_min = min(recent_ids)
-            win_max = max(recent_ids)
-            for kid in payload.known_ids:
-                if win_min <= int(kid) <= win_max and int(kid) not in recent_ids:
-                    deleted_ids.append(int(kid))
+
+        # Explicitly verify candidate deletions and older scrollback edits/deletes when client supports `ids=`
+        ids_to_probe = sorted(set(candidate_deleted) | set(older_known_to_verify[-100:]))
+        if ids_to_probe and supports_ids:
+            try:
+                probe_res = await client.get_messages(entity, ids=ids_to_probe[:200])
+                if isinstance(probe_res, list) and len(probe_res) == len(ids_to_probe[:200]):
+                    for pid, item in zip(ids_to_probe[:200], probe_res):
+                        if _is_valid_message_obj(item):
+                            extra_verified_msgs.append(item)
+                        else:
+                            deleted_ids.append(pid)
+                # On length mismatch/None, emit ZERO false tombstones
+            except Exception as probe_err:
+                logger.debug(f"Exact IDs verification failed (preserving without false tombstones): {probe_err}")
+                deleted_ids = []
+        elif candidate_deleted:
+            # Mock clients without `ids=` param: only delete when `recent_ids` proved window coverage cleanly
+            deleted_ids = candidate_deleted if (recent_ids or getattr(recent_raw, "total", None) == 0) else []
 
         combined_by_id: Dict[int, Any] = {}
-        for m in list(recent_msgs) + list(new_msgs):
+        for m in list(recent_msgs) + list(new_msgs) + extra_verified_msgs:
             combined_by_id[int(m.id)] = m
         combined_list = [combined_by_id[k] for k in sorted(combined_by_id.keys())]
         reply_lookup = await _build_reply_lookup(client, entity, combined_list)
@@ -1257,7 +1342,7 @@ async def reconcile_chat_state(chat_id: str, payload: ReconcileChatRequest, requ
             "canonical_peer_id": canon_cid,
             "account_id": acct_str,
             "upserts": upserts,
-            "deleted_ids": deleted_ids,
+            "deleted_ids": sorted(set(deleted_ids)),
             "has_more_forward": has_more_forward,
             "sync_meta": {
                 "version": PROTOCOL_VERSION,
@@ -1280,18 +1365,14 @@ async def http_sync_replay(
     request: Request,
     since_seq: int = Query(0, ge=0),
     account_id: str = Query("default"),
-    limit: int = Query(500, ge=1, le=2000),
+    limit: int = Query(500, ge=1, le=500),
 ):
-    """HTTP fallback replay of journaled Sync v2 events strictly isolated to caller's verified tenant."""
+    """HTTP fallback replay of journaled Sync v2 events strictly isolated to caller's verified tenant and account."""
     principal = getattr(getattr(request, "state", None), "principal", None)
     tenant_uid = str(principal.user_id) if principal is not None else "default"
-    eff_acct = account_id.strip() or "default"
-    if eff_acct == "default":
-        from app.services.telegram_sync import telegram_sync_service
-        for (s_tid, s_aid), _ in telegram_sync_service._sessions.items():
-            if s_tid == tenant_uid and not s_aid.startswith("pending_"):
-                eff_acct = s_aid
-                break
+    allowed, eff_acct, deny_reason = await authorize_account_scope(tenant_uid, account_id, principal=principal)
+    if not allowed:
+        raise HTTPException(status_code=403, detail=f"Forbidden: {deny_reason or 'unauthorized account_id'}")
     return await sync_journal.replay_since(tenant_id=tenant_uid, account_id=eff_acct, since_seq=since_seq, limit=limit)
 
 
@@ -1313,9 +1394,14 @@ async def get_sync_status(request: Request):
 
 
 @router.post("/chats/{chat_id}/send")
-async def send_chat_message(chat_id: str, payload: SendTextMessageRequest, request: Request):
+async def send_chat_message(
+    chat_id: str,
+    payload: SendTextMessageRequest,
+    request: Request,
+    account_id: Optional[str] = Query(None),
+):
     """Sends a text message and notifies the account Sync v2 coordinator with dedup protection."""
-    client = await _require_authorized_chat_client(request)
+    client = await (_require_authorized_chat_client(request, account_id=account_id) if account_id is not None else _require_authorized_chat_client(request))
 
     text = payload.text.strip()
     if not text:
@@ -1551,9 +1637,14 @@ async def vote_poll_message(chat_id: str, message_id: int, payload: VotePollRequ
 
 
 @router.post("/chats/{chat_id}/read")
-async def mark_chat_read(chat_id: str, request: Request, payload: MarkReadRequest = MarkReadRequest()):
+async def mark_chat_read(
+    chat_id: str,
+    request: Request,
+    payload: MarkReadRequest = MarkReadRequest(),
+    account_id: Optional[str] = Query(None),
+):
     """Marks messages in a Telegram chat as read and resets watermark + cached unread count."""
-    client = await _require_authorized_chat_client(request)
+    client = await (_require_authorized_chat_client(request, account_id=account_id) if account_id is not None else _require_authorized_chat_client(request))
     try:
         resolved, tenant_uid, acct_str = await _resolve_chat_target(client, chat_id, request=request)
         entity = _effective_peer_arg(resolved, _parse_peer_id(chat_id))

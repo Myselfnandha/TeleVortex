@@ -131,7 +131,8 @@ async def test_database_history():
         assert len(matching) == 1
         assert matching[0].filename == "db_test.txt"
         assert matching[0].status == "completed"
-        assert matching[0].chat_id == 98765
+        # Canonical TEXT storage and UploadHistoryItem API contract return string peer IDs
+        assert str(matching[0].chat_id) == "98765"
 
         await clear_history(_make_clear_request())
         history_after = await get_history(_make_clear_request(), limit=10)

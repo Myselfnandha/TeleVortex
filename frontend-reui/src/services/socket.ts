@@ -29,6 +29,8 @@ class SocketService {
   private chatMessageDeletedListeners = new Set<Listener<any>>();
   private chatReadUpdatedListeners = new Set<Listener<any>>();
   private syncRecoveryListeners = new Set<Listener<any>>();
+  private syncRecoveryStartedListeners = new Set<Listener<any>>();
+  private syncHealthChangedListeners = new Set<Listener<any>>();
   private syncReconcileRequiredListeners = new Set<Listener<any>>();
   private continueWatchingListeners = new Set<Listener<any>>();
   private floodWaitListeners = new Set<Listener<{ active: boolean; seconds: number; message?: string }>>();
@@ -40,6 +42,10 @@ class SocketService {
   public lastAppliedSeq = 0;
   public activeAccountId: string = 'default';
   private hasConnectedOnce = false;
+  private isReplaying = false;
+  private replayCursor = 0;
+  private replayHighLiveSeq = 0;
+  private seenEventIds = new Set<string>();
 
   init(explicitToken?: string) {
     if (!this.unsubTokenChange) {
@@ -88,15 +94,19 @@ class SocketService {
       this.connectionListeners.forEach((fn) => fn(true));
       this.socket?.emit('queue_get');
       if (isReconnect && this.lastAppliedSeq > 0) {
-        this.socket?.emit('sync_resume', {
-          since_seq: this.lastAppliedSeq,
-          account_id: this.activeAccountId,
-        });
+        this.emitSyncResume(this.lastAppliedSeq);
+      }
+    });
+
+    this.socket.on('sync:hello', (hello: any) => {
+      if (hello?.account_id && String(hello.account_id) !== 'default') {
+        this.activeAccountId = String(hello.account_id);
       }
     });
 
     this.socket.on('disconnect', () => {
       this.isConnected = false;
+      this.isReplaying = false;
       this.connectionListeners.forEach((fn) => fn(false));
     });
 
@@ -132,17 +142,35 @@ class SocketService {
       this.dialogUpdateListeners.forEach((fn) => fn(data));
     });
 
-    const trackSeq = (data: any) => {
-      if (data && typeof data.seq === 'number' && data.seq > this.lastAppliedSeq) {
-        this.lastAppliedSeq = data.seq;
+    const trackSeq = (data: any, fromReplay = false) => {
+      if (data && typeof data.seq === 'number') {
+        if (this.isReplaying && !fromReplay) {
+          // Concurrent live frame arriving mid-replay must NEVER skip remaining paginated replay cursor
+          if (data.seq > this.replayHighLiveSeq) {
+            this.replayHighLiveSeq = data.seq;
+          }
+        } else if (data.seq > this.lastAppliedSeq) {
+          this.lastAppliedSeq = data.seq;
+        }
       }
       if (data && data.account_id) {
         this.activeAccountId = String(data.account_id);
       }
     };
 
-    const dispatchSyncEvent = (name: string, data: any) => {
-      trackSeq(data);
+    const dispatchSyncEvent = (name: string, data: any, fromReplay = false) => {
+      if (data?.event_id) {
+        const eid = String(data.event_id);
+        if (this.seenEventIds.has(eid)) {
+          trackSeq(data, fromReplay);
+          return;
+        }
+        if (this.seenEventIds.size >= 4096) {
+          this.seenEventIds.clear();
+        }
+        this.seenEventIds.add(eid);
+      }
+      trackSeq(data, fromReplay);
       if (name === 'chat:message_new') {
         this.chatMessageNewListeners.forEach((fn) => fn(data));
       } else if (name === 'chat:message_edited') {
@@ -164,6 +192,16 @@ class SocketService {
     this.socket.on('chat:read_updated', (data: any) => dispatchSyncEvent('chat:read_updated', data));
     this.socket.on('chats:dialog_delta', (data: any) => dispatchSyncEvent('chats:dialog_delta', data));
 
+    this.socket.on('sync:recovery_started', (data: any) => {
+      if (data?.account_id) this.activeAccountId = String(data.account_id);
+      this.syncRecoveryStartedListeners.forEach((fn) => fn(data));
+    });
+
+    this.socket.on('sync:health_changed', (data: any) => {
+      if (data?.account_id) this.activeAccountId = String(data.account_id);
+      this.syncHealthChangedListeners.forEach((fn) => fn(data));
+    });
+
     this.socket.on('sync:recovery_completed', (data: any) => {
       if (data?.account_id) this.activeAccountId = String(data.account_id);
       this.syncRecoveryListeners.forEach((fn) => fn(data));
@@ -172,23 +210,42 @@ class SocketService {
     this.socket.on('sync:replay_batch', (batch: any) => {
       if (batch?.account_id) this.activeAccountId = String(batch.account_id);
       if (batch?.reconcile_required) {
+        this.isReplaying = false;
         this.syncReconcileRequiredListeners.forEach((fn) => fn(batch));
         return;
       }
       const events = Array.isArray(batch?.events) ? batch.events : [];
       for (const ev of events) {
         if (ev?.event_name) {
-          dispatchSyncEvent(String(ev.event_name), ev);
+          dispatchSyncEvent(String(ev.event_name), ev, true);
         }
       }
-      if (typeof batch?.latest_seq === 'number' && batch.latest_seq > this.lastAppliedSeq) {
-        this.lastAppliedSeq = batch.latest_seq;
+      const batchNextSeq =
+        typeof batch?.next_seq === 'number'
+          ? batch.next_seq
+          : events.length > 0 && typeof events[events.length - 1]?.seq === 'number'
+            ? Number(events[events.length - 1].seq)
+            : this.replayCursor;
+      this.replayCursor = Math.max(this.replayCursor, batchNextSeq);
+      if (this.replayCursor > this.lastAppliedSeq) {
+        this.lastAppliedSeq = this.replayCursor;
       }
-      if (batch?.has_more) {
+
+      if (batch?.has_more && this.replayCursor > 0) {
         this.socket?.emit('sync_resume', {
-          since_seq: this.lastAppliedSeq,
+          since_seq: this.replayCursor,
           account_id: this.activeAccountId,
         });
+      } else {
+        this.isReplaying = false;
+        const settledSeq = Math.max(
+          this.lastAppliedSeq,
+          this.replayCursor,
+          this.replayHighLiveSeq,
+          typeof batch?.latest_seq === 'number' ? batch.latest_seq : 0
+        );
+        this.lastAppliedSeq = settledSeq;
+        this.replayHighLiveSeq = 0;
       }
     });
 
@@ -287,6 +344,16 @@ class SocketService {
     return () => this.syncRecoveryListeners.delete(fn);
   }
 
+  onSyncRecoveryStarted(fn: Listener<any>): () => void {
+    this.syncRecoveryStartedListeners.add(fn);
+    return () => this.syncRecoveryStartedListeners.delete(fn);
+  }
+
+  onSyncHealthChanged(fn: Listener<any>): () => void {
+    this.syncHealthChangedListeners.add(fn);
+    return () => this.syncHealthChangedListeners.delete(fn);
+  }
+
   onSyncReconcileRequired(fn: Listener<any>): () => void {
     this.syncReconcileRequiredListeners.add(fn);
     return () => this.syncReconcileRequiredListeners.delete(fn);
@@ -294,8 +361,12 @@ class SocketService {
 
   emitSyncResume(sinceSeq?: number) {
     if (!this.socket || !this.isConnected) return;
+    const cursor = sinceSeq ?? this.lastAppliedSeq;
+    this.isReplaying = true;
+    this.replayCursor = cursor;
+    this.replayHighLiveSeq = Math.max(this.replayHighLiveSeq, cursor);
     this.socket.emit('sync_resume', {
-      since_seq: sinceSeq ?? this.lastAppliedSeq,
+      since_seq: cursor,
       account_id: this.activeAccountId,
     });
   }

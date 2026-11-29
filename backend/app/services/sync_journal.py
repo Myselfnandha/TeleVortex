@@ -21,8 +21,29 @@ logger = logging.getLogger("sync_journal")
 
 PROTOCOL_VERSION = 2
 MAX_JOURNAL_EVENTS_PER_SCOPE = 2000
-JOURNAL_TTL_SECONDS = 86400.0
+JOURNAL_TTL_SECONDS = 3600.0  # 1h hot replay window; stale sessions reconcile via HTTP
 MAX_MSG_INDEX_PER_SCOPE = 50000
+MSG_INDEX_TTL_SECONDS = 7 * 86400.0
+MAX_JOURNAL_TEXT_CHARS = 512
+
+
+def _redact_payload_for_storage(event_name: str, payload: Dict[str, Any]) -> Dict[str, Any]:
+    """Bounds stored text size in the hot journal while preserving sync metadata cleanly."""
+    clean = dict(payload)
+    if event_name in ("chat:message_new", "chat:message_edited") and isinstance(clean.get("message"), dict):
+        msg_copy = dict(clean["message"])
+        txt = msg_copy.get("text")
+        if isinstance(txt, str) and len(txt) > MAX_JOURNAL_TEXT_CHARS:
+            msg_copy["text"] = txt[:MAX_JOURNAL_TEXT_CHARS]
+            msg_copy["text_truncated"] = True
+        clean["message"] = msg_copy
+    elif event_name == "chats:dialog_delta" and isinstance(clean.get("delta"), dict):
+        d_copy = dict(clean["delta"])
+        lp = d_copy.get("last_message")
+        if isinstance(lp, str) and len(lp) > 120:
+            d_copy["last_message"] = lp[:120]
+        clean["delta"] = d_copy
+    return clean
 
 
 class SyncJournal:
@@ -43,6 +64,7 @@ class SyncJournal:
         # In-memory fast duplicate guard for `(tenant_id, account_id, event_id)`
         self._recent_event_ids: Set[str] = set()
         self._scope_event_counts: Dict[Tuple[str, str], int] = {}
+        self._scope_index_counts: Dict[Tuple[str, str], int] = {}
         self._write_ops_count: int = 0
 
     def _db_path(self) -> str:
@@ -64,6 +86,7 @@ class SyncJournal:
             if self._initialized_path == self._db_path():
                 return
             self._scope_event_counts.clear()
+            self._scope_index_counts.clear()
             async with self._connect() as db:
                 await db.execute("PRAGMA journal_mode=WAL;")
                 await db.execute(
@@ -207,18 +230,23 @@ class SyncJournal:
                         "canonical_peer_id": cid,
                         "ts": round(now, 3),
                     }
+                    stored = _redact_payload_for_storage(event_name, enriched)
                     cur = await db.execute(
                         """
                         INSERT OR IGNORE INTO sync_event_journal (
                             event_id, tenant_id, account_id, event_name, canonical_peer_id, revision, payload_json, created_at
                         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                         """,
-                        (eid, tid, aid, event_name, cid, rev, json.dumps(enriched), now),
+                        (eid, tid, aid, event_name, cid, rev, json.dumps(stored), now),
                     )
                     if cur.rowcount == 0:
                         return None
                     seq = int(cur.lastrowid)
                     enriched["seq"] = seq
+                    if event_name == "chat:message_deleted":
+                        del_ids = [int(i) for i in (payload.get("deleted_ids") or []) if isinstance(i, int)]
+                        if del_ids:
+                            await self._redact_deleted_from_journal_locked(db, tid, aid, cid, del_ids)
                     await self._maybe_prune_scope_locked(db, tid, aid, now, added=1)
                     await db.commit()
                     self._write_ops_count += 1
@@ -305,6 +333,110 @@ class SyncJournal:
                 """,
                 (tid, aid, purged_hi),
             )
+        if self._write_ops_count > 0 and self._write_ops_count % 200 == 0:
+            try:
+                await db.execute("PRAGMA wal_checkpoint(PASSIVE);")
+            except Exception:
+                pass
+
+    async def _redact_deleted_from_journal_locked(
+        self,
+        db: aiosqlite.Connection,
+        tid: str,
+        aid: str,
+        canon_cid: str,
+        deleted_ids: List[int],
+    ) -> None:
+        """Removes deleted message IDs from index and redacts message text from prior journal rows."""
+        if not deleted_ids:
+            return
+        id_set = {int(i) for i in deleted_ids if int(i) > 0}
+        if not id_set:
+            return
+        placeholders = ",".join("?" for _ in id_set)
+        await db.execute(
+            f"""
+            DELETE FROM sync_msg_peer_index
+            WHERE tenant_id = ? AND account_id = ? AND canonical_peer_id = ? AND msg_id IN ({placeholders})
+            """,
+            [tid, aid, canon_cid, *id_set],
+        )
+        rows = await (
+            await db.execute(
+                """
+                SELECT seq, payload_json FROM sync_event_journal
+                WHERE tenant_id = ? AND account_id = ? AND canonical_peer_id = ?
+                  AND event_name IN ('chat:message_new', 'chat:message_edited')
+                """,
+                (tid, aid, canon_cid),
+            )
+        ).fetchall()
+        for r in rows:
+            try:
+                p = json.loads(r["payload_json"])
+            except Exception:
+                continue
+            m = p.get("message") if isinstance(p, dict) else None
+            if isinstance(m, dict) and m.get("id") in id_set and m.get("text") != "[deleted]":
+                m["text"] = "[deleted]"
+                m.pop("media", None)
+                m["deleted"] = True
+                await db.execute(
+                    "UPDATE sync_event_journal SET payload_json = ? WHERE seq = ?",
+                    (json.dumps(p), int(r["seq"])),
+                )
+
+    async def _maybe_prune_msg_index_locked(
+        self,
+        db: aiosqlite.Connection,
+        tid: str,
+        aid: str,
+        now: float,
+        *,
+        added: int = 1,
+    ) -> None:
+        scope = (tid, aid)
+        cnt = self._scope_index_counts.get(scope)
+        if cnt is None:
+            row = await (
+                await db.execute(
+                    "SELECT COUNT(*) AS cnt FROM sync_msg_peer_index WHERE tenant_id = ? AND account_id = ?",
+                    (tid, aid),
+                )
+            ).fetchone()
+            cnt = int(row["cnt"]) if row else 0
+        else:
+            cnt += added
+        self._scope_index_counts[scope] = cnt
+
+        if cnt > self.max_index_per_scope or (self._write_ops_count > 0 and self._write_ops_count % 100 == 0):
+            cutoff = now - MSG_INDEX_TTL_SECONDS
+            await db.execute(
+                "DELETE FROM sync_msg_peer_index WHERE tenant_id = ? AND account_id = ? AND updated_at < ?",
+                (tid, aid, cutoff),
+            )
+            cur_row = await (
+                await db.execute(
+                    "SELECT COUNT(*) AS cnt FROM sync_msg_peer_index WHERE tenant_id = ? AND account_id = ?",
+                    (tid, aid),
+                )
+            ).fetchone()
+            actual_cnt = int(cur_row["cnt"]) if cur_row else 0
+            if actual_cnt > self.max_index_per_scope:
+                trim = actual_cnt - self.max_index_per_scope
+                await db.execute(
+                    """
+                    DELETE FROM sync_msg_peer_index
+                    WHERE rowid IN (
+                        SELECT rowid FROM sync_msg_peer_index
+                        WHERE tenant_id = ? AND account_id = ?
+                        ORDER BY updated_at ASC LIMIT ?
+                    )
+                    """,
+                    (tid, aid, trim),
+                )
+                actual_cnt = self.max_index_per_scope
+            self._scope_index_counts[scope] = actual_cnt
 
     async def replay_since(
         self,
@@ -355,6 +487,7 @@ class SyncJournal:
                     "events": [],
                 }
 
+            bounded_limit = max(1, min(int(limit), 500))
             rows = await (
                 await db.execute(
                     """
@@ -364,12 +497,12 @@ class SyncJournal:
                     ORDER BY seq ASC
                     LIMIT ?
                     """,
-                    (tid, aid, int(since_seq), max(1, min(int(limit), 2000)) + 1),
+                    (tid, aid, int(since_seq), bounded_limit + 1),
                 )
             ).fetchall()
 
-            has_more = len(rows) > limit
-            slice_rows = rows[:limit]
+            has_more = len(rows) > bounded_limit
+            slice_rows = rows[:bounded_limit]
             events = []
             for r in slice_rows:
                 try:
@@ -380,11 +513,13 @@ class SyncJournal:
                 ev["seq"] = int(r["seq"])
                 events.append(ev)
 
+            next_seq = int(slice_rows[-1]["seq"]) if slice_rows else int(since_seq)
             return {
                 "version": PROTOCOL_VERSION,
                 "reconcile_required": False,
                 "purged_before_seq": purged_before,
                 "latest_seq": latest_seq,
+                "next_seq": next_seq,
                 "has_more": has_more,
                 "events": events,
             }
@@ -414,29 +549,17 @@ class SyncJournal:
                     """,
                     batch,
                 )
-                # Bounded LRU trim per touched scope when huge
+                # Bounded LRU + TTL trim per touched scope cleanly inside TX
                 seen_scopes = {(b[0], b[1]) for b in batch}
+                now = time.time()
                 for tid, aid in seen_scopes:
-                    cnt_row = await (
-                        await db.execute(
-                            "SELECT COUNT(*) AS cnt FROM sync_msg_peer_index WHERE tenant_id = ? AND account_id = ?",
-                            (tid, aid),
-                        )
-                    ).fetchone()
-                    cnt = int(cnt_row["cnt"]) if cnt_row else 0
-                    if cnt > self.max_index_per_scope:
-                        trim = cnt - self.max_index_per_scope
-                        await db.execute(
-                            """
-                            DELETE FROM sync_msg_peer_index
-                            WHERE rowid IN (
-                                SELECT rowid FROM sync_msg_peer_index
-                                WHERE tenant_id = ? AND account_id = ?
-                                ORDER BY updated_at ASC LIMIT ?
-                            )
-                            """,
-                            (tid, aid, trim),
-                        )
+                    await self._maybe_prune_msg_index_locked(
+                        db,
+                        tid,
+                        aid,
+                        now,
+                        added=sum(1 for b in batch if b[0] == tid and b[1] == aid),
+                    )
                 await db.commit()
                 self._write_ops_count += 1
         return len(batch)
@@ -721,7 +844,16 @@ class SyncJournal:
                         event_id, tenant_id, account_id, event_name, canonical_peer_id, revision, payload_json, created_at
                     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                     """,
-                    (msg_event_id, tid, aid, "chat:message_new", cid, new_rev, json.dumps(msg_enriched), now),
+                    (
+                        msg_event_id,
+                        tid,
+                        aid,
+                        "chat:message_new",
+                        cid,
+                        new_rev,
+                        json.dumps(_redact_payload_for_storage("chat:message_new", msg_enriched)),
+                        now,
+                    ),
                 )
                 added = 0
                 if cur_m.rowcount == 0:
@@ -747,7 +879,16 @@ class SyncJournal:
                         event_id, tenant_id, account_id, event_name, canonical_peer_id, revision, payload_json, created_at
                     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                     """,
-                    (delta_event_id, tid, aid, "chats:dialog_delta", cid, new_rev, json.dumps(delta_enriched), now),
+                    (
+                        delta_event_id,
+                        tid,
+                        aid,
+                        "chats:dialog_delta",
+                        cid,
+                        new_rev,
+                        json.dumps(_redact_payload_for_storage("chats:dialog_delta", delta_enriched)),
+                        now,
+                    ),
                 )
                 if cur_d.rowcount == 0:
                     delta_enriched = None
@@ -755,6 +896,7 @@ class SyncJournal:
                     delta_enriched["seq"] = int(cur_d.lastrowid)
                     added += 1
 
+                await self._maybe_prune_msg_index_locked(db, tid, aid, now, added=1)
                 if added > 0:
                     await self._maybe_prune_scope_locked(db, tid, aid, now, added=added)
                 await db.commit()
@@ -775,10 +917,12 @@ class SyncJournal:
         async with self._lock:
             if account_id is not None:
                 self._scope_event_counts.pop((tid, str(account_id)), None)
+                self._scope_index_counts.pop((tid, str(account_id)), None)
             else:
-                for k in list(self._scope_event_counts.keys()):
-                    if k[0] == tid:
-                        self._scope_event_counts.pop(k, None)
+                for m in (self._scope_event_counts, self._scope_index_counts):
+                    for k in list(m.keys()):
+                        if k[0] == tid:
+                            m.pop(k, None)
             self._recent_event_ids.clear()
             async with self._connect() as db:
                 if account_id is not None:
@@ -789,6 +933,10 @@ class SyncJournal:
                     for tbl in ("sync_event_journal", "sync_journal_meta", "sync_msg_peer_index", "sync_peer_watermarks"):
                         await db.execute(f"DELETE FROM {tbl} WHERE tenant_id = ?", (tid,))
                 await db.commit()
+                try:
+                    await db.execute("PRAGMA wal_checkpoint(TRUNCATE);")
+                except Exception:
+                    pass
 
 
 sync_journal = SyncJournal()

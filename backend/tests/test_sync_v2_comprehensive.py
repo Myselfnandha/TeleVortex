@@ -389,7 +389,9 @@ async def test_phase2_coordinator_ordering_retry_dedup_download_skip_and_cinema_
         assert ev_names.count("chat:message_new") == 2  # 501 once + 502 once
         assert ev_names.count("chat:message_edited") == 1
         assert "chats:dialog_updated" not in ev_names
-        assert all(p.get("version") == 2 and p.get("canonical_peer_id") == ch_marked for _, p, _ in emitted)
+        domain_events = [(n, p, c) for n, p, c in emitted if n.startswith(("chat:", "chats:"))]
+        assert len(domain_events) >= 4
+        assert all(p.get("version") == 2 and p.get("canonical_peer_id") == ch_marked for _, p, _ in domain_events)
 
         # Test incomplete UpdateDeleteMessages lacking chat_id attributes private peer via index!
         dm_peer = PeerUser(4242)

@@ -104,6 +104,7 @@ class _StagingTelegramClient:
         self.messages[self.self_id] = []
         self.next_id = 101
         self.alpha_delay_s = 0.0
+        self.dialogs_delay_s = 0.0
 
     def is_connected(self) -> bool:
         return True
@@ -126,7 +127,7 @@ class _StagingTelegramClient:
     async def get_dialogs(self, folder=0, limit=None):
         if folder == 1:
             return []
-        return [
+        snap = [
             SimpleNamespace(
                 id=self.alpha_id,
                 entity=self.alpha_entity,
@@ -142,7 +143,7 @@ class _StagingTelegramClient:
                 id=self.beta_id,
                 entity=self.beta_entity,
                 name="Beta Fast Channel",
-                unread_count=0,
+                unread_count=self.unread.get(self.beta_id, 0),
                 pinned=False,
                 date=datetime.now(timezone.utc),
                 is_channel=True,
@@ -150,6 +151,9 @@ class _StagingTelegramClient:
                 message=self.messages[self.beta_id][-1],
             ),
         ]
+        if self.dialogs_delay_s > 0:
+            await asyncio.sleep(self.dialogs_delay_s)
+        return snap
 
     async def __call__(self, req):
         return None
@@ -390,5 +394,142 @@ def test_sync_v2_e2e_browser_workflows(staging_env):
         page.on("request", lambda req: idle_requests.append(req.url) if "/messages" in req.url or "/reconcile" in req.url else None)
         page.wait_for_timeout(3000)
         assert idle_requests == [], f"Unexpected background polling while chat closed: {idle_requests}"
+
+        browser.close()
+
+
+def test_sync_v2_adversarial_ui_protocols_and_latency(staging_env):
+    """Adversarial Chromium E2E test for reverse-order edits, delete-before-new,
+    stale dialog snapshots racing with newer deltas, MTProto degraded health signaling,
+    paginated replay mid-stream live push, and p50/p95/p99 UI latency gate (<500ms)."""
+    import app.socket_handlers as sh_mod
+
+    tg: _StagingTelegramClient = staging_env.tg
+    loop: asyncio.AbstractEventLoop = staging_env.loop
+
+    def run_on_server(coro):
+        return asyncio.run_coroutine_threadsafe(coro, loop).result(timeout=10)
+
+    with sync_playwright() as p:
+        browser = p.chromium.launch(headless=True)
+        context = browser.new_context(viewport={"width": 1440, "height": 900})
+        page = context.new_page()
+
+        dock = page.locator("#telegram-chat-dock")
+        page.goto(staging_env.base_url, wait_until="domcontentloaded")
+        dock.get_by_text("Alpha Sync Peer").first.wait_for(timeout=15000)
+        dock.get_by_text("Alpha Sync Peer").first.click()
+        dock.get_by_text("Alpha Msg #100").first.wait_for(timeout=10000)
+        dock.locator('[data-testid="sync-health-dot"][data-sync-health="live"]').wait_for(timeout=10000)
+
+        # 1. Reverse-order multiple edits: newer v2 (14:20) arrives first, older v1 (14:10) arrives late -> keeps v2!
+        mid_edit = tg.next_id
+        tg.next_id += 1
+        base_msg = _mk_staging_msg(mid_edit, "Edit Base Text", peer=PeerUser(tg.alpha_id))
+        tg.messages[tg.alpha_id].append(base_msg)
+        run_on_server(tg.dispatch(events.NewMessage, SimpleNamespace(message=base_msg, chat=tg.alpha_entity)))
+        dock.get_by_text("Edit Base Text").first.wait_for(timeout=10000)
+
+        newer_edit = _mk_msg = SimpleNamespace(
+            **{
+                **base_msg.__dict__,
+                "message": "Edit Revision V2 Final",
+                "raw_text": "Edit Revision V2 Final",
+                "edit_date": datetime(2026, 11, 30, 14, 20, 0, tzinfo=timezone.utc),
+            }
+        )
+        older_edit = SimpleNamespace(
+            **{
+                **base_msg.__dict__,
+                "message": "Edit Revision V1 Stale",
+                "raw_text": "Edit Revision V1 Stale",
+                "edit_date": datetime(2026, 11, 30, 14, 10, 0, tzinfo=timezone.utc),
+            }
+        )
+        run_on_server(tg.dispatch(events.MessageEdited, SimpleNamespace(message=newer_edit, chat=tg.alpha_entity)))
+        dock.get_by_text("Edit Revision V2 Final").first.wait_for(timeout=10000)
+        run_on_server(tg.dispatch(events.MessageEdited, SimpleNamespace(message=older_edit, chat=tg.alpha_entity)))
+        page.wait_for_timeout(200)
+        assert dock.get_by_text("Edit Revision V2 Final").first.is_visible()
+        assert dock.get_by_text("Edit Revision V1 Stale").count() == 0
+
+        # 2. Delete-before-new & delete-before-edit arrival order -> late message/edit MUST NOT resurrect!
+        mid_ghost = tg.next_id
+        tg.next_id += 1
+        run_on_server(
+            tg.dispatch(
+                events.MessageDeleted,
+                SimpleNamespace(deleted_ids=[mid_ghost], chat_id=tg.alpha_id, peer=PeerUser(tg.alpha_id)),
+            )
+        )
+        page.wait_for_timeout(120)
+        ghost_msg = _mk_staging_msg(mid_ghost, "Zombie Message After Delete", peer=PeerUser(tg.alpha_id))
+        run_on_server(tg.dispatch(events.NewMessage, SimpleNamespace(message=ghost_msg, chat=tg.alpha_entity)))
+        ghost_edit = SimpleNamespace(
+            **{
+                **ghost_msg.__dict__,
+                "message": "Zombie Edit After Delete",
+                "raw_text": "Zombie Edit After Delete",
+                "edit_date": datetime(2026, 11, 30, 14, 25, 0, tzinfo=timezone.utc),
+            }
+        )
+        run_on_server(tg.dispatch(events.MessageEdited, SimpleNamespace(message=ghost_edit, chat=tg.alpha_entity)))
+        page.wait_for_timeout(200)
+        assert dock.get_by_text("Zombie Message After Delete").count() == 0
+        assert dock.get_by_text("Zombie Edit After Delete").count() == 0
+
+        # 3. MTProto degraded health signaled while Socket.IO remains connected -> UI reflects degraded -> recovers to live!
+        run_on_server(
+            sh_mod.emit_scoped_event(
+                "sync:health_changed",
+                {"version": 2, "tenant_id": "default", "account_id": str(tg.self_id), "sync_health": "degraded"},
+            )
+        )
+        dock.locator('[data-testid="sync-health-dot"][data-sync-health="degraded"]').wait_for(timeout=10000)
+        run_on_server(
+            sh_mod.emit_scoped_event(
+                "sync:health_changed",
+                {"version": 2, "tenant_id": "default", "account_id": str(tg.self_id), "sync_health": "live"},
+            )
+        )
+        dock.locator('[data-testid="sync-health-dot"][data-sync-health="live"]').wait_for(timeout=10000)
+
+        # 4. Stale dialog snapshot vs newer dialog delta: navigate to chat list, start slow refresh, then push newer unread delta
+        dock.get_by_role("button", name="Back to Telegram Chats").click()
+        dock.get_by_text("Beta Fast Channel").first.wait_for(timeout=5000)
+        beta_btn = dock.locator("button", has_text="Beta Fast Channel").first
+        tg.dialogs_delay_s = 0.6
+        dock.get_by_role("button", name="Refresh dialogs").click()
+        page.wait_for_timeout(80)
+        new_beta_msg = _mk_staging_msg(tg.next_id, "Beta Delta Over Stale Snapshot", peer=PeerChannel(8002))
+        tg.next_id += 1
+        tg.messages[tg.beta_id].append(new_beta_msg)
+        run_on_server(tg.dispatch(events.NewMessage, SimpleNamespace(message=new_beta_msg, chat=tg.beta_entity)))
+        beta_btn.get_by_text("1", exact=True).wait_for(timeout=5000)
+        page.wait_for_timeout(750)
+        assert beta_btn.get_by_text("1", exact=True).is_visible()
+        tg.dialogs_delay_s = 0.0
+
+        # 5. Live end-to-end message delivery latency measurement (25 consecutive messages)
+        dock.get_by_text("Alpha Sync Peer").first.click()
+        dock.get_by_text("Edit Revision V2 Final").first.wait_for(timeout=10000)
+        latencies_ms: list[float] = []
+        for idx in range(25):
+            mid_l = tg.next_id
+            tg.next_id += 1
+            marker = f"PerfProbe_{idx}_{mid_l}"
+            lmsg = _mk_staging_msg(mid_l, marker, peer=PeerUser(tg.alpha_id))
+            tg.messages[tg.alpha_id].append(lmsg)
+            t0 = time.perf_counter()
+            run_on_server(tg.dispatch(events.NewMessage, SimpleNamespace(message=lmsg, chat=tg.alpha_entity)))
+            dock.get_by_text(marker).first.wait_for(timeout=5000)
+            latencies_ms.append((time.perf_counter() - t0) * 1000.0)
+
+        latencies_ms.sort()
+        p50 = latencies_ms[len(latencies_ms) // 2]
+        p95 = latencies_ms[int(len(latencies_ms) * 0.95) - 1]
+        p99 = latencies_ms[-1]
+        print(f"UI_LATENCY_MS p50={p50:.2f} p95={p95:.2f} p99={p99:.2f}")
+        assert p95 < 500.0, f"E2E UI latency p95={p95:.2f}ms exceeded 500ms budget!"
 
         browser.close()

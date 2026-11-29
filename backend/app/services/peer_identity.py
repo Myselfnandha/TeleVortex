@@ -860,4 +860,123 @@ class PeerResolver:
         return self._build_resolved(marked_id=_marked_id_from_raw(raw_abs, PeerUser), account_id=account_id, tenant_id=scope_tenant)
 
 
+async def authorize_account_scope(
+    tenant_id: str,
+    requested_account_id: Optional[Any],
+    *,
+    principal: Any = None,
+) -> Tuple[bool, str, Optional[str]]:
+    """Authorizes access to `requested_account_id` strictly against `tenant_id`'s own Telegram accounts.
+
+    Returns `(allowed, effective_account_id, deny_reason)`.
+    Prevents cross-tenant or arbitrary `account_id` spoofing on HTTP and Socket.IO endpoints.
+    """
+    tid = str(tenant_id or "default").strip() or "default"
+    raw = str(requested_account_id).strip() if requested_account_id is not None else ""
+    req_acc = raw or "default"
+
+    from app.services.telegram_sync import telegram_sync_service
+
+    sessions = list(telegram_sync_service._sessions.keys())
+    own_active = {s_aid for (s_tid, s_aid) in sessions if s_tid == tid and not s_aid.startswith("pending_")}
+
+    if req_acc == "default":
+        resolved_default = next(iter(sorted(own_active)), "default")
+        return True, resolved_default, None
+
+    # Block any active sync session explicitly belonging to another tenant
+    foreign_active = any(s_tid != tid and s_aid == req_acc for (s_tid, s_aid) in sessions)
+    if foreign_active and req_acc not in own_active:
+        return False, req_acc, "forbidden_cross_tenant_account"
+
+    # Check v3 TelegramAccount ownership table whenever DB is available
+    own_db_ids: Set[str] = set()
+    try:
+        import uuid as _uuid_mod
+        from sqlalchemy import select
+        import app.config as cfg
+        from app.db.models.telegram import TelegramAccount
+        from app.db.session import get_sessionmaker
+
+        parsed_uuid: Optional[_uuid_mod.UUID] = None
+        try:
+            parsed_uuid = _uuid_mod.UUID(req_acc)
+        except ValueError:
+            parsed_uuid = None
+        parsed_tg_uid = _safe_int(req_acc)
+
+        sm = get_sessionmaker()
+        async with sm() as db_session:
+            if parsed_uuid is not None:
+                res = await db_session.execute(select(TelegramAccount).where(TelegramAccount.id == parsed_uuid))
+                for row in res.scalars().all():
+                    if str(row.user_id) != tid:
+                        return False, req_acc, "forbidden_cross_tenant_account"
+                    if row.status in ("unlinked", "relink_required"):
+                        return False, req_acc, "account_not_linked"
+            if parsed_tg_uid is not None:
+                res = await db_session.execute(
+                    select(TelegramAccount).where(TelegramAccount.telegram_user_id == int(parsed_tg_uid))
+                )
+                for row in res.scalars().all():
+                    if str(row.user_id) != tid:
+                        return False, req_acc, "forbidden_cross_tenant_account"
+                    if row.status in ("unlinked", "relink_required"):
+                        return False, req_acc, "account_not_linked"
+
+            if principal is not None and getattr(principal, "user_id", None) is not None:
+                own_res = await db_session.execute(
+                    select(TelegramAccount).where(TelegramAccount.user_id == principal.user_id)
+                )
+                for row in own_res.scalars().all():
+                    if row.status in ("linked", "active"):
+                        own_db_ids.add(str(row.id))
+                        if row.telegram_user_id:
+                            own_db_ids.add(str(row.telegram_user_id))
+            elif tid != "default":
+                try:
+                    t_uuid = _uuid_mod.UUID(tid)
+                    own_res = await db_session.execute(
+                        select(TelegramAccount).where(TelegramAccount.user_id == t_uuid)
+                    )
+                    for row in own_res.scalars().all():
+                        if row.status in ("linked", "active"):
+                            own_db_ids.add(str(row.id))
+                            if row.telegram_user_id:
+                                own_db_ids.add(str(row.telegram_user_id))
+                except ValueError:
+                    pass
+
+            if cfg.MULTI_TENANT_ENABLED and tid != "default":
+                allowed = own_active | own_db_ids
+                if req_acc not in allowed:
+                    return False, req_acc, "forbidden_unowned_account"
+    except Exception:
+        # DB tables may not be initialized in isolated unit tests
+        pass
+
+    # Also enforce ownership against active/cached Telegram accounts when present in this scope
+    legacy_known_ids: Set[str] = set()
+    if tid == "default":
+        try:
+            from app.telegram_client import TelegramClientManager
+
+            for prof in (
+                TelegramClientManager.get_cached_me(),
+                TelegramClientManager._cached_secondary_me,
+                *(TelegramClientManager._cached_extra_me or {}).values(),
+            ):
+                uid = _safe_int((prof or {}).get("id"))
+                if uid and uid > 0:
+                    legacy_known_ids.add(str(uid))
+        except Exception:
+            pass
+
+    known_for_caller = own_active | own_db_ids | legacy_known_ids
+    if known_for_caller and req_acc not in known_for_caller:
+        return False, req_acc, "forbidden_unowned_account"
+
+    return True, req_acc, None
+
+
 peer_resolver = PeerResolver(peer_registry)

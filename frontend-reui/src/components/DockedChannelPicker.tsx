@@ -175,10 +175,11 @@ export const DockedChannelPicker: React.FC<DockedChannelPickerProps> = ({
   const loadChats = useCallback(async (forceRefresh = false) => {
     setLoading(true);
     setLoadError(null);
+    const fetchStartedAt = Date.now();
     try {
       const data = await api.getChats(forceRefresh);
-      chatSyncStore.setDialogs(data);
-      setLocalChatsFallback(data);
+      chatSyncStore.setDialogs(data, fetchStartedAt);
+      setLocalChatsFallback(chatSyncStore.getDialogs());
     } catch (e: any) {
       setLoadError(e?.message || 'Failed to load chats.');
     } finally {
@@ -193,11 +194,12 @@ export const DockedChannelPicker: React.FC<DockedChannelPickerProps> = ({
       if (!active) return;
       setLoading(true);
       setLoadError(null);
+      const fetchStartedAt = Date.now();
       try {
         const data = await api.getChats(false);
         if (active) {
-          chatSyncStore.setDialogs(data);
-          setLocalChatsFallback(data);
+          chatSyncStore.setDialogs(data, fetchStartedAt);
+          setLocalChatsFallback(chatSyncStore.getDialogs());
         }
       } catch (e: any) {
         if (active) setLoadError(e?.message || 'Failed to load chats.');

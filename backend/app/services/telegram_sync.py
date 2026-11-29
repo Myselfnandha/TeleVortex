@@ -47,6 +47,127 @@ VIDEO_EXTENSIONS = {".mp4", ".mkv", ".avi", ".mov", ".webm", ".flv", ".wmv", ".m
 
 _MAX_DEDUP_KEYS = 4096
 _DEFAULT_CATCHUP_RETRIES = 4
+_DEFAULT_SETTLE_TIMEOUT_S = 6.0
+
+
+def evaluate_client_sync_health(
+    client: Any,
+    *,
+    is_recovering: bool = False,
+    last_catchup_ok: Optional[bool] = None,
+    last_error: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Evaluates MTProto transport connectivity separately from Telethon update-loop health."""
+    if client is None:
+        return {
+            "transport_connected": False,
+            "updates_enabled": False,
+            "updates_healthy": False,
+            "pending_diff": False,
+            "pending_gaps": 0,
+            "pending_tasks": 0,
+            "updates_error": last_error or "no_client",
+            "sync_health": "disconnected",
+        }
+
+    try:
+        transport_connected = bool(client.is_connected()) if callable(getattr(client, "is_connected", None)) else True
+    except Exception:
+        transport_connected = False
+
+    updates_enabled = not bool(getattr(client, "_no_updates", False))
+    updates_handle = getattr(client, "_updates_handle", None)
+    updates_error_obj = getattr(client, "_updates_error", None)
+    updates_error = str(updates_error_obj) if updates_error_obj is not None else last_error
+
+    updates_queue = getattr(client, "_updates_queue", None)
+    msg_box = getattr(client, "_message_box", None)
+    handler_tasks = getattr(client, "_event_handler_tasks", None)
+
+    queue_pending = False
+    if updates_queue is not None and callable(getattr(updates_queue, "empty", None)):
+        try:
+            queue_pending = not updates_queue.empty()
+        except Exception:
+            queue_pending = False
+
+    getting_diff_for = getattr(msg_box, "getting_diff_for", None) if msg_box is not None else None
+    possible_gaps = getattr(msg_box, "possible_gaps", None) if msg_box is not None else None
+    pending_diff = bool(getting_diff_for) or queue_pending
+    pending_gaps = len(possible_gaps) if possible_gaps is not None else 0
+    pending_tasks = len(handler_tasks) if handler_tasks is not None else 0
+
+    loop_alive = True
+    if updates_handle is not None and callable(getattr(updates_handle, "done", None)):
+        loop_alive = not updates_handle.done()
+
+    updates_healthy = (
+        transport_connected
+        and updates_enabled
+        and loop_alive
+        and (updates_error_obj is None)
+        and (last_catchup_ok is not False)
+    )
+
+    if not transport_connected:
+        sync_health = "disconnected"
+    elif is_recovering or pending_diff:
+        sync_health = "recovering"
+    elif not updates_healthy:
+        sync_health = "degraded"
+    else:
+        sync_health = "live"
+
+    return {
+        "transport_connected": transport_connected,
+        "updates_enabled": updates_enabled,
+        "updates_healthy": updates_healthy,
+        "pending_diff": pending_diff,
+        "pending_gaps": pending_gaps,
+        "pending_tasks": pending_tasks,
+        "updates_error": updates_error,
+        "sync_health": sync_health,
+    }
+
+
+async def wait_for_catch_up_settled(client: Any, *, timeout: float = _DEFAULT_SETTLE_TIMEOUT_S) -> Tuple[bool, Optional[str]]:
+    """Waits for Telethon's background `_update_loop` to drain queued catch-up differences and handlers.
+
+    Telethon `catch_up()` returns immediately after enqueuing `UpdatesTooLong()`. If the client exposes
+    Telethon's update queue / message box internals, wait up to `timeout` seconds for them to settle.
+    Mock test clients lacking those internals settle immediately.
+    """
+    if client is None:
+        return False, "no_client"
+
+    has_internals = any(
+        getattr(client, attr, None) is not None
+        for attr in ("_updates_queue", "_message_box", "_updates_handle", "_event_handler_tasks")
+    )
+    if not has_internals:
+        return True, None
+
+    deadline = time.monotonic() + max(0.05, float(timeout))
+    # Yield once so `_update_loop` gets a turn to dequeue UpdatesTooLong pushed by catch_up()
+    await asyncio.sleep(0)
+
+    while time.monotonic() < deadline:
+        snap = evaluate_client_sync_health(client)
+        if not snap["transport_connected"]:
+            return False, "transport_disconnected"
+        if getattr(client, "_updates_error", None) is not None:
+            return False, str(getattr(client, "_updates_error"))
+        updates_handle = getattr(client, "_updates_handle", None)
+        if updates_handle is not None and callable(getattr(updates_handle, "done", None)) and updates_handle.done():
+            return False, "update_loop_stopped"
+        if not snap["pending_diff"] and snap["pending_gaps"] == 0 and snap["pending_tasks"] == 0:
+            return True, None
+        await asyncio.sleep(0.04)
+
+    snap = evaluate_client_sync_health(client)
+    if not snap["pending_diff"] and snap["pending_gaps"] == 0 and snap["pending_tasks"] == 0 and snap["updates_healthy"]:
+        return True, None
+    return False, f"settle_timeout(pending_diff={snap['pending_diff']},gaps={snap['pending_gaps']},tasks={snap['pending_tasks']})"
 
 
 def canonicalize_chat_id(chat_id: Union[int, str], my_id: Optional[int] = None) -> Tuple[str, List[str]]:
@@ -138,17 +259,120 @@ class AccountSyncSession:
         self._dedup: OrderedDict[str, float] = OrderedDict()
         self._catchup_lock = asyncio.Lock()
         self._catchup_task: Optional[asyncio.Task] = None
+        self._watch_task: Optional[asyncio.Task] = None
+        self._watch_interval_s: float = 5.0
         self._active_tasks: Set[asyncio.Task] = set()
+        self._cinema_locks: Dict[str, asyncio.Lock] = {}
         self._stopped = False
+        self._generation: int = 0
+        self._is_recovering: bool = False
+        self._last_catchup_ok: Optional[bool] = None
+        self._last_catchup_settled: Optional[bool] = None
+        self._last_error: Optional[str] = None
+        self._last_update_at: float = 0.0
+        self._last_reported_health: str = "live"
         self.metrics: Dict[str, int] = {
             "events_received": 0,
             "events_emitted": 0,
             "dedup_suppressed": 0,
             "catch_up_runs": 0,
             "catch_up_failures": 0,
+            "catch_up_unsettled": 0,
             "cinema_isolated_errors": 0,
             "deleted_unattributed": 0,
         }
+
+    def _get_cinema_lock(self, canon_cid: str) -> asyncio.Lock:
+        lock = self._cinema_locks.get(canon_cid)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._cinema_locks[canon_cid] = lock
+        return lock
+
+    def get_health_snapshot(self) -> Dict[str, Any]:
+        primary = self._primary_client()
+        snap = evaluate_client_sync_health(
+            primary,
+            is_recovering=self._is_recovering,
+            last_catchup_ok=self._last_catchup_ok,
+            last_error=self._last_error,
+        )
+        snap.update(
+            {
+                "last_catchup_ok": self._last_catchup_ok,
+                "last_catchup_settled": self._last_catchup_settled,
+                "last_update_at": self._last_update_at,
+            }
+        )
+        return snap
+
+    async def _emit_health_if_changed(self, *, force: bool = False) -> None:
+        snap = self.get_health_snapshot()
+        cur_health = str(snap["sync_health"])
+        if not force and cur_health == self._last_reported_health:
+            return
+        self._last_reported_health = cur_health
+        await self._emit_custom_event(
+            "sync:health_changed",
+            {
+                "version": PROTOCOL_VERSION,
+                "tenant_id": self.tenant_id,
+                "account_id": self.account_id,
+                **snap,
+                "ts": round(time.time(), 3),
+            },
+        )
+
+    async def _emit_custom_event(self, event_name: str, data: Dict[str, Any]) -> None:
+        target_uid = _socket_target_user_id(self.tenant_id)
+        try:
+            from app.socket_handlers import emit_scoped_event
+
+            await emit_scoped_event(event_name, data, user_id=target_uid)
+        except Exception as exc:
+            logger.debug(f"Scoped control emit notice for {event_name}: {exc}")
+
+    def _ensure_health_watcher(self) -> None:
+        if self._watch_task is not None and not self._watch_task.done():
+            return
+        try:
+            asyncio.get_running_loop()
+            self._watch_task = spawn_background_task(
+                self._watch_health_loop(),
+                name=f"sync_health_watch_{self.tenant_id}_{self.account_id}",
+                task_logger=logger,
+            )
+        except RuntimeError:
+            pass
+
+    async def _watch_health_loop(self) -> None:
+        """Purely in-memory health monitor detecting silent MTProto drops/reconnects and dead update loops."""
+        prev_connected: Optional[bool] = None
+        while not self._stopped and self.clients:
+            try:
+                await asyncio.sleep(self._watch_interval_s)
+                if self._stopped or not self.clients:
+                    break
+                primary = self._primary_client()
+                if primary is None:
+                    continue
+                snap = self.get_health_snapshot()
+                now_conn = bool(snap["transport_connected"])
+
+                # Detect silent MTProto disconnect -> reconnect (Telethon 1.45 _handle_auto_reconnect bug skips catch_up)
+                if prev_connected is False and now_conn:
+                    logger.info(
+                        f"Detected silent MTProto transport reconnect (tenant={self.tenant_id}, acct={self.account_id}); triggering recovery"
+                    )
+                    await self.trigger_recovery(reason="mtproto_reconnected")
+                elif snap["sync_health"] != self._last_reported_health:
+                    await self._emit_health_if_changed()
+
+                prev_connected = now_conn
+            except asyncio.CancelledError:
+                break
+            except Exception as exc:
+                logger.debug(f"Sync health watcher notice ({self.tenant_id}/{self.account_id}): {exc}")
 
     def _track_task(self, coro, *, name: str) -> asyncio.Task:
         t = spawn_background_task(coro, name=name, task_logger=logger)
@@ -205,6 +429,7 @@ class AccountSyncSession:
             pass
 
         self.clients[cid] = _AttachedClientRecord(client=client, handlers=registered)
+        self._ensure_health_watcher()
         return True
 
     def detach_client(self, client: Any) -> bool:
@@ -223,6 +448,7 @@ class AccountSyncSession:
 
     async def stop(self) -> None:
         self._stopped = True
+        self._generation += 1
         for cid in list(self.clients.keys()):
             rec = self.clients.get(cid)
             if rec:
@@ -230,13 +456,17 @@ class AccountSyncSession:
         tasks = list(self._active_tasks)
         if self._catchup_task and not self._catchup_task.done():
             tasks.append(self._catchup_task)
+        if self._watch_task and not self._watch_task.done():
+            tasks.append(self._watch_task)
         for t in tasks:
             if not t.done():
                 t.cancel()
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
         self._active_tasks.clear()
+        self._cinema_locks.clear()
         self._catchup_task = None
+        self._watch_task = None
 
     def _primary_client(self) -> Any:
         for rec in self.clients.values():
@@ -253,8 +483,9 @@ class AccountSyncSession:
         reason: str = "startup",
         max_retries: int = _DEFAULT_CATCHUP_RETRIES,
         base_backoff: float = 1.0,
+        settle_timeout: float = _DEFAULT_SETTLE_TIMEOUT_S,
     ) -> bool:
-        """Runs single-flight `client.catch_up()` with bounded retries & exponential backoff."""
+        """Runs single-flight `client.catch_up()` + settling verification with bounded retries & backoff."""
         if self._stopped or not self.clients:
             return False
 
@@ -264,7 +495,12 @@ class AccountSyncSession:
                 task = existing
             else:
                 task = self._track_task(
-                    self._execute_catch_up_with_retry(reason=reason, max_retries=max_retries, base_backoff=base_backoff),
+                    self._execute_catch_up_with_retry(
+                        reason=reason,
+                        max_retries=max_retries,
+                        base_backoff=base_backoff,
+                        settle_timeout=settle_timeout,
+                    ),
                     name=f"sync_catchup_{self.tenant_id}_{self.account_id}",
                 )
                 self._catchup_task = task
@@ -274,53 +510,122 @@ class AccountSyncSession:
         except asyncio.CancelledError:
             return False
 
+    async def trigger_recovery(
+        self,
+        *,
+        reason: str = "network_restored",
+        settle_timeout: float = _DEFAULT_SETTLE_TIMEOUT_S,
+    ) -> bool:
+        """Runs full catch-up recovery lifecycle and emits truthful recovery/health control events."""
+        await self._emit_custom_event(
+            "sync:recovery_started",
+            {
+                "version": PROTOCOL_VERSION,
+                "tenant_id": self.tenant_id,
+                "account_id": self.account_id,
+                "reason": reason,
+                "ts": round(time.time(), 3),
+            },
+        )
+        ok = await self.run_catch_up_single_flight(reason=reason, settle_timeout=settle_timeout)
+        snap = self.get_health_snapshot()
+        await self._emit_health_if_changed(force=True)
+        if ok:
+            await self._emit_custom_event(
+                "sync:recovery_completed",
+                {
+                    "version": PROTOCOL_VERSION,
+                    "tenant_id": self.tenant_id,
+                    "account_id": self.account_id,
+                    "reason": reason,
+                    "updates_settled": bool(self._last_catchup_settled),
+                    "reconcile_recommended": True,
+                    "sync_health": snap["sync_health"],
+                    "ts": round(time.time(), 3),
+                },
+            )
+        return ok
+
     async def _execute_catch_up_with_retry(
         self,
         *,
         reason: str,
         max_retries: int,
         base_backoff: float,
+        settle_timeout: float = _DEFAULT_SETTLE_TIMEOUT_S,
     ) -> bool:
-        for attempt in range(max_retries + 1):
-            if self._stopped:
-                return False
-            client = self._primary_client()
-            if client is None:
-                return False
-            catch_fn = getattr(client, "catch_up", None)
-            if not callable(catch_fn):
-                return False
-            try:
-                is_conn = getattr(client, "is_connected", lambda: True)
-                if callable(is_conn) and not is_conn():
-                    conn_fn = getattr(client, "connect", None)
-                    if callable(conn_fn):
-                        await asyncio.wait_for(conn_fn(), timeout=12.0)
+        self._is_recovering = True
+        await self._emit_health_if_changed()
+        try:
+            for attempt in range(max_retries + 1):
+                if self._stopped:
+                    return False
+                client = self._primary_client()
+                if client is None:
+                    self._last_catchup_ok = False
+                    self._last_error = "no_client"
+                    return False
+                catch_fn = getattr(client, "catch_up", None)
+                if not callable(catch_fn):
+                    self._last_catchup_ok = False
+                    self._last_error = "no_catch_up_method"
+                    return False
+                try:
+                    is_conn = getattr(client, "is_connected", lambda: True)
+                    if callable(is_conn) and not is_conn():
+                        conn_fn = getattr(client, "connect", None)
+                        if callable(conn_fn):
+                            await asyncio.wait_for(conn_fn(), timeout=12.0)
 
-                self.metrics["catch_up_runs"] += 1
-                await asyncio.wait_for(catch_fn(), timeout=20.0)
-                logger.info(f"Sync catch_up succeeded (tenant={self.tenant_id}, acct={self.account_id}, reason={reason})")
-                return True
-            except asyncio.CancelledError:
-                raise
-            except FloodWaitError as fw:
-                self.metrics["catch_up_failures"] += 1
-                wait_s = min(30.0, max(1.0, float(getattr(fw, "seconds", 2) or 2)))
-                if attempt >= max_retries:
-                    logger.warning(f"Sync catch_up hit FloodWait({fw.seconds}s) and exhausted retries")
-                    return False
-                await asyncio.sleep(wait_s)
-            except Exception as exc:
-                self.metrics["catch_up_failures"] += 1
-                if attempt >= max_retries:
-                    logger.warning(
-                        f"Sync catch_up failed after {max_retries + 1} attempts "
-                        f"(tenant={self.tenant_id}, acct={self.account_id}): {exc}"
+                    self.metrics["catch_up_runs"] += 1
+                    await asyncio.wait_for(catch_fn(), timeout=20.0)
+                    settled, settle_err = await wait_for_catch_up_settled(client, timeout=settle_timeout)
+                    self._last_catchup_settled = settled
+                    if not settled:
+                        self.metrics["catch_up_unsettled"] += 1
+                        self._last_error = settle_err
+                        if attempt < max_retries and settle_err in ("update_loop_stopped",):
+                            raise RuntimeError(f"Telethon update loop unhealthy: {settle_err}")
+                        self._last_catchup_ok = False if settle_err in ("transport_disconnected", "update_loop_stopped") else True
+                        logger.warning(
+                            f"Sync catch_up enqueued but update loop unsettled "
+                            f"(tenant={self.tenant_id}, acct={self.account_id}, reason={reason}, detail={settle_err})"
+                        )
+                        return bool(self._last_catchup_ok)
+
+                    self._last_catchup_ok = True
+                    self._last_error = None
+                    logger.info(
+                        f"Sync catch_up succeeded & settled (tenant={self.tenant_id}, acct={self.account_id}, reason={reason})"
                     )
-                    return False
-                delay = min(16.0, base_backoff * (2 ** attempt))
-                await asyncio.sleep(delay)
-        return False
+                    return True
+                except asyncio.CancelledError:
+                    raise
+                except FloodWaitError as fw:
+                    self.metrics["catch_up_failures"] += 1
+                    self._last_catchup_ok = False
+                    self._last_error = f"FloodWaitError({getattr(fw, 'seconds', 2)}s)"
+                    wait_s = min(30.0, max(1.0, float(getattr(fw, "seconds", 2) or 2)))
+                    if attempt >= max_retries:
+                        logger.warning(f"Sync catch_up hit FloodWait({fw.seconds}s) and exhausted retries")
+                        return False
+                    await asyncio.sleep(wait_s)
+                except Exception as exc:
+                    self.metrics["catch_up_failures"] += 1
+                    self._last_catchup_ok = False
+                    self._last_error = f"{type(exc).__name__}: {exc}"
+                    if attempt >= max_retries:
+                        logger.warning(
+                            f"Sync catch_up failed after {max_retries + 1} attempts "
+                            f"(tenant={self.tenant_id}, acct={self.account_id}): {exc}"
+                        )
+                        return False
+                    delay = min(16.0, base_backoff * (2 ** attempt))
+                    await asyncio.sleep(delay)
+            return False
+        finally:
+            self._is_recovering = False
+            await self._emit_health_if_changed()
 
     async def _resolve_event_peer(self, event: Any, msg: Any, client: Any) -> Tuple[str, bool, List[str]]:
         """Resolves canonical peer ID `(str, is_channel, aliases)` strictly via `peer_identity`."""
@@ -424,43 +729,58 @@ class AccountSyncSession:
             logger.debug(f"Scoped emit notice for {event_name}: {exc}")
 
     def _schedule_isolated_cinema_add(self, client: Any, msg: Any, canon_cid: str) -> None:
-        async def _run() -> None:
-            try:
-                from app.services.cinema_catalog import cinema_catalog
+        gen = self._generation
 
-                await cinema_catalog.process_incoming_video_message(
-                    client,
-                    msg,
-                    canon_cid,
-                    user_id=self.tenant_id,
-                    account_id=self.account_id,
-                )
-            except Exception as exc:
-                self.metrics["cinema_isolated_errors"] += 1
-                logger.warning(f"Isolated Cinema add update failure for {canon_cid}: {exc}")
+        async def _run() -> None:
+            async with self._get_cinema_lock(canon_cid):
+                if self._stopped or gen != self._generation:
+                    return
+                try:
+                    from app.services.cinema_catalog import cinema_catalog
+
+                    await cinema_catalog.process_incoming_video_message(
+                        client,
+                        msg,
+                        canon_cid,
+                        user_id=self.tenant_id,
+                        account_id=self.account_id,
+                    )
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    self.metrics["cinema_isolated_errors"] += 1
+                    logger.warning(f"Isolated Cinema add update failure for {canon_cid}: {exc}")
 
         self._track_task(_run(), name=f"cinema_add_{self.account_id}_{canon_cid}")
 
     def _schedule_isolated_cinema_delete(self, canon_cid: str, deleted_ids: List[int]) -> None:
-        async def _run() -> None:
-            try:
-                from app.services.cinema_catalog import cinema_catalog
+        gen = self._generation
 
-                await cinema_catalog.remove_deleted_video(
-                    canon_cid,
-                    deleted_ids,
-                    user_id=self.tenant_id,
-                    account_id=self.account_id,
-                )
-            except Exception as exc:
-                self.metrics["cinema_isolated_errors"] += 1
-                logger.warning(f"Isolated Cinema delete failure for {canon_cid}: {exc}")
+        async def _run() -> None:
+            async with self._get_cinema_lock(canon_cid):
+                if self._stopped or gen != self._generation:
+                    return
+                try:
+                    from app.services.cinema_catalog import cinema_catalog
+
+                    await cinema_catalog.remove_deleted_video(
+                        canon_cid,
+                        deleted_ids,
+                        user_id=self.tenant_id,
+                        account_id=self.account_id,
+                    )
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    self.metrics["cinema_isolated_errors"] += 1
+                    logger.warning(f"Isolated Cinema delete failure for {canon_cid}: {exc}")
 
         self._track_task(_run(), name=f"cinema_del_{self.account_id}_{canon_cid}")
 
     async def handle_new_message(self, event: Any, client: Any) -> None:
         if self._stopped:
             return
+        self._last_update_at = time.time()
         self.metrics["events_received"] += 1
         msg = getattr(event, "message", None)
         if not msg:
@@ -520,14 +840,14 @@ class AccountSyncSession:
             msg_id=msg_id,
             is_channel=is_channel,
             is_outgoing=is_outgoing,
-            msg_event_id=f"msg_new:{self.account_id}:{canon_cid}:{msg_id}",
+            msg_event_id=f"msg_new:{self.tenant_id}:{self.account_id}:{canon_cid}:{msg_id}",
             msg_payload={
                 "chat_id": canon_cid,
                 "aliases": aliases,
                 "is_outgoing": is_outgoing,
                 "message": serialized,
             },
-            delta_event_id=f"dlg_new:{self.account_id}:{canon_cid}:{msg_id}",
+            delta_event_id=f"dlg_new:{self.tenant_id}:{self.account_id}:{canon_cid}:{msg_id}",
             delta_builder=_build_delta_payload,
         )
 
@@ -570,7 +890,7 @@ class AccountSyncSession:
             event_name="chat:message_new",
             canonical_peer_id=canon_cid,
             revision=wm["revision"],
-            event_id=f"msg_new:{self.account_id}:{canon_cid}:{msg_id}",
+            event_id=f"msg_new:{self.tenant_id}:{self.account_id}:{canon_cid}:{msg_id}",
             payload={
                 "chat_id": canon_cid,
                 "aliases": aliases,
@@ -598,7 +918,7 @@ class AccountSyncSession:
             event_name="chats:dialog_delta",
             canonical_peer_id=canon_cid,
             revision=wm["revision"],
-            event_id=f"dlg_new:{self.account_id}:{canon_cid}:{msg_id}",
+            event_id=f"dlg_new:{self.tenant_id}:{self.account_id}:{canon_cid}:{msg_id}",
             payload={
                 "chat_id": canon_cid,
                 "aliases": aliases,
@@ -612,6 +932,7 @@ class AccountSyncSession:
     async def handle_message_edited(self, event: Any, client: Any) -> None:
         if self._stopped:
             return
+        self._last_update_at = time.time()
         self.metrics["events_received"] += 1
         msg = getattr(event, "message", None)
         if not msg:
@@ -646,7 +967,7 @@ class AccountSyncSession:
             event_name="chat:message_edited",
             canonical_peer_id=canon_cid,
             revision=wm["revision"],
-            event_id=f"msg_edit:{self.account_id}:{canon_cid}:{msg_id}:{wm['revision']}",
+            event_id=f"msg_edit:{self.tenant_id}:{self.account_id}:{canon_cid}:{msg_id}:{wm['revision']}",
             payload={
                 "chat_id": canon_cid,
                 "aliases": aliases,
@@ -657,6 +978,7 @@ class AccountSyncSession:
     async def handle_message_deleted(self, event: Any, client: Any) -> None:
         if self._stopped:
             return
+        self._last_update_at = time.time()
         self.metrics["events_received"] += 1
         deleted_ids = [int(i) for i in (getattr(event, "deleted_ids", None) or []) if isinstance(i, int) and i > 0]
         if not deleted_ids:
@@ -686,7 +1008,7 @@ class AccountSyncSession:
                 event_name="chat:message_deleted",
                 canonical_peer_id=canon_cid,
                 revision=rev,
-                event_id=f"msg_del:{self.account_id}:{canon_cid}:{rev}:{ids_for_peer[0]}",
+                event_id=f"msg_del:{self.tenant_id}:{self.account_id}:{canon_cid}:{rev}:{ids_for_peer[0]}",
                 payload={
                     "chat_id": canon_cid,
                     "deleted_ids": ids_for_peer,
@@ -704,7 +1026,7 @@ class AccountSyncSession:
                     event_name="chat:message_deleted",
                     canonical_peer_id="__unknown__",
                     revision=rev,
-                    event_id=f"msg_del_unattr:{self.account_id}:{rev}:{unattributed[0]}",
+                    event_id=f"msg_del_unattr:{self.tenant_id}:{self.account_id}:{rev}:{unattributed[0]}",
                     payload={
                         "chat_id": "__unknown__",
                         "deleted_ids": [],
@@ -715,6 +1037,7 @@ class AccountSyncSession:
     async def handle_message_read(self, event: Any, client: Any) -> None:
         if self._stopped:
             return
+        self._last_update_at = time.time()
         self.metrics["events_received"] += 1
         max_id = getattr(event, "max_id", None)
         if not isinstance(max_id, int) or max_id < 0:
@@ -751,7 +1074,7 @@ class AccountSyncSession:
             event_name="chat:read_updated",
             canonical_peer_id=canon_cid,
             revision=wm["revision"],
-            event_id=f"read:{self.account_id}:{canon_cid}:{direction}:{max_id}",
+            event_id=f"read:{self.tenant_id}:{self.account_id}:{canon_cid}:{direction}:{wm['revision']}:{max_id}",
             payload={
                 "chat_id": canon_cid,
                 "aliases": aliases,
@@ -778,7 +1101,7 @@ class AccountSyncSession:
                 event_name="chats:dialog_delta",
                 canonical_peer_id=canon_cid,
                 revision=wm["revision"],
-                event_id=f"dlg_read:{self.account_id}:{canon_cid}:{max_id}",
+                event_id=f"dlg_read:{self.tenant_id}:{self.account_id}:{canon_cid}:{wm['revision']}:{max_id}",
                 payload={
                     "chat_id": canon_cid,
                     "aliases": aliases,
@@ -847,7 +1170,11 @@ class TelegramSyncCoordinator:
         self._client_to_scope[cid] = (tid, aid_str)
 
         async def _post_attach() -> None:
-            resolved_aid = await resolve_authorized_account_id(client, allow_rpc=True)
+            is_conn_fn = getattr(client, "is_connected", lambda: True)
+            is_conn = bool(is_conn_fn()) if callable(is_conn_fn) else True
+            if not is_conn and not trigger_catch_up:
+                return
+            resolved_aid = await resolve_authorized_account_id(client, allow_rpc=is_conn)
             if resolved_aid is not None and aid_str.startswith("pending_"):
                 new_scope = (tid, str(resolved_aid))
                 if new_scope != (tid, aid_str):
@@ -870,7 +1197,7 @@ class TelegramSyncCoordinator:
             if trigger_catch_up:
                 await session.run_catch_up_single_flight(reason="attach" if newly_attached else "reattach")
 
-        if trigger_catch_up or aid_str.startswith("pending_"):
+        if trigger_catch_up or (aid_str.startswith("pending_") and callable(getattr(client, "is_connected", None)) and client.is_connected()):
             try:
                 asyncio.get_running_loop()
                 session._track_task(_post_attach(), name=f"sync_post_attach_{tid}_{aid_str}")
@@ -896,32 +1223,14 @@ class TelegramSyncCoordinator:
                     peer_registry.clear_scope(scope[0], None if scope[1].startswith("pending_") else scope[1])
 
     async def on_network_restored(self) -> int:
-        """Runs single-flight `catch_up()` across all active synced accounts when network connectivity recovers."""
+        """Runs single-flight `catch_up()` + settling verification across active synced accounts."""
         sessions = list(self._sessions.values())
         if not sessions:
             return 0
         results = await asyncio.gather(
-            *(s.run_catch_up_single_flight(reason="network_restored") for s in sessions),
+            *(s.trigger_recovery(reason="network_restored") for s in sessions),
             return_exceptions=True,
         )
-        # Emit explicit sync:recovery_completed wakeup to connected clients
-        for sess in sessions:
-            try:
-                from app.socket_handlers import emit_scoped_event
-
-                await emit_scoped_event(
-                    "sync:recovery_completed",
-                    {
-                        "version": PROTOCOL_VERSION,
-                        "tenant_id": sess.tenant_id,
-                        "account_id": sess.account_id,
-                        "reason": "network_restored",
-                        "ts": round(time.time(), 3),
-                    },
-                    user_id=_socket_target_user_id(sess.tenant_id),
-                )
-            except Exception:
-                pass
         return sum(1 for r in results if r is True)
 
     async def stop(self) -> None:
@@ -937,6 +1246,7 @@ class TelegramSyncCoordinator:
             "sessions": {
                 f"{tid}:{aid}": {
                     "attached_clients": len(sess.clients),
+                    "health": sess.get_health_snapshot(),
                     "metrics": dict(sess.metrics),
                 }
                 for (tid, aid), sess in self._sessions.items()

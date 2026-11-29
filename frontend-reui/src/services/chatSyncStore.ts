@@ -103,10 +103,21 @@ function sortDialogsInPlace(list: ChatItem[]): ChatItem[] {
   return [...pinned, ...others];
 }
 
+function parseEditDateMs(editDate?: string | null): number {
+  if (!editDate) return 0;
+  const parsed = Date.parse(editDate);
+  return Number.isFinite(parsed) ? parsed : 0;
+}
+
 class ChatSyncStore {
   private threads = new Map<string, ThreadSyncState>();
   // alias within an account (`accountId::alias` or `*::alias`) -> canonical scopeKey
   private aliasIndex = new Map<string, string>();
+  // Latest delta watermark per dialog key (`accountId::canonicalPeerId`) to beat stale full snapshots
+  private dialogDeltaWatermarks = new Map<
+    string,
+    { patch: Partial<ChatItem>; lastMessageDate: number; rev: number; updatedAt: number }
+  >();
   private inFlightRequests = new Map<string, Promise<void>>();
   private listeners = new Set<() => void>();
   private dialogs: ChatItem[] = [];
@@ -116,6 +127,7 @@ class ChatSyncStore {
   private activeScopeKey: string | null = null;
   private activeEpoch = 0;
   private syncHealth: SyncHealth = 'live';
+  private mtprotoDegraded = false;
   private started = false;
   private unsubs: Array<() => void> = [];
   private pollTimer: ReturnType<typeof setTimeout> | null = null;
@@ -174,8 +186,37 @@ class ChatSyncStore {
           this.emitChange();
         }
       }),
-      socketService.onSyncRecovery(() => {
-        void this.reconcileActive('sync_recovery');
+      socketService.onSyncRecovery((ev) => {
+        if (ev?.sync_health === 'live') {
+          this.mtprotoDegraded = false;
+        }
+        if (ev?.reconcile_recommended !== false) {
+          void this.reconcileActive('sync_recovery');
+        }
+      }),
+      socketService.onSyncRecoveryStarted(() => {
+        this.syncHealth = 'reconciling';
+        this.emitChange();
+      }),
+      socketService.onSyncHealthChanged((ev) => {
+        const h = String(ev?.sync_health || '').toLowerCase();
+        if (h === 'degraded' || h === 'disconnected') {
+          this.mtprotoDegraded = true;
+          this.syncHealth = typeof navigator !== 'undefined' && !navigator.onLine ? 'offline' : 'degraded';
+          this.evaluatePollingNeed();
+          this.emitChange();
+        } else if (h === 'recovering') {
+          this.syncHealth = 'reconciling';
+          this.emitChange();
+        } else if (h === 'live') {
+          this.mtprotoDegraded = false;
+          if (socketService.isConnected) {
+            this.syncHealth = 'live';
+            this.pollAttempt = 0;
+            this.stopFallbackPolling();
+          }
+          this.emitChange();
+        }
       }),
       socketService.onSyncReconcileRequired(() => {
         this.syncHealth = 'reconciling';
@@ -357,7 +398,7 @@ class ChatSyncStore {
     }
   }
 
-  private upsertSingleMessage(thread: ThreadSyncState, incoming: ChatMessage, source: 'http' | 'ws' | 'edit'): boolean {
+  private upsertSingleMessage(thread: ThreadSyncState, incoming: ChatMessage, _source: 'http' | 'ws' | 'edit'): boolean {
     if (!incoming || typeof incoming.id !== 'number' || incoming.id <= 0) return false;
     if (thread.deletedIds.has(incoming.id)) {
       return false;
@@ -376,6 +417,25 @@ class ChatSyncStore {
     }
 
     const prev = thread.messagesById.get(incoming.id);
+    if (prev) {
+      const prevEditMs = parseEditDateMs(prev.edit_date);
+      const inEditMs = parseEditDateMs(incoming.edit_date);
+      const isOlderStaleEdit =
+        (prev.edited && !incoming.edited) ||
+        (prevEditMs > 0 && inEditMs > 0 && inEditMs < prevEditMs);
+
+      if (isOlderStaleEdit) {
+        // Never allow an older/unedited arrival or reverse-order edit to overwrite a newer edit
+        const preserved: ChatMessage = {
+          ...prev,
+          delivery_state: 'confirmed',
+        };
+        thread.messagesById.set(incoming.id, preserved);
+        thread.highestObservedId = Math.max(thread.highestObservedId, incoming.id);
+        return false;
+      }
+    }
+
     const merged: ChatMessage = prev
       ? {
           ...prev,
@@ -383,15 +443,6 @@ class ChatSyncStore {
           delivery_state: 'confirmed',
         }
       : { ...incoming, delivery_state: 'confirmed' };
-
-    // Prevent stale unedited snapshot from overwriting newer edit state
-    if (prev?.edited && !merged.edited && prev.edit_date) {
-      merged.edited = prev.edited;
-      merged.edit_date = prev.edit_date;
-      if (source === 'http') {
-        merged.text = incoming.text;
-      }
-    }
 
     thread.messagesById.set(incoming.id, merged);
     thread.highestObservedId = Math.max(thread.highestObservedId, incoming.id);
@@ -567,7 +618,14 @@ class ChatSyncStore {
     const p = (async () => {
       this.stats.reconcileCalls += 1;
       try {
-        const knownIds = Array.from(thread.messagesById.keys()).slice(-80);
+        const allSortedIds = Array.from(thread.messagesById.keys())
+          .filter((id) => id > 0)
+          .sort((a, b) => a - b);
+        // Send bounded sample covering newest 120 messages AND up to 80 older scrollback IDs (max 200)
+        const newestSlice = allSortedIds.slice(-120);
+        const olderPool = allSortedIds.slice(0, Math.max(0, allSortedIds.length - 120));
+        const olderSlice = olderPool.length <= 80 ? olderPool : olderPool.slice(-80);
+        const knownIds = [...olderSlice, ...newestSlice];
         const minId = thread.reconciledBoundaryId > 0 ? thread.reconciledBoundaryId : 0;
         const resp = await api.reconcileChat(thread.canonicalPeerId, {
           min_id: minId,
@@ -588,9 +646,11 @@ class ChatSyncStore {
         thread.error = null;
         thread.orderedMessages = rebuildOrderedMessages(thread);
 
-        if (socketService.isConnected) {
+        if (socketService.isConnected && !this.mtprotoDegraded) {
           this.syncHealth = 'live';
           this.pollAttempt = 0;
+        } else if (this.mtprotoDegraded || !socketService.isConnected) {
+          this.syncHealth = typeof navigator !== 'undefined' && !navigator.onLine ? 'offline' : 'degraded';
         }
         // Only clear UI busy flags if still active in current epoch
         if (this.activeEpoch === runEpoch || this.activeScopeKey === scopeKey) {
@@ -674,20 +734,21 @@ class ChatSyncStore {
     if (deletedIds.length === 0 && unattrIds.length === 0) return;
 
     if (deletedIds.length > 0 && ev?.canonical_peer_id !== '__unknown__') {
-      const scopeKey = this.lookupScopeKey(ev.canonical_peer_id || ev.chat_id, ev.account_id, ev.aliases);
+      const targetCid = String(ev.canonical_peer_id || ev.chat_id || '');
+      const acct = normalizeAccount(ev.account_id);
+      const scopeKey = this.lookupScopeKey(targetCid, acct, ev.aliases);
       if (scopeKey) {
-        const thread = this.threads.get(scopeKey);
-        if (thread) {
-          let removed = false;
-          for (const id of deletedIds) {
-            thread.deletedIds.add(id);
-            if (thread.messagesById.delete(id)) removed = true;
-          }
-          if (removed) {
-            this.stats.wsDeletesApplied += deletedIds.length;
-            thread.orderedMessages = rebuildOrderedMessages(thread);
-            this.emitChange();
-          }
+        // Ensure tombstone bucket exists even if delete-before-new arrived prior to initial thread open
+        const thread = this.getThread(scopeKey, acct, targetCid);
+        let removed = false;
+        for (const id of deletedIds) {
+          thread.deletedIds.add(id);
+          if (thread.messagesById.delete(id)) removed = true;
+        }
+        if (removed) {
+          this.stats.wsDeletesApplied += deletedIds.length;
+          thread.orderedMessages = rebuildOrderedMessages(thread);
+          this.emitChange();
         }
       }
     }
@@ -720,19 +781,44 @@ class ChatSyncStore {
 
   // ---- Dialog List Delta Engine (no full array broadcast/refetch on hot path) ----
 
-  setDialogs(list: ChatItem[]): void {
-    this.dialogs = Array.isArray(list) ? list : [];
-    for (const c of this.dialogs) {
-      if (c.canonical_peer_id || c.aliases) {
-        this.resolveScopeForChat(c);
+  setDialogs(list: ChatItem[], fetchStartedAt?: number): void {
+    const incoming = Array.isArray(list) ? list : [];
+    const merged = incoming.map((c) => {
+      const { scopeKey } = this.resolveScopeForChat(c);
+      const wm =
+        this.dialogDeltaWatermarks.get(scopeKey) ||
+        this.dialogDeltaWatermarks.get(buildScopeKey(normalizeAccount(c.account_id), String(c.id))) ||
+        this.dialogDeltaWatermarks.get(`*::${String(c.canonical_peer_id || c.id)}`);
+      if (!wm) return c;
+      const snapTs = Number(c.last_message_date || 0);
+      const appliedWhileFetching = typeof fetchStartedAt === 'number' && wm.updatedAt >= fetchStartedAt;
+      const deltaNewerThanSnap = wm.lastMessageDate > snapTs;
+      if (appliedWhileFetching || deltaNewerThanSnap) {
+        return {
+          ...c,
+          ...wm.patch,
+          last_message_date: Math.max(snapTs, wm.lastMessageDate),
+        };
       }
-    }
+      return c;
+    });
+    this.dialogs = sortDialogsInPlace(merged);
     this.dialogsVersion += 1;
     this.emitChange();
   }
 
   markDialogUnreadZero(chatId: string | number): void {
-    this.patchDialogListEntry(String(chatId), [], { unread_count: 0 });
+    const cid = String(chatId);
+    const wmKey = buildScopeKey(normalizeAccount(null), cid);
+    const prev = this.dialogDeltaWatermarks.get(wmKey);
+    this.dialogDeltaWatermarks.set(wmKey, {
+      patch: { ...(prev?.patch || {}), unread_count: 0 },
+      lastMessageDate: prev?.lastMessageDate || 0,
+      rev: prev?.rev || 0,
+      updatedAt: Date.now(),
+    });
+    this.dialogDeltaWatermarks.set(`*::${cid}`, this.dialogDeltaWatermarks.get(wmKey)!);
+    this.patchDialogListEntry(cid, [], { unread_count: 0 });
   }
 
   private patchDialogListEntry(targetCid: string, aliases: string[], patch: Partial<ChatItem>): boolean {
@@ -773,6 +859,24 @@ class ChatSyncStore {
       ...(typeof delta.last_message_date === 'number' ? { last_message_date: delta.last_message_date } : {}),
       ...(delta.last_message !== undefined ? { last_message: delta.last_message } : {}),
     };
+    const acct = normalizeAccount(ev.account_id);
+    const scopeKey = buildScopeKey(acct, cid);
+    const prevWm = this.dialogDeltaWatermarks.get(scopeKey);
+    const evRev = typeof ev.rev === 'number' ? ev.rev : 0;
+    const evDate = typeof delta.last_message_date === 'number' ? delta.last_message_date : 0;
+    if (!prevWm || evRev >= prevWm.rev || evDate >= prevWm.lastMessageDate) {
+      const wmEntry = {
+        patch: { ...(prevWm?.patch || {}), ...patch },
+        lastMessageDate: Math.max(prevWm?.lastMessageDate || 0, evDate),
+        rev: Math.max(prevWm?.rev || 0, evRev),
+        updatedAt: Date.now(),
+      };
+      this.dialogDeltaWatermarks.set(scopeKey, wmEntry);
+      this.dialogDeltaWatermarks.set(`*::${cid}`, wmEntry);
+      for (const a of ev.aliases || []) {
+        this.dialogDeltaWatermarks.set(`*::${String(a)}`, wmEntry);
+      }
+    }
     this.patchDialogListEntry(cid, ev.aliases || [], patch);
   }
 
@@ -788,9 +892,13 @@ class ChatSyncStore {
     if (connected) {
       const wasDisconnected = this.socketDisconnectedSince > 0;
       this.socketDisconnectedSince = 0;
-      this.syncHealth = 'live';
-      this.pollAttempt = 0;
-      this.stopFallbackPolling();
+      this.syncHealth = this.mtprotoDegraded ? 'degraded' : 'live';
+      if (!this.mtprotoDegraded) {
+        this.pollAttempt = 0;
+        this.stopFallbackPolling();
+      } else {
+        this.evaluatePollingNeed();
+      }
       if (this.activeScopeKey && wasDisconnected) {
         void this.reconcileActive('socket_reconnected');
       }
@@ -831,7 +939,7 @@ class ChatSyncStore {
     this.pollTimer = setTimeout(async () => {
       this.pollTimer = null;
       if (!this.activeScopeKey || document.visibilityState !== 'visible') return;
-      if (socketService.isConnected && this.syncHealth === 'live') return;
+      if (socketService.isConnected && !this.mtprotoDegraded && this.syncHealth === 'live') return;
 
       this.stats.fallbackPollsExecuted += 1;
       this.pollAttempt = Math.min(this.pollAttempt + 1, ADAPTIVE_BACKOFF_MS.length - 1);

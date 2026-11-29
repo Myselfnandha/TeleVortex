@@ -22,6 +22,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
 
+from telethon import utils as tg_utils
 from telethon.tl.types import PeerChannel, PeerChat, PeerUser
 
 from app.services.peer_identity import (
@@ -51,14 +52,55 @@ class MigrationReport:
     saved_messages_union_videos: int = 0
     junk_rows_removed: int = 0
     ambiguous_rows_preserved: int = 0
+    quarantined_ambiguous_rows: int = 0
+    quarantined_total_rows: int = 0
+    quarantined_total_videos: int = 0
     empty_ambiguous_removed: int = 0
     already_canonical_rows: int = 0
+    session_resolved_peers: int = 0
     total_unique_videos_after: int = 0
     idempotent_noop: bool = False
     warnings: List[str] = field(default_factory=list)
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
+
+
+def load_known_peers_from_session(
+    session_path: Optional[Path],
+    account_id: Optional[int] = None,
+) -> Tuple[Dict[int, Set[int]], Optional[int]]:
+    """Read-only inspection of a Telethon SQLite `.session` `entities` table for marked peer IDs."""
+    known: Dict[int, Set[int]] = {}
+    discovered_self_id: Optional[int] = None
+    if not session_path:
+        return known, discovered_self_id
+    spath = Path(session_path)
+    if not spath.exists():
+        return known, discovered_self_id
+    try:
+        conn = sqlite3.connect(f"file:{spath.resolve()}?mode=ro", uri=True, timeout=5.0)
+        try:
+            row0 = conn.execute("SELECT hash FROM entities WHERE id = 0").fetchone()
+            if row0 and row0[0]:
+                discovered_self_id = int(row0[0])
+            eff_self = account_id if account_id is not None else discovered_self_id
+            if eff_self and eff_self > 0:
+                known.setdefault(int(eff_self), set()).add(_marked_id_from_raw(int(eff_self), PeerUser))
+            for (ent_id,) in conn.execute("SELECT id FROM entities WHERE id != 0"):
+                marked = _safe_int(ent_id)
+                if marked is None or marked == 0:
+                    continue
+                try:
+                    raw_id, _ = tg_utils.resolve_id(marked)
+                    known.setdefault(int(raw_id), set()).add(int(marked))
+                except Exception:
+                    continue
+        finally:
+            conn.close()
+    except Exception as exc:
+        logger.warning(f"Failed reading session entities read-only from {spath}: {exc}")
+    return known, discovered_self_id
 
 
 def load_known_peers_from_chats_cache(
@@ -201,8 +243,15 @@ def _infer_sibling_known_peers(
     return inferred
 
 
-def _ensure_v2_cache_schema(conn: sqlite3.Connection, target_account_id: str) -> None:
-    """Upgrades `cinema_videos_cache` schema in-place inside an open transaction if `account_id` is absent."""
+def _ensure_v2_cache_schema(
+    conn: sqlite3.Connection,
+    target_account_id: str,
+    default_tenant_id: str = "default",
+) -> None:
+    """Upgrades `cinema_videos_cache` schema in-place inside an open transaction if `account_id` is absent.
+
+    Never assigns `target_account_id` to legacy rows owned by unrelated tenants.
+    """
     conn.execute(
         """
         CREATE TABLE IF NOT EXISTS cinema_videos_cache (
@@ -235,10 +284,15 @@ def _ensure_v2_cache_schema(conn: sqlite3.Connection, target_account_id: str) ->
         conn.execute(
             """
             INSERT INTO cinema_videos_cache (user_id, account_id, chat_id, videos_json, video_count, updated_at)
-            SELECT user_id, ?, chat_id, videos_json, video_count, updated_at
+            SELECT user_id,
+                   CASE WHEN user_id = ? THEN ? ELSE 'default' END,
+                   chat_id,
+                   videos_json,
+                   video_count,
+                   updated_at
             FROM cinema_videos_cache_pre_sync_v2
             """,
-            (target_account_id,),
+            (default_tenant_id, target_account_id),
         )
         conn.execute("DROP TABLE cinema_videos_cache_pre_sync_v2")
 
@@ -246,6 +300,21 @@ def _ensure_v2_cache_schema(conn: sqlite3.Connection, target_account_id: str) ->
         """
         CREATE INDEX IF NOT EXISTS idx_cinema_cache_tenant_account
         ON cinema_videos_cache (user_id, account_id, chat_id);
+        """
+    )
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS cinema_videos_legacy_quarantine (
+            user_id TEXT NOT NULL DEFAULT 'default',
+            account_id TEXT NOT NULL DEFAULT 'default',
+            chat_id TEXT NOT NULL,
+            videos_json TEXT NOT NULL,
+            video_count INTEGER NOT NULL,
+            updated_at REAL NOT NULL,
+            reason TEXT NOT NULL,
+            quarantined_at REAL NOT NULL,
+            PRIMARY KEY (user_id, account_id, chat_id)
+        );
         """
     )
     conn.execute(
@@ -269,11 +338,13 @@ def migrate_cinema_cache(
     default_tenant_id: str = "default",
     known_peers: Optional[Dict[int, Set[int]]] = None,
     chats_cache_path: Optional[Path] = None,
+    session_path: Optional[Path] = None,
+    tenant_account_map: Optional[Dict[str, int]] = None,
     create_backup: bool = True,
     backup_dir: Optional[Path] = None,
     inject_failure_before_commit: bool = False,
 ) -> MigrationReport:
-    """Runs an atomic, idempotent migration of `cinema_videos_cache` keys and video unions."""
+    """Runs an atomic, idempotent migration of `cinema_videos_cache` keys, quarantining unresolvable legacy rows."""
     db_file = Path(db_path)
     backup_path: Optional[Path] = None
     if create_backup and db_file.exists():
@@ -286,6 +357,16 @@ def migrate_cinema_cache(
     )
 
     merged_known = load_known_peers_from_chats_cache(chats_cache_path, account_id=account_id)
+    if session_path:
+        sess_known, discovered_self = load_known_peers_from_session(session_path, account_id=account_id)
+        if account_id is not None and discovered_self is not None and int(discovered_self) != int(account_id):
+            raise ValueError(
+                f"Session self_id ({discovered_self}) does not match requested migration account_id ({account_id})."
+            )
+        report.session_resolved_peers = len(sess_known)
+        for raw, marked_set in sess_known.items():
+            merged_known.setdefault(int(raw), set()).update(int(m) for m in marked_set)
+
     if known_peers:
         for raw, marked_set in known_peers.items():
             merged_known.setdefault(int(raw), set()).update(int(m) for m in marked_set)
@@ -299,68 +380,140 @@ def migrate_cinema_cache(
     try:
         conn.execute("PRAGMA busy_timeout=15000;")
         conn.execute("BEGIN IMMEDIATE;")
-        _ensure_v2_cache_schema(conn, target_acc_str)
+        _ensure_v2_cache_schema(conn, target_acc_str, default_tenant_id=default_tenant_id)
 
         rows = conn.execute(
             "SELECT user_id, account_id, chat_id, videos_json, video_count, updated_at FROM cinema_videos_cache"
         ).fetchall()
         report.rows_before = len(rows)
 
-        resolved_known = _infer_sibling_known_peers(rows, account_id=account_id, base_known=merged_known)
-
-        # Group rows by `(tenant_id, scoped_account_id, canonical_peer_id)`
+        # Group rows strictly per `(tenant_id, scoped_account_id, canonical_peer_id)`
         grouped: Dict[Tuple[str, str, str], List[Tuple[str, str, List[Dict[str, Any]], float, int]]] = {}
         delete_keys: List[Tuple[str, str, str]] = []
+        quarantine_rows: List[Tuple[str, str, str, str, int, float, str, float]] = []
 
+        # Build per-tenant known peer sets so sibling inference cannot cross tenants
+        rows_by_tenant: Dict[str, List[sqlite3.Row]] = {}
         for row in rows:
-            tenant = str(row["user_id"] or default_tenant_id).strip() or default_tenant_id
-            row_acc = str(row["account_id"] or "").strip()
-            effective_acc = row_acc if (row_acc and row_acc != "default") else target_acc_str
-            acc_int = _safe_int(effective_acc)
-            raw_cid = str(row["chat_id"]).strip()
+            t_key = str(row["user_id"] or default_tenant_id).strip() or default_tenant_id
+            rows_by_tenant.setdefault(t_key, []).append(row)
 
-            try:
-                videos = json.loads(row["videos_json"] or "[]")
-                if not isinstance(videos, list):
+        for tenant, t_rows in rows_by_tenant.items():
+            mapped_tenant_acct = (tenant_account_map or {}).get(tenant)
+            tenant_acct_int: Optional[int] = (
+                int(mapped_tenant_acct)
+                if mapped_tenant_acct is not None
+                else (int(account_id) if (account_id is not None and tenant == default_tenant_id) else None)
+            )
+            tenant_default_acc_str = str(tenant_acct_int) if (tenant_acct_int and tenant_acct_int > 0) else "default"
+            # Known dialog/session hints apply only to the tenant whose account owns them
+            base_for_tenant = merged_known if tenant_acct_int is not None else {}
+            resolved_known = _infer_sibling_known_peers(t_rows, account_id=tenant_acct_int, base_known=base_for_tenant)
+
+            for row in t_rows:
+                row_acc = str(row["account_id"] or "").strip()
+                effective_acc = row_acc if (row_acc and row_acc != "default") else tenant_default_acc_str
+                acc_int = _safe_int(effective_acc)
+                raw_cid = str(row["chat_id"]).strip()
+
+                try:
+                    videos = json.loads(row["videos_json"] or "[]")
+                    if not isinstance(videos, list):
+                        videos = []
+                except Exception:
                     videos = []
-            except Exception:
-                videos = []
 
-            updated_at = float(row["updated_at"] or 0.0)
-            vcnt = int(row["video_count"] or len(videos))
+                updated_at = float(row["updated_at"] or 0.0)
+                vcnt = int(row["video_count"] or len(videos))
 
-            # Identify SQLi / malformed keys early and purge them safely
-            try:
-                resolved = resolver.resolve_storage_key_sync(
-                    raw_cid,
-                    tenant_id=tenant,
-                    account_id=acc_int,
-                    known_peers=resolved_known,
-                    reject_ambiguous=True,
-                )
-            except AmbiguousPeerIdError:
-                if vcnt == 0 and not videos:
+                if is_self_alias(raw_cid) and acc_int is None:
+                    if vcnt == 0 and not videos:
+                        delete_keys.append((tenant, row_acc or "default", raw_cid))
+                        report.empty_ambiguous_removed += 1
+                    else:
+                        report.ambiguous_rows_preserved += 1
+                        report.quarantined_ambiguous_rows += 1
+                        report.warnings.append(
+                            f"Quarantined unmapped tenant self-alias ({tenant}, {effective_acc}, {raw_cid!r}) with {vcnt} videos"
+                        )
+                        delete_keys.append((tenant, row_acc or "default", raw_cid))
+                        quarantine_rows.append(
+                            (
+                                tenant,
+                                effective_acc,
+                                raw_cid,
+                                row["videos_json"] or "[]",
+                                vcnt,
+                                updated_at,
+                                "unresolved_self_alias_missing_account_id",
+                                started_at,
+                            )
+                        )
+                    continue
+
+                try:
+                    resolved = resolver.resolve_storage_key_sync(
+                        raw_cid,
+                        tenant_id=tenant,
+                        account_id=acc_int,
+                        known_peers=resolved_known,
+                        reject_ambiguous=True,
+                    )
+                except AmbiguousPeerIdError:
+                    if vcnt == 0 and not videos:
+                        delete_keys.append((tenant, row_acc or "default", raw_cid))
+                        report.empty_ambiguous_removed += 1
+                    else:
+                        report.ambiguous_rows_preserved += 1
+                        report.quarantined_ambiguous_rows += 1
+                        report.warnings.append(
+                            f"Quarantined ambiguous non-empty key ({tenant}, {effective_acc}, {raw_cid!r}) with {vcnt} videos"
+                        )
+                        delete_keys.append((tenant, row_acc or "default", raw_cid))
+                        quarantine_rows.append(
+                            (
+                                tenant,
+                                effective_acc,
+                                raw_cid,
+                                row["videos_json"] or "[]",
+                                vcnt,
+                                updated_at,
+                                "ambiguous_bare_legacy_peer_id",
+                                started_at,
+                            )
+                        )
+                    continue
+                except ValueError:
                     delete_keys.append((tenant, row_acc or "default", raw_cid))
-                    report.empty_ambiguous_removed += 1
-                else:
-                    report.ambiguous_rows_preserved += 1
-                    report.warnings.append(f"Preserved ambiguous non-empty key ({tenant}, {effective_acc}, {raw_cid!r}) with {vcnt} videos")
-                    grouped.setdefault((tenant, effective_acc, raw_cid), []).append((row_acc or "default", raw_cid, videos, updated_at, vcnt))
-                continue
-            except ValueError:
-                delete_keys.append((tenant, row_acc or "default", raw_cid))
-                report.junk_rows_removed += 1
-                continue
+                    report.junk_rows_removed += 1
+                    continue
 
-            canon_cid = resolved.canonical_peer_id
-            target_acc = effective_acc
-            if resolved.is_saved_messages and resolved.account_id:
-                target_acc = str(resolved.account_id)
-            grouped.setdefault((tenant, target_acc, canon_cid), []).append((row_acc or "default", raw_cid, videos, updated_at, vcnt))
+                canon_cid = resolved.canonical_peer_id
+                target_acc = effective_acc
+                if resolved.is_saved_messages and resolved.account_id:
+                    target_acc = str(resolved.account_id)
+                grouped.setdefault((tenant, target_acc, canon_cid), []).append(
+                    (row_acc or "default", raw_cid, videos, updated_at, vcnt)
+                )
 
-        # Apply coalesced writes inside the same atomic transaction
         if inject_failure_before_commit:
             raise RuntimeError("Injected failure before migration commit (rollback verification)")
+
+        for q_row in quarantine_rows:
+            conn.execute(
+                """
+                INSERT INTO cinema_videos_legacy_quarantine (
+                    user_id, account_id, chat_id, videos_json, video_count, updated_at, reason, quarantined_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(user_id, account_id, chat_id) DO UPDATE SET
+                    videos_json = excluded.videos_json,
+                    video_count = excluded.video_count,
+                    updated_at = excluded.updated_at,
+                    reason = excluded.reason,
+                    quarantined_at = excluded.quarantined_at
+                """,
+                q_row,
+            )
 
         for d_uid, d_acc, d_cid in delete_keys:
             conn.execute(
@@ -368,7 +521,7 @@ def migrate_cinema_cache(
                 (d_uid, d_acc, d_cid),
             )
 
-        changed_any = bool(delete_keys)
+        changed_any = bool(delete_keys or quarantine_rows)
         total_unique = 0
 
         for (tenant, target_acc, canon_cid), entries in grouped.items():
@@ -385,7 +538,7 @@ def migrate_cinema_cache(
             changed_any = True
             max_updated = max(e[3] for e in entries)
 
-            if account_id is not None and canon_cid == str(account_id):
+            if account_id is not None and tenant == default_tenant_id and canon_cid == str(account_id):
                 report.saved_messages_merged_rows = len(entries)
                 report.saved_messages_union_videos = len(merged_videos)
 
@@ -407,6 +560,11 @@ def migrate_cinema_cache(
                 (tenant, target_acc, canon_cid, json.dumps(merged_videos), len(merged_videos), max_updated),
             )
 
+        q_stats = conn.execute(
+            "SELECT COUNT(*) AS cnt, COALESCE(SUM(video_count), 0) AS vsum FROM cinema_videos_legacy_quarantine"
+        ).fetchone()
+        report.quarantined_total_rows = int(q_stats["cnt"]) if q_stats else 0
+        report.quarantined_total_videos = int(q_stats["vsum"]) if q_stats else 0
         report.rows_after = int(conn.execute("SELECT COUNT(*) FROM cinema_videos_cache").fetchone()[0])
         report.total_unique_videos_after = total_unique
         report.idempotent_noop = not changed_any
@@ -439,3 +597,36 @@ def migrate_cinema_cache(
         raise
     finally:
         conn.close()
+
+
+if __name__ == "__main__":
+    import argparse
+    import sys
+
+    backend_dir = Path(__file__).resolve().parent.parent.parent
+    if str(backend_dir) not in sys.path:
+        sys.path.insert(0, str(backend_dir))
+    import app.config as cfg
+
+    parser = argparse.ArgumentParser(description="Sync & Messaging v2 transactional DB migration CLI")
+    parser.add_argument("--db-path", type=Path, default=cfg.DB_PATH, help="Target history.db SQLite path")
+    parser.add_argument("--chats-cache", type=Path, default=cfg.DATA_DIR / "chats_cache.json", help="Path to chats_cache.json")
+    parser.add_argument("--session-path", type=Path, default=None, help="Optional offline/copied .session file (read-only)")
+    parser.add_argument("--account-id", type=int, default=None, help="Authorized Telegram account ID for default tenant")
+    parser.add_argument("--no-backup", action="store_true", help="Skip pre-migration online backup")
+    parser.add_argument("--rollback-from", type=Path, default=None, help="Restore --db-path from backup snapshot and exit")
+    args = parser.parse_args()
+
+    print(f"RESOLVED_DB_PATH={Path(args.db_path).resolve()}")
+    if args.rollback_from:
+        rollback_from_backup(args.db_path, args.rollback_from)
+        print(f"ROLLBACK_RESTORED={Path(args.db_path).resolve()} FROM={Path(args.rollback_from).resolve()}")
+    else:
+        rep = migrate_cinema_cache(
+            args.db_path,
+            account_id=args.account_id,
+            chats_cache_path=args.chats_cache,
+            session_path=args.session_path,
+            create_backup=not args.no_backup,
+        )
+        print(json.dumps(rep.to_dict(), indent=2))

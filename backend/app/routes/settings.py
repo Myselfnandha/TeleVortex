@@ -1,7 +1,8 @@
+import asyncio
 import logging
 from typing import Dict, Any
 from fastapi import APIRouter, HTTPException, Depends
-from app.auth import verify_auth
+from app.auth import verify_auth, verify_admin_auth
 from pydantic import BaseModel
 from app.config import get_env_dict, save_env_dict
 from app.services.manager_detector import detect_managers, MANAGER_LABELS
@@ -10,35 +11,129 @@ logger = logging.getLogger("settings_route")
 
 router = APIRouter(prefix="/api/settings", tags=["settings"])
 
+_SECRET_KEYS = {"TG_API_HASH", "API_HASH", "TG_BOT_TOKEN", "BOT_TOKEN"}
+_ALLOWED_SETTINGS_KEYS = {
+    "TG_API_ID",
+    "API_ID",
+    "TG_API_HASH",
+    "API_HASH",
+    "TG_PHONE",
+    "PHONE_NUMBER",
+    "TG_BOT_TOKEN",
+    "BOT_TOKEN",
+    "PREFERRED_MANAGER",
+    "MIN_FILE_SIZE_MB",
+    "QUALITY_WAIT_SECS",
+    "ALLOWED_EXT",
+    "KEYWORD_BLOCK",
+    "KEYWORD_ALLOW",
+    "ENABLE_NOTIFICATIONS",
+    "NOTIFICATION_MODE",
+    "TARGET_CHANNELS",
+    "ENABLE_MULTI_ACCOUNT_TURBO",
+    "STREAMING_RELAY_CHANNEL_ID",
+    "PORT",
+    "HOST",
+}
+
+
+def _mask_secret(value: str) -> str:
+    if not value:
+        return ""
+    if len(value) <= 6:
+        return "••••"
+    return f"{value[:2]}••••••{value[-2:]}"
+
+
+def _is_masked_placeholder(value: Any) -> bool:
+    s = str(value).strip()
+    return "••••" in s or s in ("***", "[REDACTED]")
+
 class SettingsUpdateRequest(BaseModel):
     settings: Dict[str, Any]
 
-@router.get("", dependencies=[Depends(verify_auth)])
+@router.get("", dependencies=[Depends(verify_admin_auth)])
 async def get_settings():
-    """Retrieve current settings from environment / .env file."""
-    env_dict = get_env_dict()
-    # Mask API Hash / Bot token if needed, or return raw for settings UI
+    """Retrieve current settings merged from .env and SQLite DB."""
+    env_dict = await asyncio.to_thread(get_env_dict)
+    try:
+        from app.services.app_settings_store import get_all_settings
+        db_settings = await asyncio.to_thread(get_all_settings)
+    except Exception:
+        db_settings = {}
+    def _val(key: str, *alts: str, default: str = "") -> str:
+        if key in db_settings and db_settings[key] not in (None, ""):
+            raw = db_settings[key]
+            if isinstance(raw, bool):
+                return "true" if raw else "false"
+            return str(raw)
+        if key in env_dict:
+            return env_dict[key]
+        for alt in alts:
+            if alt in env_dict:
+                return env_dict[alt]
+        return default
+
     return {
-        "TG_API_ID": env_dict.get("TG_API_ID", env_dict.get("API_ID", "")),
-        "TG_API_HASH": env_dict.get("TG_API_HASH", env_dict.get("API_HASH", "")),
-        "TG_PHONE": env_dict.get("TG_PHONE", env_dict.get("PHONE_NUMBER", "")),
-        "TG_BOT_TOKEN": env_dict.get("TG_BOT_TOKEN", env_dict.get("BOT_TOKEN", "")),
-        "PREFERRED_MANAGER": env_dict.get("PREFERRED_MANAGER", "auto"),
-        "MIN_FILE_SIZE_MB": env_dict.get("MIN_FILE_SIZE_MB", "50"),
-        "ALLOWED_EXT": env_dict.get("ALLOWED_EXT", ".mkv,.mp4,.avi,.mov,.flv,.wmv,.zip,.rar,.tar,.gz,.7z,.iso"),
-        "KEYWORD_BLOCK": env_dict.get("KEYWORD_BLOCK", "sample,trailer,cam,ts,telesync,PRE-DVD"),
-        "KEYWORD_ALLOW": env_dict.get("KEYWORD_ALLOW", ""),
-        "ENABLE_NOTIFICATIONS": env_dict.get("ENABLE_NOTIFICATIONS", "true"),
-        "NOTIFICATION_MODE": env_dict.get("NOTIFICATION_MODE", "downloads_only"),
-        "TARGET_CHANNELS": env_dict.get("TARGET_CHANNELS", ""),
-        "PORT": env_dict.get("PORT", "8088")
+        "TG_API_ID": _val("TG_API_ID", "API_ID"),
+        "TG_API_HASH": _mask_secret(_val("TG_API_HASH", "API_HASH")),
+        "TG_PHONE": _val("TG_PHONE", "PHONE_NUMBER"),
+        "TG_BOT_TOKEN": _mask_secret(_val("TG_BOT_TOKEN", "BOT_TOKEN")),
+        "PREFERRED_MANAGER": _val("PREFERRED_MANAGER", default="auto"),
+        "MIN_FILE_SIZE_MB": _val("MIN_FILE_SIZE_MB", default="50"),
+        "ALLOWED_EXT": _val("ALLOWED_EXT", default=".mkv,.mp4,.avi,.mov,.flv,.wmv,.zip,.rar,.tar,.gz,.7z,.iso"),
+        "KEYWORD_BLOCK": _val("KEYWORD_BLOCK", default="sample,trailer,cam,ts,telesync,PRE-DVD"),
+        "KEYWORD_ALLOW": _val("KEYWORD_ALLOW", default=""),
+        "ENABLE_NOTIFICATIONS": _val("ENABLE_NOTIFICATIONS", default="true"),
+        "NOTIFICATION_MODE": _val("NOTIFICATION_MODE", default="downloads_only"),
+        "TARGET_CHANNELS": _val("TARGET_CHANNELS", default=""),
+        "ENABLE_MULTI_ACCOUNT_TURBO": _val("ENABLE_MULTI_ACCOUNT_TURBO", default="true"),
+        "PORT": _val("PORT", default="8088")
     }
 
-@router.post("", dependencies=[Depends(verify_auth)])
+@router.post("", dependencies=[Depends(verify_admin_auth)])
 async def update_settings(req: SettingsUpdateRequest):
-    """Update settings in .env file."""
+    """Update settings in .env file and SQLite DB."""
     try:
-        save_env_dict(req.settings)
+        sanitized_settings = {}
+        for k, v in req.settings.items():
+            k_upper = str(k).strip().upper()
+            if "SESSION_STRING" in k_upper:
+                continue
+            if k_upper not in _ALLOWED_SETTINGS_KEYS:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"Setting key '{k}' is not in the permitted settings allowlist.",
+                )
+            if k_upper in _SECRET_KEYS and _is_masked_placeholder(v):
+                continue
+            v_str = str(v if v is not None else "")
+            if "\n" in v_str or "\r" in v_str or "\x00" in v_str:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"Invalid newline or null character in value for '{k}'.",
+                )
+            sanitized_settings[str(k).strip()] = v_str
+        await asyncio.to_thread(save_env_dict, sanitized_settings)
+        try:
+            from app.services.app_settings_store import set_many_settings
+            from app.config import set_multi_account_turbo, update_relay_channel_id_in_env
+            db_updates = dict(sanitized_settings)
+            if db_updates:
+                await asyncio.to_thread(set_many_settings, db_updates)
+            if "ENABLE_MULTI_ACCOUNT_TURBO" in sanitized_settings:
+                raw_turbo = str(sanitized_settings["ENABLE_MULTI_ACCOUNT_TURBO"]).strip().lower()
+                await asyncio.to_thread(set_multi_account_turbo, raw_turbo in ("1", "true", "yes", "on"))
+            if "STREAMING_RELAY_CHANNEL_ID" in sanitized_settings:
+                try:
+                    await asyncio.to_thread(
+                        update_relay_channel_id_in_env,
+                        int(str(sanitized_settings["STREAMING_RELAY_CHANNEL_ID"]).strip() or 0),
+                    )
+                except ValueError:
+                    pass
+        except Exception as dbe:
+            logger.warning(f"Failed to mirror updated settings to DB: {dbe}")
         # Immediately reload running sniffer configuration
         try:
             from app.services.sniffer_service import sniffer_service
@@ -47,17 +142,19 @@ async def update_settings(req: SettingsUpdateRequest):
             logger.warning(f"Could not reload sniffer config: {se}")
         return {
             "success": True,
-            "message": "Settings successfully saved to .env",
+            "message": "Settings successfully saved to DB & .env",
             "updated": list(req.settings.keys())
         }
+    except HTTPException:
+        raise
     except Exception as e:
-        logger.error(f"Failed to save settings: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
+        logger.error(f"Failed to save settings: {e}", exc_info=True)
+        raise HTTPException(status_code=500, detail="Failed to save settings.")
 
-@router.get("/managers")
+@router.get("/managers", dependencies=[Depends(verify_admin_auth)])
 async def get_installed_managers():
     """Returns detected download managers on this system."""
-    detected = detect_managers()
+    detected = await asyncio.to_thread(detect_managers)
     result = []
     for mgr_id, path in detected.items():
         result.append({
@@ -75,7 +172,7 @@ class OfflineSaverPayload(BaseModel):
     enabled: bool
 
 
-@router.get("/offline_saver")
+@router.get("/offline_saver", dependencies=[Depends(verify_admin_auth)])
 async def get_offline_saver_settings():
     from app.services.stream_saver import stream_saver_service
     return {
@@ -84,7 +181,7 @@ async def get_offline_saver_settings():
     }
 
 
-@router.post("/offline_saver", dependencies=[Depends(verify_auth)])
+@router.post("/offline_saver", dependencies=[Depends(verify_admin_auth)])
 async def set_offline_saver_settings(payload: OfflineSaverPayload):
     from app.services.stream_saver import stream_saver_service
     stream_saver_service.set_enabled(payload.enabled)

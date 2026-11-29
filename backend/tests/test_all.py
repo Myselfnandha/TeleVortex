@@ -16,7 +16,12 @@ from app.services.sniffer_service import auto_rename, sniffer_service
 from app.services.manager_detector import detect_managers
 from app.routes.history import init_db, record_task_history, get_history, clear_history
 import httpx
+from starlette.requests import Request as StarletteRequest
 from app.main import app
+
+
+def _make_clear_request() -> StarletteRequest:
+    return StarletteRequest({"type": "http", "headers": [], "client": ("127.0.0.1", 0), "app": app})
 
 @pytest.mark.asyncio
 async def test_file_detector():
@@ -102,7 +107,7 @@ async def test_queue_manager_lifecycle():
 @pytest.mark.asyncio
 async def test_database_history():
     await init_db()
-    await clear_history()
+    await clear_history(_make_clear_request())
     
     with tempfile.NamedTemporaryFile(suffix=".txt", delete=False) as f:
         f.write(b"Database test")
@@ -121,15 +126,15 @@ async def test_database_history():
 
         await record_task_history(item)
 
-        history = await get_history(limit=10)
+        history = await get_history(_make_clear_request(), limit=10)
         matching = [h for h in history if h.id == "db_task_1"]
         assert len(matching) == 1
         assert matching[0].filename == "db_test.txt"
         assert matching[0].status == "completed"
         assert matching[0].chat_id == 98765
 
-        await clear_history()
-        history_after = await get_history(limit=10)
+        await clear_history(_make_clear_request())
+        history_after = await get_history(_make_clear_request(), limit=10)
         assert len(history_after) == 0
     finally:
         f_path.unlink(missing_ok=True)
@@ -177,7 +182,7 @@ async def test_api_endpoints():
 @pytest.mark.asyncio
 async def test_string_chat_id_history():
     await init_db()
-    await clear_history()
+    await clear_history(_make_clear_request())
     with tempfile.NamedTemporaryFile(suffix=".pdf", delete=False) as f:
         f.write(b"%PDF-1.4 dummy test document")
         f_path = Path(f.name)
@@ -194,7 +199,7 @@ async def test_string_chat_id_history():
         item.status = UploadStatus.COMPLETED
         await record_task_history(item)
 
-        history = await get_history(limit=5)
+        history = await get_history(_make_clear_request(), limit=5)
         matching = [h for h in history if h.id == "string_chat_task"]
         assert len(matching) == 1
         assert matching[0].chat_id == "me"

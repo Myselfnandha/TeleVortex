@@ -1,9 +1,10 @@
-import React, { useEffect, useState, useMemo, useRef, useCallback } from 'react';
+import React, { useEffect, useLayoutEffect, useState, useMemo, useRef, useCallback, useDeferredValue } from 'react';
 import { useApp } from '@/context/AppContext';
-import type { CinemaVideo, ContinueWatchingItem } from '@/types';
-import { api } from '@/services/api';
+import type { CinemaVideo, ContinueWatchingItem, TrackedSeriesRule } from '@/types';
+import { api, toContextualError } from '@/services/api';
 import { socketService } from '@/services/socket';
 import { cleanFileName, formatBytes, formatDuration, parseMediaInfo } from '@/lib/formatters';
+import { safeCopyToClipboard, readStorage, writeStorage } from '@/lib/clipboard';
 import { scrollRightSideToTop } from '@/lib/scrollUtils';
 import { useMediaQuery } from '@/lib/useMediaQuery';
 import { ChatPickerModal } from '@/components/ChatPickerModal';
@@ -12,9 +13,18 @@ import { DockedContinueWatching } from '@/components/DockedContinueWatching';
 import { VideoPlayerModal } from '@/components/VideoPlayerModal';
 import { MobileQrModal } from '@/components/MobileQrModal';
 import { Button } from '@/components/ui/button';
+import { Checkbox } from '@/components/ui/checkbox';
 import { Input } from '@/components/ui/input';
 import { Badge } from '@/components/ui/badge';
+import { InlineSelect } from '@/components/ui/inline-select';
 import { Skeleton } from '@/components/ui/skeleton';
+import {
+  Dialog,
+  DialogContent,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from '@/components/ui/dialog';
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -23,13 +33,13 @@ import {
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu';
 import {
+  AlertCircle,
   ArrowDownUp,
+  Bell,
   Calendar,
   Check,
   CheckSquare,
   ChevronDown,
-  ChevronLeft,
-  ChevronRight,
   ChevronUp,
   Clapperboard,
   Copy,
@@ -41,27 +51,27 @@ import {
   LayoutGrid,
   List,
   Loader2,
-  Maximize,
-  Maximize2,
-  MessageSquare,
-  Minimize2,
   MoreVertical,
   PanelLeftClose,
   PanelLeftOpen,
+  PanelRightClose,
+  PanelRightOpen,
   Play,
   PlayCircle,
   QrCode,
   RefreshCw,
   Search,
-  Send,
   SlidersHorizontal,
   Tv,
+  X,
 } from 'lucide-react';
 import {
+  cleanSeriesTitle,
   draftWebSeriesBySeason,
-  extractSeriesMetadata,
   formatMediaDate,
+  isSeriesVideo,
   normalizeDateToSeconds,
+  type WebSeriesDraft,
   type WebSeriesSeason,
   type SeriesSortOption,
   type EpisodeSortOption,
@@ -123,44 +133,333 @@ function getDateGroupInfo(dateVal?: number | string): { key: string; label: stri
   };
 }
 
+const CINEMA_PANEL_CHROME_X = 14; // border-x (2px) + p-1.5 (12px)
+
+const CINEMA_GRID_LAYOUT_SPEC = {
+  fit: { minCardWidth: 185, gap: 10 },
+  dense: { minCardWidth: 215, gap: 10 },
+  large: { minCardWidth: 265, gap: 12 },
+  files: { minCardWidth: 215, gap: 10 },
+} as const;
+
+const CINEMA_CARD_DENSITY_STYLES = {
+  fit: {
+    body: 'p-1.5 sm:p-2 gap-1',
+    title: 'text-xs',
+    actionRow: 'gap-1 pt-1',
+    actionBtn: 'h-6.5 text-[11px] px-1 flex-1 min-w-0 gap-1 font-medium transition-colors cursor-pointer',
+    actionIcon: 'w-3 h-3 shrink-0',
+    moreBtn: 'h-6.5 w-6 shrink-0 p-0',
+  },
+  dense: {
+    body: 'p-2 gap-1.5',
+    title: 'text-[13px]',
+    actionRow: 'gap-1.5 pt-1.5',
+    actionBtn: 'h-7 sm:h-7.5 text-xs px-1.5 sm:px-2 flex-1 min-w-0 gap-1 font-medium transition-colors cursor-pointer',
+    actionIcon: 'w-3.5 h-3.5 shrink-0',
+    moreBtn: 'h-7 sm:h-7.5 w-7 shrink-0 p-0',
+  },
+  large: {
+    body: 'p-2.5 sm:p-3 gap-1.5',
+    title: 'text-sm sm:text-[13px]',
+    actionRow: 'gap-1.5 pt-1.5',
+    actionBtn: 'h-7 sm:h-7.5 text-xs px-2 flex-1 min-w-0 gap-1 font-medium transition-colors cursor-pointer',
+    actionIcon: 'w-3.5 h-3.5 shrink-0',
+    moreBtn: 'h-7 sm:h-7.5 w-7 sm:w-7.5 shrink-0 p-0',
+  },
+} as const;
+
+interface CinemaGridMetrics {
+  cols: number;
+  cardWidth: number;
+  gap: number;
+  safeWidth: number;
+}
+
+function computeCinemaGridCols(
+  containerWidth: number,
+  mode: 'large' | 'dense' | 'fit' | 'files',
+): { cols: number; safeWidth: number; gap: number } {
+  const spec = CINEMA_GRID_LAYOUT_SPEC[mode] || CINEMA_GRID_LAYOUT_SPEC.dense;
+  const { minCardWidth, gap } = spec;
+  const fallbackWidth = typeof window !== 'undefined' ? Math.max(300, window.innerWidth - 340) : 960;
+  const safeWidth = containerWidth > 0 ? containerWidth : fallbackWidth;
+  const cols = Math.max(1, Math.floor((safeWidth + gap) / (minCardWidth + CINEMA_PANEL_CHROME_X + gap)));
+  return { cols, safeWidth, gap };
+}
+
+function computeCinemaGridMetrics(
+  containerWidth: number,
+  mode: 'large' | 'dense' | 'fit' | 'files',
+  cols: number,
+  maxChunksInRow: number,
+): CinemaGridMetrics {
+  const { safeWidth, gap } = computeCinemaGridCols(containerWidth, mode);
+  const effectiveChunks = Math.max(1, Math.min(cols, maxChunksInRow));
+  const totalRowFixedPx =
+    effectiveChunks * CINEMA_PANEL_CHROME_X +
+    Math.max(0, cols - 1) * gap;
+
+  const cardWidth =
+    cols === 1
+      ? Math.max(160, Math.floor(safeWidth - CINEMA_PANEL_CHROME_X))
+      : Math.floor((safeWidth - totalRowFixedPx) / cols);
+
+  return { cols, cardWidth, gap, safeWidth };
+}
+
+interface CinemaDateChunk<T> {
+  group: T;
+  videos: CinemaVideo[];
+  sliceKey: string;
+  isContinuation: boolean;
+  totalCount: number;
+}
+
+interface CinemaDateRow<T> {
+  chunks: CinemaDateChunk<T>[];
+}
+
+/**
+ * Splits and packs date containers continuously across rows in chronological order:
+ * - A container continues right after the previous container on the same row.
+ * - If a container needs more slots than remain on the current row, it fills the remaining slots
+ *   and continues on the next row cleanly (no vertical orphan holes when remaining >= 2).
+ * - Only when a single grid slot remains (`remaining === 1`) and the next slice needs > 1 card,
+ *   that 1-slot tail is skipped and the container starts/continues on the next row;
+ *   if the next container needs exact 1 grid, it fits right into that 1 remaining slot.
+ */
+function packDateGroupsIntoRows<T extends { key: string; videos: CinemaVideo[] }>(
+  groups: T[],
+  cols: number,
+): CinemaDateRow<T>[] {
+  if (cols <= 1) {
+    return groups.map((group) => ({
+      chunks: [{
+        group,
+        videos: group.videos,
+        sliceKey: group.key,
+        isContinuation: false,
+        totalCount: group.videos.length,
+      }],
+    }));
+  }
+
+  const rows: CinemaDateRow<T>[] = [];
+  let currentChunks: CinemaDateChunk<T>[] = [];
+  let remaining = cols;
+
+  const flushRow = () => {
+    if (currentChunks.length > 0) {
+      rows.push({ chunks: currentChunks });
+      currentChunks = [];
+      remaining = cols;
+    }
+  };
+
+  for (const group of groups) {
+    const total = group.videos.length;
+    if (total <= 0) continue;
+
+    let offset = 0;
+    let isFirstSlice = true;
+
+    while (offset < total) {
+      const needed = total - offset;
+
+      // Skip a trailing 1-grid gap when more than 1 grid is needed
+      if (remaining === 1 && needed > 1) {
+        flushRow();
+      }
+
+      const take = Math.min(needed, remaining);
+      currentChunks.push({
+        group,
+        videos: group.videos.slice(offset, offset + take),
+        sliceKey: isFirstSlice ? group.key : `${group.key}-cont-${offset}`,
+        isContinuation: !isFirstSlice,
+        totalCount: total,
+      });
+
+      offset += take;
+      remaining -= take;
+      isFirstSlice = false;
+
+      if (remaining === 0) {
+        flushRow();
+      }
+    }
+  }
+
+  flushRow();
+
+  // Merge consecutive solo rows belonging to the same date group into one unified multi-row container
+  // so long dates (e.g., 30 items Today) render one container header instead of repeating per row.
+  const mergedRows: CinemaDateRow<T>[] = [];
+  for (const row of rows) {
+    const prevRow = mergedRows[mergedRows.length - 1];
+    if (
+      row.chunks.length === 1 &&
+      prevRow &&
+      prevRow.chunks.length === 1 &&
+      prevRow.chunks[0].group.key === row.chunks[0].group.key
+    ) {
+      const target = prevRow.chunks[0];
+      target.videos = [...target.videos, ...row.chunks[0].videos];
+      continue;
+    }
+    mergedRows.push(row);
+  }
+
+  return mergedRows;
+}
+
+interface CinemaDateGroup {
+  key: string;
+  label: string;
+  subLabel?: string;
+  videos: CinemaVideo[];
+  totalSize: number;
+}
+
+function filterAndSortCinemaVideos(
+  videos: CinemaVideo[],
+  deferredSearch: string,
+  filter: 'all' | 'movies' | 'series',
+  sortBy: 'newest' | 'oldest' | 'size' | 'title',
+  selectedChatName?: string,
+): CinemaVideo[] {
+  const q = deferredSearch.toLowerCase();
+  return videos
+    .filter((v) => {
+      if (!v.filename.toLowerCase().includes(q)) return false;
+      const isSeries = isSeriesVideo(v, selectedChatName);
+      if (filter === 'series') return isSeries;
+      if (filter === 'movies') return !isSeries;
+      return true;
+    })
+    .sort((a, b) => {
+      const timeA = normalizeDateToSeconds(a.date) || a.message_id;
+      const timeB = normalizeDateToSeconds(b.date) || b.message_id;
+      if (sortBy === 'newest') return timeB - timeA;
+      if (sortBy === 'oldest') return timeA - timeB;
+      if (sortBy === 'size') return (b.size || b.file_size || 0) - (a.size || a.file_size || 0);
+      if (sortBy === 'title') return a.filename.localeCompare(b.filename);
+      return 0;
+    });
+}
+
+function groupCinemaVideosByDate(filteredVideos: CinemaVideo[]): CinemaDateGroup[] {
+  const groups: CinemaDateGroup[] = [];
+  const map = new Map<string, CinemaDateGroup>();
+
+  for (const video of filteredVideos) {
+    const info = getDateGroupInfo(video.date);
+    let g = map.get(info.key);
+    if (!g) {
+      g = {
+        key: info.key,
+        label: info.label,
+        subLabel: info.subLabel,
+        videos: [],
+        totalSize: 0,
+      };
+      map.set(info.key, g);
+      groups.push(g);
+    }
+    g.videos.push(video);
+    g.totalSize += video.size || video.file_size || 0;
+  }
+
+  return groups;
+}
+
+function resolveCinemaActivePlaylist(
+  previewVideo: CinemaVideo | null,
+  activeSelectedShow: WebSeriesDraft | null,
+  webSeriesDrafts: WebSeriesDraft[],
+  activeSelectedMovieCollection: MovieCollectionDraft | null,
+  activeMovieCollections: MovieCollectionDraft[],
+  filteredVideos: CinemaVideo[],
+  videos: CinemaVideo[],
+  continueWatching: ContinueWatchingItem[],
+): CinemaVideo[] {
+  if (!previewVideo) return [];
+  const matchesPreview = (v: { chat_id: string | number; message_id: number }) =>
+    String(v.chat_id) === String(previewVideo.chat_id) && v.message_id === previewVideo.message_id;
+
+  if (activeSelectedShow) {
+    const showEps = activeSelectedShow.seasons.flatMap((s) => s.episodes.map((e) => e.video));
+    if (showEps.some(matchesPreview)) return showEps;
+  }
+  for (const draft of webSeriesDrafts) {
+    const draftEps = draft.seasons.flatMap((s) => s.episodes.map((e) => e.video));
+    if (draftEps.some(matchesPreview)) return draftEps;
+  }
+  if (activeSelectedMovieCollection && activeSelectedMovieCollection.movies.some((m) => matchesPreview(m.video))) {
+    return activeSelectedMovieCollection.movies.map((m) => m.video);
+  }
+  for (const collection of activeMovieCollections) {
+    if (collection.movies.some((m) => matchesPreview(m.video))) {
+      return collection.movies.map((m) => m.video);
+    }
+  }
+  if (filteredVideos.some(matchesPreview)) return filteredVideos;
+  if (videos.some(matchesPreview)) return videos;
+  if (continueWatching.some(matchesPreview)) {
+    return continueWatching.map((cw) => ({
+      chat_id: cw.chat_id,
+      message_id: cw.message_id,
+      filename: cw.filename,
+      size: (cw as any).size || (cw as any).file_size || 0,
+      playback_seconds: cw.playback_seconds || cw.last_position_seconds,
+      duration: cw.duration_seconds,
+    }));
+  }
+  return filteredVideos;
+}
+
 export const CinemaView: React.FC = () => {
-  const { selectedChat, setSelectedChat, addToast } = useApp();
+  const { selectedChat, setSelectedChat, addToast, v3User } = useApp();
   const [videos, setVideos] = useState<CinemaVideo[]>([]);
   const [continueWatching, setContinueWatching] = useState<ContinueWatchingItem[]>([]);
   const [loading, setLoading] = useState(false);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [search, setSearch] = useState('');
+  const deferredSearch = useDeferredValue(search);
   const [filter, setFilter] = useState<'all' | 'movies' | 'series'>('all');
   const [sortBy, setSortBy] = useState<'newest' | 'oldest' | 'size' | 'title'>('newest');
   const [viewMode, setViewMode] = useState<'large' | 'dense' | 'fit' | 'files'>(() => {
-    const saved = localStorage.getItem('cinema_view_mode');
+    const saved = readStorage('cinema_view_mode', 'dense');
     if (saved === 'files') return 'files';
     if (saved === 'large') return 'large';
     if (saved === 'fit') return 'fit';
     return 'dense';
   });
   const [isContinueWatchingOpen, setContinueWatchingOpen] = useState<boolean>(() => {
-    const saved = localStorage.getItem('cinema_resume_dock_open');
+    const saved = readStorage('cinema_resume_dock_open', 'true');
     return saved !== 'false';
   });
   const [isChannelDockOpen, setChannelDockOpen] = useState<boolean>(() => {
-    const saved = localStorage.getItem('cinema_channel_dock_open');
+    const saved = readStorage('cinema_channel_dock_open', 'true');
     return saved !== 'false';
   });
 
   const isDesktopLayout = useMediaQuery('(min-width: 1024px)');
   const isMobileDrawerActive = !isDesktopLayout && (isChannelDockOpen || isContinueWatchingOpen);
 
-  const handleOpenChannelDock = useCallback(() => {
-    if (!isDesktopLayout) {
-      setContinueWatchingOpen(false);
+  useEffect(() => {
+    if (!isDesktopLayout && isChannelDockOpen && isContinueWatchingOpen) {
+      const timer = setTimeout(() => {
+        setContinueWatchingOpen(false);
+      }, 0);
+      return () => clearTimeout(timer);
     }
-    setChannelDockOpen(true);
-    localStorage.setItem('cinema_channel_dock_open', 'true');
-  }, [isDesktopLayout]);
+  }, [isDesktopLayout, isChannelDockOpen, isContinueWatchingOpen]);
 
   const handleCloseChannelDock = useCallback(() => {
     setChannelDockOpen(false);
-    localStorage.setItem('cinema_channel_dock_open', 'false');
+    writeStorage('cinema_channel_dock_open', 'false');
   }, []);
 
   const handleToggleChannelDock = useCallback(() => {
@@ -169,7 +468,7 @@ export const CinemaView: React.FC = () => {
       if (next && !isDesktopLayout) {
         setContinueWatchingOpen(false);
       }
-      localStorage.setItem('cinema_channel_dock_open', String(next));
+      writeStorage('cinema_channel_dock_open', String(next));
       return next;
     });
   }, [isDesktopLayout]);
@@ -192,83 +491,213 @@ export const CinemaView: React.FC = () => {
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [handleToggleChannelDock]);
 
-  const handleOpenContinueWatching = () => {
-    if (!isDesktopLayout) {
-      setChannelDockOpen(false);
-    }
-    setContinueWatchingOpen(true);
-    localStorage.setItem('cinema_resume_dock_open', 'true');
-  };
-  const [isBrowserFullscreen, setIsBrowserFullscreen] = useState(false);
-  const prevDockStateRef = useRef<{ channel: boolean; resume: boolean }>({
-    channel: true,
-    resume: true,
-  });
-
-  useEffect(() => {
-    const handleFsChange = () => {
-      setIsBrowserFullscreen(Boolean(document.fullscreenElement));
-    };
-    document.addEventListener('fullscreenchange', handleFsChange);
-
-    return () => {
-      document.removeEventListener('fullscreenchange', handleFsChange);
-    };
+  const handleCloseContinueWatching = useCallback(() => {
+    setContinueWatchingOpen(false);
+    writeStorage('cinema_resume_dock_open', 'false');
   }, []);
 
-  const isFitScreen = !isChannelDockOpen && !isContinueWatchingOpen;
-
-  const handleToggleFitScreen = () => {
-    if (!isFitScreen) {
-      prevDockStateRef.current = {
-        channel: isChannelDockOpen,
-        resume: isContinueWatchingOpen,
-      };
-      setChannelDockOpen(false);
-      setContinueWatchingOpen(false);
-      localStorage.setItem('cinema_channel_dock_open', 'false');
-      localStorage.setItem('cinema_resume_dock_open', 'false');
-    } else {
-      const restoreChannel = prevDockStateRef.current.channel ?? true;
-      const restoreResume = prevDockStateRef.current.resume ?? true;
-      setChannelDockOpen(restoreChannel);
-      setContinueWatchingOpen(restoreResume);
-      localStorage.setItem('cinema_channel_dock_open', String(restoreChannel));
-      localStorage.setItem('cinema_resume_dock_open', String(restoreResume));
-    }
-  };
-
-  const handleToggleFullscreen = () => {
-    if (!document.fullscreenElement) {
-      document.documentElement.requestFullscreen().catch(() => {});
-    } else {
-      document.exitFullscreen().catch(() => {});
-    }
-  };
+  const handleToggleContinueWatching = useCallback(() => {
+    setContinueWatchingOpen((prev) => {
+      const next = !prev;
+      if (next && !isDesktopLayout) {
+        setChannelDockOpen(false);
+      }
+      writeStorage('cinema_resume_dock_open', String(next));
+      return next;
+    });
+  }, [isDesktopLayout]);
 
   const [isChatPickerOpen, setChatPickerOpen] = useState(false);
   const [previewVideo, setPreviewVideo] = useState<CinemaVideo | null>(null);
   const [qrModalVideo, setQrModalVideo] = useState<CinemaVideo | null>(null);
   const [selectedIds, setSelectedIds] = useState<Set<number>>(new Set());
+  const [isSelectionMode, setIsSelectionMode] = useState(false);
   const [launchingVlcId, setLaunchingVlcId] = useState<string | null>(null);
+  const scrollRafRef = useRef<number | null>(null);
+  const vlcTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const loadSeqRef = useRef(0);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      if (scrollRafRef.current !== null) {
+        cancelAnimationFrame(scrollRafRef.current);
+        scrollRafRef.current = null;
+      }
+      if (vlcTimerRef.current) {
+        clearTimeout(vlcTimerRef.current);
+        vlcTimerRef.current = null;
+      }
+    };
+  }, []);
 
   // Web Series Draft States
   const [seriesSortMode, setSeriesSortMode] = useState<SeriesSortOption>('date-desc');
   const [episodeSortMode, setEpisodeSortMode] = useState<EpisodeSortOption>('episode-asc');
   const [activeSeasons, setActiveSeasons] = useState<Record<string, number>>({});
   const [expandedSeries, setExpandedSeries] = useState<Record<string, boolean>>({});
-  const [seriesViewStyle, setSeriesViewStyle] = useState<'split' | 'grouped' | 'flat'>('flat');
+  const [seriesViewStyle, setSeriesViewStyle] = useState<'split' | 'grouped'>('split');
   const [selectedShowId, setSelectedShowId] = useState<string>('');
 
+  // Upcoming Series Watcher Modal State
+  const [trackedRules, setTrackedRules] = useState<TrackedSeriesRule[]>([]);
+  const [trackModalOpen, setTrackModalOpen] = useState(false);
+  const [trackSaving, setTrackSaving] = useState(false);
+  const [trackTitle, setTrackTitle] = useState('');
+  const [trackAliases, setTrackAliases] = useState<string[]>([]);
+  const [trackSeason, setTrackSeason] = useState(1);
+  const [trackEpisode, setTrackEpisode] = useState(0);
+  const [trackPrefQuality, setTrackPrefQuality] = useState(0);
+  const [trackAutoNotify, setTrackAutoNotify] = useState(true);
+  const [trackAutoSaveMe, setTrackAutoSaveMe] = useState(true);
+  const [trackAutoDownload, setTrackAutoDownload] = useState(false);
+  const [trackCurrentChatOnly, setTrackCurrentChatOnly] = useState(false);
+
+  const loadTrackedRules = useCallback(async () => {
+    try {
+      const state = await api.getSeriesTrackerState(20);
+      setTrackedRules(state.rules || []);
+    } catch (err) {
+      const ctx = toContextualError(err, 'Loading tracked series rules');
+      if (ctx.status !== 401) {
+        console.warn('Series tracker rules load notice:', ctx);
+      }
+    }
+  }, []);
+
+  useEffect(() => {
+    const initTimer = setTimeout(() => {
+      void loadTrackedRules();
+    }, 0);
+    const unsub = socketService.onSeriesTrackerUpdate(() => {
+      void loadTrackedRules();
+    });
+    return () => {
+      clearTimeout(initTimer);
+      unsub();
+    };
+  }, [loadTrackedRules]);
+
+  const normalizeShowMatchKey = useCallback((name: string) => {
+    return (cleanSeriesTitle(name) || name).toLowerCase().replace(/[^a-z0-9]+/g, '');
+  }, []);
+
+  const isShowTracked = useCallback(
+    (showTitle: string) => {
+      const targetKey = normalizeShowMatchKey(showTitle);
+      return trackedRules.some(
+        (r) =>
+          r.enabled &&
+          (r.normalized_title === targetKey ||
+            r.aliases.some((a) => normalizeShowMatchKey(a) === targetKey))
+      );
+    },
+    [trackedRules, normalizeShowMatchKey]
+  );
+
+  const openTrackUpcomingModal = useCallback((show: WebSeriesDraft) => {
+    const cleaned = cleanSeriesTitle(show.seriesTitle) || show.seriesTitle;
+    const aliases = cleaned.toLowerCase() !== show.seriesTitle.toLowerCase() ? [show.seriesTitle] : [];
+
+    let maxSeason = 1;
+    let maxEp = 0;
+    for (const season of show.seasons || []) {
+      for (const ep of season.episodes || []) {
+        let epMax = ep.episodeNumber || 1;
+        // Handle multi-episode bundles like "S02 EP 77 80 COMBINED"
+        const rangeMatch = (ep.video.filename || '').match(/\b(?:e|ep|episode)\s*\d{1,4}\s*(?:-|to|\s)\s*(\d{1,4})\b/i);
+        if (rangeMatch) {
+          const endCand = parseInt(rangeMatch[1], 10);
+          if (endCand > epMax && endCand <= epMax + 30) {
+            epMax = endCand;
+          }
+        }
+        if (season.seasonNumber > maxSeason || (season.seasonNumber === maxSeason && epMax > maxEp)) {
+          maxSeason = season.seasonNumber;
+          maxEp = epMax;
+        }
+      }
+    }
+
+    setTrackTitle(cleaned);
+    setTrackAliases(aliases);
+    setTrackSeason(maxSeason);
+    setTrackEpisode(maxEp);
+    setTrackPrefQuality(0);
+    setTrackAutoNotify(true);
+    setTrackAutoSaveMe(true);
+    setTrackAutoDownload(false);
+    setTrackCurrentChatOnly(false);
+    setTrackModalOpen(true);
+  }, []);
+
+  const handleSaveTrackModal = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!trackTitle.trim()) return;
+    setTrackSaving(true);
+    try {
+      const sourceChannels = trackCurrentChatOnly && selectedChat?.id ? [String(selectedChat.id)] : [];
+      const res = await api.upsertSeriesRule({
+        title: trackTitle.trim(),
+        aliases: trackAliases,
+        last_season: Math.max(0, Number(trackSeason) || 0),
+        last_episode: Math.max(0, Number(trackEpisode) || 0),
+        preferred_quality: trackPrefQuality,
+        auto_notify: trackAutoNotify,
+        auto_save_me: trackAutoSaveMe,
+        auto_download: trackAutoDownload,
+        source_channels: sourceChannels,
+        enabled: true,
+        scan_now: true,
+      });
+      await loadTrackedRules();
+      const matched = res.scan?.matched || 0;
+      addToast({
+        type: 'success',
+        title: `Tracking "${res.rule.title}"`,
+        message:
+          matched > 0
+            ? `Found ${matched} newer high-quality episode(s) now.`
+            : `Watching Telegram for episodes after S${String(res.rule.last_season).padStart(2, '0')}E${String(res.rule.last_episode).padStart(2, '0')}.`,
+      });
+      setTrackModalOpen(false);
+    } catch (err: any) {
+      addToast({ type: 'error', title: 'Failed to Track Show', message: err.message });
+    } finally {
+      setTrackSaving(false);
+    }
+  };
+
   // Movie Draft States
-  const [movieSortMode, setMovieSortMode] = useState<MovieSortOption>('date-desc');
-  const [movieCollectionType, setMovieCollectionType] = useState<'franchise' | 'year'>('franchise');
-  const [movieViewStyle, setMovieViewStyle] = useState<'split' | 'bundled' | 'flat'>('flat');
+  const [movieSortMode, setMovieSortMode] = useState<MovieSortOption>('upload-year-desc');
+  const [movieCollectionType, setMovieCollectionType] = useState<'franchise' | 'year'>('year');
   const [selectedMovieCollectionId, setSelectedMovieCollectionId] = useState<string>('');
-  const [expandedMovieCollections, setExpandedMovieCollections] = useState<Record<string, boolean>>({});
 
   const [visibleCount, setVisibleCount] = useState<number>(60);
   const catalogScrollRef = useRef<HTMLDivElement>(null);
+  const [gridContainerEl, setGridContainerEl] = useState<HTMLDivElement | null>(null);
+  const [gridContainerWidth, setGridContainerWidth] = useState<number>(0);
+
+  useLayoutEffect(() => {
+    if (!gridContainerEl) return;
+    const measure = () => {
+      const nextWidth = gridContainerEl.clientWidth;
+      if (nextWidth > 0) {
+        setGridContainerWidth((prev) => (prev === nextWidth ? prev : nextWidth));
+      }
+    };
+    measure();
+    const ro = new ResizeObserver(measure);
+    ro.observe(gridContainerEl);
+    return () => ro.disconnect();
+  }, [gridContainerEl]);
+
+  const gridCols = useMemo(
+    () => computeCinemaGridCols(gridContainerWidth, viewMode).cols,
+    [gridContainerWidth, viewMode],
+  );
 
   // Centered Draggable Filter Navigation State
   const navDragRef = useRef<HTMLDivElement>(null);
@@ -282,19 +711,32 @@ export const CinemaView: React.FC = () => {
 
   const handleSetViewMode = (mode: 'large' | 'dense' | 'fit' | 'files') => {
     setViewMode(mode);
-    localStorage.setItem('cinema_view_mode', mode);
+    writeStorage('cinema_view_mode', mode);
   };
 
+  const uniformGridClass =
+    viewMode === 'fit'
+      ? 'cinema-cross-date-grid cinema-cross-date-grid-fit'
+      : viewMode === 'large'
+      ? 'cinema-cross-date-grid cinema-cross-date-grid-large'
+      : 'cinema-cross-date-grid cinema-cross-date-grid-dense';
+
   const loadVideos = useCallback(async (forceRefresh = false) => {
+    const seq = ++loadSeqRef.current;
     setLoading(true);
+    setLoadError(null);
     try {
       const res = await api.getCinemaVideos(selectedChat.id, forceRefresh);
+      if (!mountedRef.current || seq !== loadSeqRef.current) return;
       setVideos(res.videos || []);
       scrollRightSideToTop(false);
     } catch (err: any) {
-      console.debug('Failed to load videos:', err);
+      if (!mountedRef.current || seq !== loadSeqRef.current) return;
+      setLoadError(err?.message || 'Failed to load channel video archive.');
     } finally {
-      setLoading(false);
+      if (mountedRef.current && seq === loadSeqRef.current) {
+        setLoading(false);
+      }
     }
   }, [selectedChat.id]);
 
@@ -308,15 +750,20 @@ export const CinemaView: React.FC = () => {
     }
   };
 
-  useEffect(() => {
+  const visibleResetKey = `${selectedChat.id}|${filter}|${search}|${sortBy}`;
+  const [prevVisibleResetKey, setPrevVisibleResetKey] = useState(visibleResetKey);
+  if (prevVisibleResetKey !== visibleResetKey) {
+    setPrevVisibleResetKey(visibleResetKey);
     setVisibleCount(60);
-  }, [selectedChat.id, filter, search, sortBy]);
+  }
 
   useEffect(() => {
-    loadVideos(false);
-    loadContinueWatching();
-    setSelectedIds(new Set());
-    scrollRightSideToTop(true);
+    const initTimer = setTimeout(() => {
+      void loadVideos(false);
+      void loadContinueWatching();
+      setSelectedIds(new Set());
+      scrollRightSideToTop(true);
+    }, 0);
 
     const isChatMatching = (updateData: any, currentChatId: string | number) => {
       if (!updateData || !currentChatId) return false;
@@ -351,29 +798,39 @@ export const CinemaView: React.FC = () => {
     });
 
     return () => {
+      clearTimeout(initTimer);
       unsubCinema();
       unsubResume();
     };
-  }, [selectedChat.id]);
+  }, [selectedChat.id, loadVideos]);
 
-  const handleExportPlaylist = async () => {
-    if (selectedIds.size === 0) return;
-    const selectedVideos = filteredVideos.filter((v) => selectedIds.has(v.message_id));
+  const exportVideosAsM3u = async (
+    targetVideos: CinemaVideo[],
+    downloadFilename: string,
+    toastTitle: string,
+  ) => {
+    if (!targetVideos.length) return;
     try {
-      addToast({ type: 'info', title: 'Preparing VLC playlist', message: 'Creating short-lived, media-scoped stream links…' });
+      addToast({
+        type: 'info',
+        title: 'Preparing VLC playlist',
+        message: `Creating short-lived, media-scoped stream links for ${targetVideos.length} item(s)...`,
+      });
       const playbackInfo = await Promise.all(
-        selectedVideos.map((video) => api.getMobilePlaybackInfo(video.chat_id, video.message_id, video.filename))
+        targetVideos.map((video) => api.getMobilePlaybackInfo(video.chat_id, video.message_id, video.filename)),
       );
       const lines = ['#EXTM3U'];
-      const cachingVal = Number(localStorage.getItem('tg_network_caching') || 1500);
-      const audioLang = localStorage.getItem('tg_audio_lang') || 'tam,eng,hin,tel,mal,kan,all';
-      const subLang = localStorage.getItem('tg_sub_lang') || 'eng,tam,hin,all';
+      const cachingVal = Number(readStorage('tg_network_caching', '1500') || 1500);
+      const audioLang = readStorage('tg_audio_lang', 'tam,eng,hin,tel,mal,kan,all');
+      const subLang = readStorage('tg_sub_lang', 'eng,tam,hin,all');
 
-      selectedVideos.forEach((video, index) => {
+      targetVideos.forEach((video, index) => {
         const info = playbackInfo[index];
-        const streamUrl = info.lan_ip && info.lan_ip !== '127.0.0.1' ? info.lan_stream_url : info.stream_url;
+        const rawUrl = info.lan_ip && info.lan_ip !== '127.0.0.1' ? info.lan_stream_url : info.stream_url;
+        const streamUrl = rawUrl ? rawUrl.replace(/[\r\n]/g, '') : '';
         if (!streamUrl) return;
-        lines.push(`#EXTINF:-1,${cleanFileName(video.filename)}`);
+        const safeTitle = cleanFileName(video.filename).replace(/[\r\n]/g, ' ');
+        lines.push(`#EXTINF:-1,${safeTitle}`);
         lines.push(`#EXTVLCOPT:network-caching=${cachingVal}`);
         lines.push(`#EXTVLCOPT:file-caching=${cachingVal}`);
         lines.push('#EXTVLCOPT:no-spdif');
@@ -383,21 +840,44 @@ export const CinemaView: React.FC = () => {
         lines.push(`#EXTVLCOPT:audio-language=${audioLang}`);
         lines.push(streamUrl);
       });
+
       const blob = new Blob([lines.join('\n')], { type: 'audio/x-mpegurl' });
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
       a.href = url;
-      a.download = `${selectedChat.name || 'Playlist'}.m3u`;
+      a.download = downloadFilename;
+      document.body.appendChild(a);
       a.click();
+      a.remove();
       URL.revokeObjectURL(url);
+
+      const expiresSec = playbackInfo.find((p) => typeof p?.playback_token_expires_in_seconds === 'number')
+        ?.playback_token_expires_in_seconds;
+      const expiryLabel = expiresSec
+        ? `${Math.max(1, Math.round(expiresSec / 3600))} hour(s)`
+        : 'four hours';
       addToast({
         type: 'success',
-        title: 'Playlist Exported',
-        message: `Created VLC playlist with ${selectedVideos.length} media-scoped links. Links expire after four hours.`,
+        title: toastTitle,
+        message: `Exported ${targetVideos.length} media-scoped links (${downloadFilename}). Links expire after ${expiryLabel}.`,
       });
     } catch (error) {
-      addToast({ type: 'error', title: 'Playlist export failed', message: error instanceof Error ? error.message : 'Could not prepare VLC stream links.' });
+      addToast({
+        type: 'error',
+        title: 'Playlist export failed',
+        message: error instanceof Error ? error.message : 'Could not prepare VLC stream links.',
+      });
     }
+  };
+
+  const handleExportPlaylist = async () => {
+    if (selectedIds.size === 0) return;
+    const selectedVideos = filteredVideos.filter((v) => selectedIds.has(v.message_id));
+    await exportVideosAsM3u(
+      selectedVideos,
+      `${selectedChat.name || 'Playlist'}.m3u`,
+      'Playlist Exported',
+    );
   };
 
   const toggleSelectVideo = (messageId: number) => {
@@ -408,6 +888,15 @@ export const CinemaView: React.FC = () => {
       return next;
     });
   };
+
+  const handleCardSelectCapture = (messageId: number) =>
+    isSelectionMode
+      ? (e: React.MouseEvent) => {
+          e.preventDefault();
+          e.stopPropagation();
+          toggleSelectVideo(messageId);
+        }
+      : undefined;
 
   const handleSelectAll = () => {
     const allIds = filteredVideos.map((v) => v.message_id);
@@ -440,36 +929,56 @@ export const CinemaView: React.FC = () => {
   };
 
 
-  const handleCopyStreamLink = (video: CinemaVideo) => {
-    const url = `${window.location.origin}/stream/${encodeURIComponent(String(video.chat_id))}/${video.message_id}/${encodeURIComponent(video.filename)}`;
-    navigator.clipboard.writeText(url);
+  const handleCopyStreamLink = async (video: CinemaVideo) => {
+    const url = await api.buildMediaAccessUrl(
+      'stream',
+      video.chat_id,
+      video.message_id,
+      video.filename,
+      Boolean(v3User),
+      'stream',
+    );
+    const ok = await safeCopyToClipboard(url);
     addToast({
-      type: 'success',
-      title: 'Stream URL Copied',
-      message: 'Direct media stream URL copied to clipboard.',
+      type: ok ? 'success' : 'error',
+      title: ok ? 'Stream URL Copied' : 'Copy Failed',
+      message: ok ? 'Direct media stream URL copied to clipboard.' : 'Could not access clipboard.',
     });
   };
 
-  const handlePlayInVlc = async (video: CinemaVideo) => {
+  const handlePlayInVlc = useCallback(async (video: CinemaVideo) => {
     const key = `${video.chat_id}_${video.message_id}`;
     if (launchingVlcId === key) return;
     setLaunchingVlcId(key);
 
+    const scheduleClearVlc = () => {
+      if (vlcTimerRef.current) clearTimeout(vlcTimerRef.current);
+      vlcTimerRef.current = setTimeout(() => {
+        vlcTimerRef.current = null;
+        if (mountedRef.current) setLaunchingVlcId(null);
+      }, 2500);
+    };
+
     const isMobile = /Android|iPhone|iPad|iPod/i.test(navigator.userAgent);
     const isRemote = window.location.hostname !== 'localhost' && window.location.hostname !== '127.0.0.1';
-    const fullStreamUrl = `${window.location.origin}/stream/${encodeURIComponent(String(video.chat_id))}/${video.message_id}/${encodeURIComponent(video.filename)}`;
 
     if (isMobile || isRemote) {
-      try {
-        await navigator.clipboard.writeText(fullStreamUrl);
-      } catch {}
+      const fullStreamUrl = await api.buildMediaAccessUrl(
+        'stream',
+        video.chat_id,
+        video.message_id,
+        video.filename,
+        Boolean(v3User),
+        'stream',
+      );
+      await safeCopyToClipboard(fullStreamUrl);
       window.location.href = `vlc://${fullStreamUrl}`;
       addToast({
         type: 'success',
         title: 'Opening in VLC...',
         message: 'Dispatched to VLC App. Direct stream URL copied to clipboard!',
       });
-      setTimeout(() => setLaunchingVlcId(null), 2500);
+      scheduleClearVlc();
       return;
     }
 
@@ -486,9 +995,15 @@ export const CinemaView: React.FC = () => {
       addToast({ type: 'success', title: 'VLC launched', message: result.message || `Playing ${cleanFileName(video.filename)} in VLC.` });
     } catch (error: any) {
       if (error?.message?.includes('local machine') || error?.message?.includes('403')) {
-        try {
-          await navigator.clipboard.writeText(fullStreamUrl);
-        } catch {}
+        const fullStreamUrl = await api.buildMediaAccessUrl(
+          'stream',
+          video.chat_id,
+          video.message_id,
+          video.filename,
+          Boolean(v3User),
+          'stream',
+        );
+        await safeCopyToClipboard(fullStreamUrl);
         window.location.href = `vlc://${fullStreamUrl}`;
         addToast({
           type: 'success',
@@ -503,9 +1018,9 @@ export const CinemaView: React.FC = () => {
         });
       }
     } finally {
-      setTimeout(() => setLaunchingVlcId(null), 2500);
+      scheduleClearVlc();
     }
-  };
+  }, [addToast, launchingVlcId, previewVideo, v3User]);
 
   const handleTriggerFdm = async (video: CinemaVideo) => {
     try {
@@ -517,8 +1032,15 @@ export const CinemaView: React.FC = () => {
           message: `Sent "${cleanFileName(video.filename)}" to Free Download Manager!`,
         });
       } else {
-        const fullUrl = `${window.location.origin}/dl/${encodeURIComponent(String(video.chat_id))}/${video.message_id}/${encodeURIComponent(video.filename)}`;
-        await navigator.clipboard.writeText(fullUrl);
+        const fullUrl = await api.buildMediaAccessUrl(
+          'dl',
+          video.chat_id,
+          video.message_id,
+          video.filename,
+          Boolean(v3User),
+          'download',
+        );
+        await safeCopyToClipboard(fullUrl);
         addToast({
           type: 'warning',
           title: 'FDM Auto-Launch Unavailable',
@@ -526,8 +1048,15 @@ export const CinemaView: React.FC = () => {
         });
       }
     } catch {
-      const fullUrl = `${window.location.origin}/dl/${encodeURIComponent(String(video.chat_id))}/${video.message_id}/${encodeURIComponent(video.filename)}`;
-      await navigator.clipboard.writeText(fullUrl).catch(() => {});
+      const fullUrl = await api.buildMediaAccessUrl(
+        'dl',
+        video.chat_id,
+        video.message_id,
+        video.filename,
+        Boolean(v3User),
+        'download',
+      );
+      await safeCopyToClipboard(fullUrl);
       addToast({
         type: 'warning',
         title: 'FDM Auto-Launch Unavailable',
@@ -536,17 +1065,50 @@ export const CinemaView: React.FC = () => {
     }
   };
 
+  const handleDirectDownload = async (e: React.MouseEvent, video: CinemaVideo) => {
+    e.preventDefault();
+    e.stopPropagation();
+    const url = await api.buildMediaAccessUrl(
+      'dl',
+      video.chat_id,
+      video.message_id,
+      video.filename,
+      Boolean(v3User),
+      'download',
+    );
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = video.filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+  };
+
   const handleBatchFdm = async () => {
     const selectedVideos = filteredVideos.filter((v) => selectedIds.has(v.message_id));
     if (selectedVideos.length === 0) return;
     let dispatched = 0;
+    let failed = 0;
+    let lastErrMsg = '';
     for (const v of selectedVideos) {
       try {
         await api.triggerFdm(v.chat_id, v.message_id, v.filename);
         dispatched++;
-      } catch {}
+      } catch (err) {
+        failed++;
+        lastErrMsg = toContextualError(err, `Dispatching ${v.filename} to FDM`).message;
+      }
     }
-    if (dispatched > 0) {
+    if (failed > 0) {
+      addToast({
+        type: dispatched > 0 ? 'warning' : 'error',
+        title: dispatched > 0 ? 'Partial FDM Dispatch' : 'FDM Dispatch Failed',
+        message:
+          dispatched > 0
+            ? `Dispatched ${dispatched} of ${selectedVideos.length} streams; ${failed} failed (${lastErrMsg}).`
+            : `Could not dispatch streams to FDM: ${lastErrMsg}`,
+      });
+    } else if (dispatched > 0) {
       addToast({
         type: 'success',
         title: 'Batch FDM Dispatch',
@@ -567,7 +1129,14 @@ export const CinemaView: React.FC = () => {
       setContinueWatching((prev) =>
         prev.filter((c) => !(String(c.chat_id) === String(item.chat_id) && c.message_id === item.message_id))
       );
-    } catch {}
+    } catch (err) {
+      const ctx = toContextualError(err, 'Removing Continue Watching item');
+      addToast({
+        type: 'error',
+        title: ctx.title,
+        message: ctx.message,
+      });
+    }
   };
 
   // Web Series Season Binge Action
@@ -605,56 +1174,11 @@ export const CinemaView: React.FC = () => {
   // Web Series Season M3U Export Action
   const handleDownloadSeasonM3u = async (showTitle: string, season: WebSeriesSeason) => {
     if (!season.episodes.length) return;
-    try {
-      addToast({
-        type: 'info',
-        title: 'Preparing Season Playlist',
-        message: `Creating media stream links for ${season.episodes.length} episodes...`,
-      });
-      const videoItems = season.episodes.map((e) => e.video);
-      const playbackInfo = await Promise.all(
-        videoItems.map((v) => api.getMobilePlaybackInfo(v.chat_id, v.message_id, v.filename))
-      );
-      const lines = ['#EXTM3U'];
-      const cachingVal = Number(localStorage.getItem('tg_network_caching') || 1500);
-      const audioLang = localStorage.getItem('tg_audio_lang') || 'tam,eng,hin,tel,mal,kan,all';
-      const subLang = localStorage.getItem('tg_sub_lang') || 'eng,tam,hin,all';
-
-      videoItems.forEach((v, idx) => {
-        const info = playbackInfo[idx];
-        const streamUrl = info.lan_ip && info.lan_ip !== '127.0.0.1' ? info.lan_stream_url : info.stream_url;
-        if (!streamUrl) return;
-        lines.push(`#EXTINF:-1,${cleanFileName(v.filename)}`);
-        lines.push(`#EXTVLCOPT:network-caching=${cachingVal}`);
-        lines.push(`#EXTVLCOPT:file-caching=${cachingVal}`);
-        lines.push('#EXTVLCOPT:no-spdif');
-        lines.push('#EXTVLCOPT:input-fast-seek');
-        lines.push('#EXTVLCOPT:avcodec-hw=any');
-        lines.push(`#EXTVLCOPT:sub-language=${subLang}`);
-        lines.push(`#EXTVLCOPT:audio-language=${audioLang}`);
-        lines.push(streamUrl);
-      });
-
-      const blob = new Blob([lines.join('\n')], { type: 'audio/x-mpegurl' });
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = `${showTitle}_${season.seasonLabel}.m3u`;
-      a.click();
-      URL.revokeObjectURL(url);
-
-      addToast({
-        type: 'success',
-        title: 'Season Playlist Downloaded',
-        message: `Exported ${season.episodes.length} episodes to ${showTitle}_${season.seasonLabel}.m3u`,
-      });
-    } catch (err: any) {
-      addToast({
-        type: 'error',
-        title: 'Playlist Export Failed',
-        message: err.message || 'Could not prepare season playlist.',
-      });
-    }
+    await exportVideosAsM3u(
+      season.episodes.map((e) => e.video),
+      `${showTitle}_${season.seasonLabel}.m3u`,
+      'Season Playlist Downloaded',
+    );
   };
 
   // Toggle selection of all episodes in a season
@@ -714,56 +1238,11 @@ export const CinemaView: React.FC = () => {
   // Movie Collection M3U Export Action
   const handleDownloadMovieCollectionM3u = async (collection: MovieCollectionDraft) => {
     if (!collection.movies.length) return;
-    try {
-      addToast({
-        type: 'info',
-        title: 'Preparing Movie Playlist',
-        message: `Creating media stream links for ${collection.movies.length} movies...`,
-      });
-      const videoItems = collection.movies.map((m) => m.video);
-      const playbackInfo = await Promise.all(
-        videoItems.map((v) => api.getMobilePlaybackInfo(v.chat_id, v.message_id, v.filename))
-      );
-      const lines = ['#EXTM3U'];
-      const cachingVal = Number(localStorage.getItem('tg_network_caching') || 1500);
-      const audioLang = localStorage.getItem('tg_audio_lang') || 'tam,eng,hin,tel,mal,kan,all';
-      const subLang = localStorage.getItem('tg_sub_lang') || 'eng,tam,hin,all';
-
-      videoItems.forEach((v, idx) => {
-        const info = playbackInfo[idx];
-        const streamUrl = info.lan_ip && info.lan_ip !== '127.0.0.1' ? info.lan_stream_url : info.stream_url;
-        if (!streamUrl) return;
-        lines.push(`#EXTINF:-1,${cleanFileName(v.filename)}`);
-        lines.push(`#EXTVLCOPT:network-caching=${cachingVal}`);
-        lines.push(`#EXTVLCOPT:file-caching=${cachingVal}`);
-        lines.push('#EXTVLCOPT:no-spdif');
-        lines.push('#EXTVLCOPT:input-fast-seek');
-        lines.push('#EXTVLCOPT:avcodec-hw=any');
-        lines.push(`#EXTVLCOPT:sub-language=${subLang}`);
-        lines.push(`#EXTVLCOPT:audio-language=${audioLang}`);
-        lines.push(streamUrl);
-      });
-
-      const blob = new Blob([lines.join('\n')], { type: 'audio/x-mpegurl' });
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = `${collection.collectionTitle.replace(/\s+/g, '_')}.m3u`;
-      a.click();
-      URL.revokeObjectURL(url);
-
-      addToast({
-        type: 'success',
-        title: 'Movie Playlist Downloaded',
-        message: `Exported ${collection.movies.length} movies to ${collection.collectionTitle.replace(/\s+/g, '_')}.m3u`,
-      });
-    } catch (err: any) {
-      addToast({
-        type: 'error',
-        title: 'Playlist Export Failed',
-        message: err.message || 'Could not prepare movie playlist.',
-      });
-    }
+    await exportVideosAsM3u(
+      collection.movies.map((m) => m.video),
+      `${collection.collectionTitle.replace(/\s+/g, '_')}.m3u`,
+      'Movie Playlist Downloaded',
+    );
   };
 
   // Toggle selection of all movies in a collection
@@ -779,13 +1258,6 @@ export const CinemaView: React.FC = () => {
       }
       return next;
     });
-  };
-
-  const toggleExpandMovieCollection = (collectionId: string) => {
-    setExpandedMovieCollections((prev) => ({
-      ...prev,
-      [collectionId]: prev[collectionId] === undefined ? false : !prev[collectionId],
-    }));
   };
 
   // Draggable Filter Navigation Mouse Handlers
@@ -830,9 +1302,10 @@ export const CinemaView: React.FC = () => {
   } = useMemo(() => {
     return draftMoviesByFranchiseAndYear(videos, {
       sortBy: movieSortMode,
-      filterQuery: search,
+      filterQuery: deferredSearch,
+      chatTitle: selectedChat?.name,
     });
-  }, [videos, movieSortMode, search]);
+  }, [videos, movieSortMode, deferredSearch, selectedChat?.name]);
 
   const activeMovieCollections = useMemo(() => {
     if (movieCollectionType === 'year') return movieYearCollections;
@@ -849,83 +1322,28 @@ export const CinemaView: React.FC = () => {
     return draftWebSeriesBySeason(videos, {
       seriesSortBy: seriesSortMode,
       episodeSortBy: episodeSortMode,
-      filterQuery: search,
+      filterQuery: deferredSearch,
     });
-  }, [videos, seriesSortMode, episodeSortMode, search]);
+  }, [videos, seriesSortMode, episodeSortMode, deferredSearch]);
 
   const activeSelectedShow = useMemo(() => {
     if (!webSeriesDrafts.length) return null;
     return webSeriesDrafts.find((d) => d.id === selectedShowId) || webSeriesDrafts[0];
   }, [webSeriesDrafts, selectedShowId]);
 
-  const isSeriesVideo = useCallback((v: CinemaVideo, chatTitle?: string): boolean => {
-    if (v.is_series) return true;
-    if (Boolean(v.series_name || v.season || v.episode)) return true;
-    const meta = extractSeriesMetadata(v.filename, chatTitle);
-    if (meta.isSeries) return true;
-    const fn = v.filename.toLowerCase();
-    if (/\b(s\d{1,2}|season\s*\d{1,2}|e\d{1,3}|ep\s*\d{1,3}|episode\s*\d{1,3}|\d{1,2}x\d{1,3}|complete\s*season)\b/i.test(fn)) return true;
-    if (chatTitle && /\b(series|episodes?|season|shows?)\b/i.test(chatTitle)) return true;
-    return false;
-  }, []);
-
-  const filteredVideos = useMemo(() => {
-    return videos
-      .filter((v) => {
-        const matchesSearch = v.filename.toLowerCase().includes(search.toLowerCase());
-        if (!matchesSearch) return false;
-
-        const isSeries = isSeriesVideo(v, selectedChat?.name);
-        if (filter === 'series') return isSeries;
-        if (filter === 'movies') return !isSeries;
-
-        return true;
-      })
-      .sort((a, b) => {
-        const timeA = normalizeDateToSeconds(a.date) || a.message_id;
-        const timeB = normalizeDateToSeconds(b.date) || b.message_id;
-        if (sortBy === 'newest') return timeB - timeA;
-        if (sortBy === 'oldest') return timeA - timeB;
-        if (sortBy === 'size') return (b.size || b.file_size || 0) - (a.size || a.file_size || 0);
-        if (sortBy === 'title') return a.filename.localeCompare(b.filename);
-        return 0;
-      });
-  }, [videos, search, filter, sortBy, isSeriesVideo, selectedChat?.name]);
+  const selectedChatName = selectedChat?.name;
+  const filteredVideos = filterAndSortCinemaVideos(
+    videos,
+    deferredSearch,
+    filter,
+    sortBy,
+    selectedChatName,
+  );
 
   // Infinite timeline grouping differentiated by date with break lines
-  const dateGroups = useMemo(() => {
-    interface DateGroup {
-      key: string;
-      label: string;
-      subLabel?: string;
-      videos: CinemaVideo[];
-      totalSize: number;
-    }
-    const groups: DateGroup[] = [];
-    const map = new Map<string, DateGroup>();
+  const dateGroups = groupCinemaVideosByDate(filteredVideos);
 
-    filteredVideos.forEach((video) => {
-      const info = getDateGroupInfo(video.date);
-      let g = map.get(info.key);
-      if (!g) {
-        g = {
-          key: info.key,
-          label: info.label,
-          subLabel: info.subLabel,
-          videos: [],
-          totalSize: 0,
-        };
-        map.set(info.key, g);
-        groups.push(g);
-      }
-      g.videos.push(video);
-      g.totalSize += (video.size || video.file_size || 0);
-    });
-
-    return groups;
-  }, [filteredVideos]);
-
-  const visibleDateGroups = useMemo(() => {
+  const visibleDateGroups = (() => {
     let remaining = visibleCount;
     const result: typeof dateGroups = [];
     for (const group of dateGroups) {
@@ -942,35 +1360,16 @@ export const CinemaView: React.FC = () => {
       }
     }
     return result;
-  }, [dateGroups, visibleCount]);
+  })();
 
-  const visibleVideos = useMemo(() => {
-    return filteredVideos.slice(0, visibleCount);
-  }, [filteredVideos, visibleCount]);
+  const packedDateRows = packDateGroupsIntoRows(visibleDateGroups, gridCols);
 
-  const flattenedMediaItems = useMemo(() => {
-    const items: Array<{
-      video: CinemaVideo;
-      group: (typeof visibleDateGroups)[0];
-      isFirstOfGroup: boolean;
-      groupIndex: number;
-      indexInGroup: number;
-    }> = [];
+  const maxChunksInRow = Math.max(1, ...packedDateRows.map((row) => row.chunks.length));
 
-    visibleDateGroups.forEach((group, gIdx) => {
-      group.videos.forEach((video, vIdx) => {
-        items.push({
-          video,
-          group,
-          isFirstOfGroup: vIdx === 0,
-          groupIndex: gIdx,
-          indexInGroup: vIdx,
-        });
-      });
-    });
-
-    return items;
-  }, [visibleDateGroups]);
+  const gridMetrics = useMemo(
+    () => computeCinemaGridMetrics(gridContainerWidth, viewMode, gridCols, maxChunksInRow),
+    [gridContainerWidth, viewMode, gridCols, maxChunksInRow],
+  );
 
   const hasContinueWatching = continueWatching.length > 0;
 
@@ -1001,10 +1400,15 @@ export const CinemaView: React.FC = () => {
     [watchProgressMap]
   );
 
+  const handlePlayInVlcRef = useRef(handlePlayInVlc);
+  useEffect(() => {
+    handlePlayInVlcRef.current = handlePlayInVlc;
+  }, [handlePlayInVlc]);
+
   const handleStartPlay = useCallback((v: CinemaVideo, forceBrowser: boolean = false) => {
-    const playerPref = localStorage.getItem('tg_player_pref') || 'vlc';
+    const playerPref = readStorage('tg_player_pref', 'vlc');
     if (playerPref === 'vlc' && !forceBrowser && !previewVideo) {
-      void handlePlayInVlc(v);
+      void handlePlayInVlcRef.current(v);
       return;
     }
     const prog = getWatchProgress(v.chat_id, v.message_id);
@@ -1017,224 +1421,256 @@ export const CinemaView: React.FC = () => {
     });
   }, [previewVideo, getWatchProgress]);
 
-  const activePlaylist: CinemaVideo[] = useMemo(() => {
-    if (!previewVideo) return [];
-    if (activeSelectedShow) {
-      const showEps = activeSelectedShow.seasons.flatMap((s) => s.episodes.map((e) => e.video));
-      if (showEps.some((v) => String(v.chat_id) === String(previewVideo.chat_id) && v.message_id === previewVideo.message_id)) {
-        return showEps;
-      }
-    }
-    for (const draft of webSeriesDrafts) {
-      const draftEps = draft.seasons.flatMap((s) => s.episodes.map((e) => e.video));
-      if (draftEps.some((v) => String(v.chat_id) === String(previewVideo.chat_id) && v.message_id === previewVideo.message_id)) {
-        return draftEps;
-      }
-    }
-    if (activeSelectedMovieCollection) {
-      if (activeSelectedMovieCollection.movies.some((m) => String(m.video.chat_id) === String(previewVideo.chat_id) && m.video.message_id === previewVideo.message_id)) {
-        return activeSelectedMovieCollection.movies.map((m) => m.video);
-      }
-    }
-    for (const collection of activeMovieCollections) {
-      if (collection.movies.some((m) => String(m.video.chat_id) === String(previewVideo.chat_id) && m.video.message_id === previewVideo.message_id)) {
-        return collection.movies.map((m) => m.video);
-      }
-    }
-    if (filteredVideos.some((v) => String(v.chat_id) === String(previewVideo.chat_id) && v.message_id === previewVideo.message_id)) {
-      return filteredVideos;
-    }
-    if (videos.some((v) => String(v.chat_id) === String(previewVideo.chat_id) && v.message_id === previewVideo.message_id)) {
-      return videos;
-    }
-    if (continueWatching.some((v) => String(v.chat_id) === String(previewVideo.chat_id) && v.message_id === previewVideo.message_id)) {
-      return continueWatching.map((cw) => ({
-        chat_id: cw.chat_id,
-        message_id: cw.message_id,
-        filename: cw.filename,
-        size: (cw as any).size || (cw as any).file_size || 0,
-        playback_seconds: cw.playback_seconds || cw.last_position_seconds,
-        duration: cw.duration_seconds,
-      }));
-    }
-    return filteredVideos;
-  }, [previewVideo, filteredVideos, videos, continueWatching, activeSelectedShow, webSeriesDrafts, activeSelectedMovieCollection, activeMovieCollections]);
+  const activePlaylist: CinemaVideo[] = resolveCinemaActivePlaylist(
+    previewVideo,
+    activeSelectedShow,
+    webSeriesDrafts,
+    activeSelectedMovieCollection,
+    activeMovieCollections,
+    filteredVideos,
+    videos,
+    continueWatching,
+  );
 
-  const currentVideoIndex = useMemo(() => {
-    if (!previewVideo || !activePlaylist.length) return -1;
-    return activePlaylist.findIndex(
-      (v) => String(v.chat_id) === String(previewVideo.chat_id) && v.message_id === previewVideo.message_id
-    );
-  }, [activePlaylist, previewVideo]);
+  const currentVideoIndex = !previewVideo || !activePlaylist.length
+    ? -1
+    : activePlaylist.findIndex(
+        (v) => String(v.chat_id) === String(previewVideo.chat_id) && v.message_id === previewVideo.message_id,
+      );
 
   const hasNext = currentVideoIndex >= 0 && currentVideoIndex < activePlaylist.length - 1;
   const hasPrevious = currentVideoIndex > 0;
 
-  const handlePlayNextVideo = useCallback(() => {
+  const handlePlayNextVideo = () => {
     if (hasNext && activePlaylist[currentVideoIndex + 1]) {
       handleStartPlay(activePlaylist[currentVideoIndex + 1], true);
     }
-  }, [hasNext, currentVideoIndex, activePlaylist, handleStartPlay]);
+  };
 
-  const handlePlayPreviousVideo = useCallback(() => {
+  const handlePlayPreviousVideo = () => {
     if (hasPrevious && activePlaylist[currentVideoIndex - 1]) {
       handleStartPlay(activePlaylist[currentVideoIndex - 1], true);
     }
-  }, [hasPrevious, currentVideoIndex, activePlaylist, handleStartPlay]);
+  };
+
+  const nextPrewarmVideo = hasNext ? activePlaylist[currentVideoIndex + 1] : null;
+  const nextPrewarmChatId = nextPrewarmVideo?.chat_id ?? null;
+  const nextPrewarmMsgId = nextPrewarmVideo?.message_id ?? null;
 
   useEffect(() => {
-    if (hasNext && activePlaylist[currentVideoIndex + 1]) {
-      const nextVid = activePlaylist[currentVideoIndex + 1];
-      api.prewarmMedia(nextVid.chat_id, nextVid.message_id).catch(() => {});
+    if (nextPrewarmChatId !== null && nextPrewarmMsgId !== null) {
+      api.prewarmMedia(nextPrewarmChatId, nextPrewarmMsgId).catch(() => {});
     }
-  }, [currentVideoIndex, hasNext, activePlaylist]);
+  }, [nextPrewarmChatId, nextPrewarmMsgId]);
 
   return (
     <div id="cinema-view-container" className="w-full h-full p-2 sm:p-2.5 flex flex-col gap-2 min-h-0 overflow-hidden animate-in fade-in duration-300">
-      {/* Top Header & Archive Controls */}
+      {/* Top Header & Archive Controls (Single consolidated bar on xl+ screens) */}
       <div
         inert={isMobileDrawerActive ? true : undefined}
         aria-hidden={isMobileDrawerActive ? true : undefined}
-        className="shrink-0 px-2.5 py-1.5 rounded-xl border border-border/60 bg-card/75 backdrop-blur-md shadow-xs flex flex-col gap-1.5"
+        className="shrink-0 px-2.5 py-1.5 rounded-xl border border-border/60 bg-card/75 backdrop-blur-md shadow-xs flex flex-wrap 2xl:flex-nowrap items-center justify-between gap-2 relative min-h-[38px]"
       >
-        {/* Row 1: Brand & Channel Title on Left, Controls (Sort, Search, Sync) on Right */}
-        <div className="flex items-center justify-between gap-2 min-h-[38px] flex-nowrap">
-          <div className="flex items-center gap-2 shrink-0">
-            <button
-              type="button"
-              onClick={handleToggleChannelDock}
-              aria-expanded={isChannelDockOpen}
-              aria-controls="telegram-chat-dock"
-              aria-label={isChannelDockOpen ? 'Close Telegram Chat Dock' : 'Open Telegram Chat Dock'}
-              title={`${isChannelDockOpen ? 'Close' : 'Open'} Telegram Chat Dock (Ctrl+B)`}
-              className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 min-h-[36px] rounded-lg border text-xs font-semibold transition-all cursor-pointer shrink-0 ${
-                isChannelDockOpen
-                  ? 'border-sky-500/40 bg-sky-500/15 text-sky-400 hover:bg-sky-500/25 shadow-2xs'
-                  : 'border-border/80 bg-muted/40 text-muted-foreground hover:text-foreground hover:bg-muted/70 hover:border-sky-500/40'
-              }`}
-            >
-              {isChannelDockOpen ? (
-                <PanelLeftClose className="w-3.5 h-3.5 shrink-0" />
-              ) : (
-                <PanelLeftOpen className="w-3.5 h-3.5 shrink-0" />
-              )}
-              <span className="hidden sm:inline">{isChannelDockOpen ? 'Hide Dock' : 'Telegram'}</span>
-            </button>
-
-            <div className="flex items-center gap-1.5 shrink-0">
-              <div className="w-7 h-7 rounded-lg bg-primary/10 text-primary flex items-center justify-center shrink-0 shadow-inner">
-                <Clapperboard className="w-3.5 h-3.5" />
-              </div>
-              <div className="text-xs font-semibold text-foreground flex items-center gap-1.5 shrink-0">
-                <span className="truncate hidden md:inline">Cinema Video Catalog</span>
-                <span className="truncate md:hidden">Cinema</span>
-                <Badge variant="secondary" className="text-[10px] h-3.5 px-1 py-0 font-mono shrink-0">
-                  {videos.length} Videos
-                </Badge>
-              </div>
-            </div>
-
-            <button
-              type="button"
-              onClick={handleToggleChannelDock}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 min-h-[36px] rounded-full border border-border/80 bg-muted/40 hover:bg-muted/70 hover:border-primary/50 transition-all text-xs font-semibold text-foreground shadow-2xs cursor-pointer max-w-[160px] sm:max-w-[220px] lg:max-w-[280px] group shrink-0"
-              title={`${isChannelDockOpen ? 'Close' : 'Open'} Telegram Chat Dock (Ctrl+B)`}
-            >
-              <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse shrink-0" />
-              <Hash className="w-3.5 h-3.5 text-primary shrink-0" />
-              <span className="truncate group-hover:text-primary transition-colors">{selectedChat.name}</span>
-            </button>
-          </div>
+        {/* Left: Permanent Chat Dock Toggle + Cinema Catalog Badge + Active Channel Pill */}
+        <div className="flex items-center gap-1.5 min-w-0 shrink-0">
+          <button
+            type="button"
+            onClick={handleToggleChannelDock}
+            aria-expanded={isChannelDockOpen}
+            aria-controls="telegram-chat-dock"
+            aria-label={isChannelDockOpen ? 'Close Telegram Chat Dock' : 'Open Channels & Chats Sidebar'}
+            title={`${isChannelDockOpen ? 'Close' : 'Open'} Telegram Chat Dock (Ctrl+B)`}
+            className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 min-h-[36px] rounded-lg border text-xs font-semibold transition-all cursor-pointer shrink-0 ${
+              isChannelDockOpen
+                ? 'border-sky-500/40 bg-sky-500/15 text-sky-700 dark:text-sky-400 hover:bg-sky-500/25 shadow-2xs'
+                : 'border-border/80 bg-muted/40 text-muted-foreground hover:text-foreground hover:bg-muted/70 hover:border-sky-500/40'
+            }`}
+          >
+            {isChannelDockOpen ? (
+              <PanelLeftClose className="w-3.5 h-3.5 shrink-0" />
+            ) : (
+              <PanelLeftOpen className="w-3.5 h-3.5 shrink-0" />
+            )}
+            <span className={selectedIds.size > 0 ? 'hidden 2xl:inline' : 'hidden sm:inline'}>
+              {isChannelDockOpen ? 'Close Chat' : 'Open Chat'}
+            </span>
+          </button>
 
           <div className="flex items-center gap-1.5 shrink-0">
-            <div className="flex items-center gap-1.5 px-2.5 h-9 rounded-lg border border-border bg-background text-xs">
-              <ArrowDownUp className="w-3 h-3 text-muted-foreground" />
-              <select
-                value={sortBy}
-                onChange={(e) => setSortBy(e.target.value as any)}
-                aria-label="Sort videos by"
-                className="bg-transparent text-xs font-medium focus:outline-none cursor-pointer"
-              >
-                <option value="newest" className="bg-card text-foreground">Date: Newest</option>
-                <option value="oldest" className="bg-card text-foreground">Date: Oldest</option>
-                <option value="size" className="bg-card text-foreground">Largest Size</option>
-                <option value="title" className="bg-card text-foreground">Title (A-Z)</option>
-              </select>
+            <div className="w-7 h-7 rounded-lg bg-primary/10 text-primary flex items-center justify-center shrink-0 shadow-inner">
+              <Clapperboard className="w-3.5 h-3.5" />
             </div>
-
-            <div className="relative w-28 md:w-36 lg:w-44">
-              <Search className="w-3 h-3 absolute left-2 top-1/2 -translate-y-1/2 text-muted-foreground" aria-hidden="true" />
-              <Input
-                placeholder="Search archive..."
-                value={search}
-                onChange={(e) => setSearch(e.target.value)}
-                aria-label="Search video archive titles"
-                className="pl-7 h-7 text-xs bg-background/60"
-              />
+            <div className="text-xs font-semibold text-foreground flex items-center gap-1.5 shrink-0">
+              <span className="truncate hidden 2xl:inline">Cinema Video Catalog</span>
+              <span className="truncate 2xl:hidden">Cinema</span>
+              <Badge variant="secondary" className="text-[10px] h-3.5 px-1 py-0 font-mono shrink-0">
+                {videos.length} Videos
+              </Badge>
             </div>
-
-            <Button
-              variant="secondary"
-              size="sm"
-              onClick={() => loadVideos(true)}
-              disabled={loading}
-              className="h-7 px-2 text-xs cursor-pointer"
-              title="Sync Channel Archive"
-            >
-              <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
-            </Button>
           </div>
+
+          <button
+            type="button"
+            onClick={() => setChatPickerOpen(true)}
+            className="inline-flex items-center gap-1.5 px-2.5 py-1.5 min-h-[36px] rounded-full border border-border/80 bg-muted/40 hover:bg-muted/70 hover:border-primary/50 transition-all text-xs font-semibold text-foreground shadow-2xs cursor-pointer max-w-[130px] sm:max-w-[145px] 2xl:max-w-[220px] group shrink-0"
+            title="Switch Telegram Channel or Group"
+          >
+            <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse shrink-0" />
+            <Hash className="w-3.5 h-3.5 text-primary shrink-0" />
+            <span className="truncate group-hover:text-primary transition-colors">{selectedChat.name}</span>
+          </button>
         </div>
 
-        {/* Row 2: Category Filter Tabs Centered, View Mode Toggle on Right */}
-        <div className="flex items-center justify-between gap-2 pt-1 border-t border-border/40 relative min-h-[38px]">
-          <div className="flex items-center justify-center shrink-0 sm:absolute sm:left-1/2 sm:-translate-x-1/2 pointer-events-auto">
-            <div
-              ref={navDragRef}
-              onMouseDown={handleNavMouseDown}
-              onMouseMove={handleNavMouseMove}
-              onMouseUp={handleNavMouseUp}
-              onMouseLeave={handleNavMouseLeave}
-              role="tablist"
-              aria-label="Video category filters"
-              className={`inline-flex items-center gap-0.5 p-0.5 rounded-full bg-muted/40 border border-border/60 shadow-2xs backdrop-blur-md select-none touch-pan-x transition-colors shrink-0 ${
-                isNavDragging ? 'cursor-grabbing select-none' : 'cursor-grab'
-              }`}
-            >
-              {(
-                [
-                  { id: 'all', label: 'All Videos' },
-                  { id: 'movies', label: 'Movies' },
-                  { id: 'series', label: 'Series / Episodes' },
-                ] as const
-              ).map((tab) => {
-                const isActive = filter === tab.id;
-                return (
-                  <button
-                    key={tab.id}
-                    role="tab"
-                    aria-selected={isActive}
-                    onClick={(e) => {
-                      if (navDragState.current.hasMoved) {
-                        e.preventDefault();
-                        return;
-                      }
-                      setFilter(tab.id);
-                    }}
-                    className={`text-xs px-3.5 py-1.5 min-h-[36px] flex items-center justify-center rounded-full transition-all shrink-0 select-none cursor-pointer ${
-                      isActive
-                        ? 'bg-foreground text-background font-bold shadow-xs'
-                        : 'text-muted-foreground hover:text-foreground hover:bg-muted/60 font-medium'
-                    }`}
-                  >
-                    {tab.label}
-                  </button>
-                );
-              })}
-            </div>
+        {/* Center: Category Filter Tabs + Sort + Search + Sync */}
+        <div className="flex flex-wrap sm:flex-nowrap items-center justify-center gap-1.5 min-w-0 xl:mx-auto">
+          <div
+            ref={navDragRef}
+            onMouseDown={handleNavMouseDown}
+            onMouseMove={handleNavMouseMove}
+            onMouseUp={handleNavMouseUp}
+            onMouseLeave={handleNavMouseLeave}
+            role="tablist"
+            aria-label="Video category filters"
+            className={`inline-flex items-center gap-0.5 p-0.5 rounded-full bg-muted/40 border border-border/60 shadow-2xs backdrop-blur-md select-none touch-pan-x transition-colors shrink-0 ${
+              isNavDragging ? 'cursor-grabbing select-none' : 'cursor-grab'
+            }`}
+          >
+            {(
+              [
+                { id: 'all', label: 'All Videos' },
+                { id: 'movies', label: 'Movies' },
+                { id: 'series', label: 'Series / Episodes' },
+              ] as const
+            ).map((tab) => {
+              const isActive = filter === tab.id;
+              return (
+                <button
+                  key={tab.id}
+                  role="tab"
+                  aria-selected={isActive}
+                  onClick={(e) => {
+                    if (navDragState.current.hasMoved) {
+                      e.preventDefault();
+                      return;
+                    }
+                    setFilter(tab.id);
+                  }}
+                  className={`text-xs px-3 py-1.5 min-h-[36px] flex items-center justify-center rounded-full transition-all shrink-0 select-none cursor-pointer ${
+                    isActive
+                      ? 'bg-foreground text-background font-bold shadow-xs'
+                      : 'text-muted-foreground hover:text-foreground hover:bg-muted/60 font-medium'
+                  }`}
+                >
+                  {tab.label}
+                </button>
+              );
+            })}
           </div>
 
-          <div className="flex items-center gap-1.5 shrink-0 ml-auto justify-end">
+          <div className="flex items-center gap-1 px-2 h-8 rounded-lg border border-border bg-background text-xs shrink-0">
+            <ArrowDownUp className="w-3 h-3 text-muted-foreground shrink-0" />
+            <InlineSelect
+              ariaLabel="Sort videos by"
+              value={sortBy}
+              onValueChange={(val) => setSortBy(val)}
+              options={[
+                { value: 'newest', label: 'Date: Newest' },
+                { value: 'oldest', label: 'Date: Oldest' },
+                { value: 'size', label: 'Largest Size' },
+                { value: 'title', label: 'Title (A-Z)' },
+              ]}
+            />
+          </div>
+
+          <div className="relative w-28 sm:w-36 xl:w-40 2xl:w-44 shrink-0">
+            <Search className="w-3 h-3 absolute left-2 top-1/2 -translate-y-1/2 text-muted-foreground" aria-hidden="true" />
+            <Input
+              placeholder="Search archive..."
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+              aria-label="Search video archive titles"
+              className="pl-7 h-8 text-xs bg-background/60"
+            />
+          </div>
+
+          <Button
+            variant="secondary"
+            size="sm"
+            onClick={() => loadVideos(true)}
+            disabled={loading}
+            className="h-8 px-2.5 text-xs cursor-pointer shrink-0"
+            title="Sync Channel Archive"
+            aria-label="Sync Channel Archive"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
+          </Button>
+        </div>
+
+        {/* Right: Bulk Selection Actions + Selection Mode Toggle + View Mode Switcher */}
+        <div className="flex items-center gap-1.5 flex-wrap shrink-0 ml-auto justify-end">
+            {selectedIds.size > 0 && (
+              <div
+                role="group"
+                aria-label="Selected video actions"
+                className="flex items-center gap-1 shrink-0"
+              >
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  onClick={handleExportPlaylist}
+                  aria-label="Export selected videos as .M3U playlist"
+                  title={`Export ${selectedIds.size} selected video(s) as .M3U playlist`}
+                  className="h-8 px-2 min-[1440px]:px-2.5 text-xs font-semibold gap-1 cursor-pointer text-sky-700 dark:text-sky-400 hover:bg-sky-500/10"
+                >
+                  <Download className="w-3.5 h-3.5 shrink-0" />
+                  <span className="hidden min-[1440px]:inline">M3U</span>
+                </Button>
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  onClick={handleBatchFdm}
+                  aria-label="Download selected videos with FDM"
+                  title={`Send ${selectedIds.size} selected video(s) to Free Download Manager`}
+                  className="h-8 px-2 min-[1440px]:px-2.5 text-xs font-semibold gap-1 cursor-pointer text-emerald-700 dark:text-emerald-400 hover:bg-emerald-500/10"
+                >
+                  <ExternalLink className="w-3.5 h-3.5 shrink-0" />
+                  <span className="hidden min-[1440px]:inline">FDM</span>
+                </Button>
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  onClick={() => setSelectedIds(new Set())}
+                  aria-label="Clear selection"
+                  title="Clear selected videos"
+                  className="h-8 px-2 min-[1440px]:px-2.5 text-xs font-semibold gap-1 cursor-pointer text-destructive hover:bg-destructive/10"
+                >
+                  <X className="w-3.5 h-3.5 shrink-0" />
+                  <span className="hidden min-[1440px]:inline">Clear</span>
+                </Button>
+              </div>
+            )}
+
+            <button
+              type="button"
+              onClick={() => setIsSelectionMode((v) => !v)}
+              aria-pressed={isSelectionMode}
+              aria-label={isSelectionMode ? 'Hide grid selection checkboxes' : 'Show checkboxes for grid selection'}
+              title={isSelectionMode ? 'Hide grid selection checkboxes' : 'Select files in grid'}
+              className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 min-h-[36px] rounded-lg border text-xs font-semibold transition-all cursor-pointer shrink-0 ${
+                isSelectionMode || selectedIds.size > 0
+                  ? 'border-primary/50 bg-primary/15 text-primary hover:bg-primary/25 shadow-2xs'
+                  : 'border-border/80 bg-muted/40 text-muted-foreground hover:text-foreground hover:bg-muted/70'
+              }`}
+            >
+              <CheckSquare className="w-3.5 h-3.5 shrink-0" />
+              <span className="hidden lg:inline">{isSelectionMode ? 'Done' : 'Select'}</span>
+              {selectedIds.size > 0 && (
+                <span className="px-1.5 py-0.2 rounded-full bg-primary text-primary-foreground text-[10px] font-mono">
+                  {selectedIds.size}
+                </span>
+              )}
+            </button>
+
             <div role="group" aria-label="View display mode" className="flex items-center p-0.5 rounded-lg border border-border bg-background">
               <button
                 onClick={() => handleSetViewMode('large')}
@@ -1289,57 +1725,38 @@ export const CinemaView: React.FC = () => {
                 <List className="w-4 h-4" />
               </button>
             </div>
+
+            {hasContinueWatching && (
+              <button
+                type="button"
+                onClick={handleToggleContinueWatching}
+                aria-expanded={isContinueWatchingOpen}
+                aria-controls="continue-watching-dock"
+                aria-label={isContinueWatchingOpen ? 'Close Continue Watching Dock' : 'Open Continue Watching'}
+                title={`${isContinueWatchingOpen ? 'Close' : 'Open'} Continue Watching (${continueWatching.length})`}
+                className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 min-h-[36px] rounded-lg border text-xs font-semibold transition-all cursor-pointer shrink-0 ${
+                  isContinueWatchingOpen
+                    ? 'border-amber-500/40 bg-amber-500/15 text-amber-700 dark:text-amber-400 hover:bg-amber-500/25 shadow-2xs'
+                    : 'border-border/80 bg-muted/40 text-muted-foreground hover:text-foreground hover:bg-muted/70 hover:border-amber-500/40'
+                }`}
+              >
+                <span className={selectedIds.size > 0 ? 'hidden 2xl:inline' : 'hidden sm:inline'}>
+                  {isContinueWatchingOpen ? 'Close Resume' : 'Open Resume'}
+                </span>
+                {isContinueWatchingOpen ? (
+                  <PanelRightClose className="w-3.5 h-3.5 shrink-0" />
+                ) : (
+                  <PanelRightOpen className="w-3.5 h-3.5 shrink-0" />
+                )}
+              </button>
+            )}
           </div>
-        </div>
       </div>
-
-      {/* Floating Batch Selection Toolbar */}
-      {selectedIds.size > 0 && (
-        <div className="sticky top-0 z-30 flex items-center justify-between p-2.5 sm:p-3 rounded-xl bg-card/95 border border-primary/50 shadow-xl backdrop-blur-xl animate-in slide-in-from-top-2 shrink-0">
-          <div className="flex items-center gap-2">
-            <CheckSquare className="w-4 h-4 text-primary" />
-            <span className="text-xs font-semibold text-foreground">
-              {selectedIds.size} video(s) selected
-            </span>
-          </div>
-
-          <div className="flex items-center gap-2">
-            <Button
-              size="sm"
-              variant="outline"
-              onClick={handleExportPlaylist}
-              className="h-7 text-xs gap-1.5 cursor-pointer"
-              title="Download .M3U playlist file for VLC or other external players"
-            >
-              <Download className="w-3.5 h-3.5" />
-              <span>Export .M3U</span>
-            </Button>
-            <Button
-              size="sm"
-              variant="outline"
-              onClick={handleBatchFdm}
-              className="h-7 text-xs gap-1.5 cursor-pointer text-emerald-400 hover:text-emerald-300 border-emerald-500/30 bg-emerald-500/10 hover:bg-emerald-500/20"
-              title="Send selected videos to Free Download Manager"
-            >
-              <ExternalLink className="w-3.5 h-3.5" />
-              <span>FDM Download</span>
-            </Button>
-            <Button
-              size="sm"
-              variant="ghost"
-              onClick={() => setSelectedIds(new Set())}
-              className="h-7 text-xs cursor-pointer"
-            >
-              Clear Selection
-            </Button>
-          </div>
-        </div>
-      )}
 
       {/* Main Layout Area: Docked Left Channels, Center Scrolling Files Catalog, Docked Right Continue Watching */}
       <div className="flex-1 min-h-0 flex flex-row gap-2 sm:gap-2.5 items-stretch w-full overflow-hidden relative">
-        {/* Left Side Docked Telegram Chat Picker */}
-        {isChannelDockOpen ? (
+        {/* Left Side Docked Telegram Chat Picker (toggled via permanent upper-left button) */}
+        {isChannelDockOpen && (
           <DockedChannelPicker
             selectedChat={selectedChat}
             selectedChatId={selectedChat.id}
@@ -1348,24 +1765,6 @@ export const CinemaView: React.FC = () => {
             onPlayVlc={handlePlayInVlc}
             onClose={handleCloseChannelDock}
           />
-        ) : (
-          <div className="shrink-0 flex items-center h-full">
-            <button
-              type="button"
-              onClick={handleOpenChannelDock}
-              className="py-3 w-8 sm:w-9 flex flex-col items-center justify-center gap-2 rounded-r-xl border border-l-0 border-border/80 bg-card/95 hover:bg-sky-500/10 hover:border-sky-500/50 text-muted-foreground hover:text-foreground shadow-md transition-all cursor-pointer group z-20"
-              title="Open Telegram Chat Dock (Ctrl+B)"
-              aria-label="Open Channels & Chats Sidebar"
-            >
-              <PanelLeftOpen className="w-4 h-4 text-sky-400 group-hover:scale-110 transition-transform" />
-              <div className="w-5 h-5 rounded-md bg-sky-500/15 text-sky-400 flex items-center justify-center">
-                <Send className="w-3 h-3" />
-              </div>
-              <span className="text-[10px] font-semibold tracking-wider uppercase [writing-mode:vertical-rl] rotate-180 text-muted-foreground group-hover:text-sky-400">
-                Telegram
-              </span>
-            </button>
-          </div>
         )}
 
         {/* Video Catalog (Expands to full remaining width; ONLY container that scrolls!) */}
@@ -1374,33 +1773,66 @@ export const CinemaView: React.FC = () => {
           id="cinema-files-catalog"
           inert={isMobileDrawerActive ? true : undefined}
           aria-hidden={isMobileDrawerActive ? true : undefined}
-          className="flex-1 min-w-0 h-full overflow-y-auto space-y-2.5 pr-1 scrollbar-thin"
+          className="flex-1 min-w-0 h-full overflow-y-auto space-y-2.5 pr-1 scrollbar-thin cinema-scroll-smooth"
           onScroll={(e) => {
             const el = e.currentTarget;
-            if (el.scrollHeight - (el.scrollTop + el.clientHeight) < 600) {
-              setVisibleCount((prev) => (prev < filteredVideos.length ? prev + 60 : prev));
-            }
+            if (scrollRafRef.current !== null) return;
+            scrollRafRef.current = window.requestAnimationFrame(() => {
+              scrollRafRef.current = null;
+              if (el.scrollHeight - (el.scrollTop + el.clientHeight) < 1000) {
+                setVisibleCount((prev) => (prev < filteredVideos.length ? prev + 60 : prev));
+              }
+            });
           }}
         >
 
+          {loadError && (
+            <div className="p-3 rounded-xl bg-destructive/10 border border-destructive/20 text-destructive text-xs flex items-center justify-between gap-2">
+              <span className="flex items-center gap-2 min-w-0">
+                <AlertCircle className="w-4 h-4 shrink-0" />
+                <span className="truncate">{loadError}</span>
+              </span>
+              <Button size="sm" variant="outline" onClick={() => loadVideos(true)} className="h-7 px-2.5 text-xs shrink-0 cursor-pointer">
+                Retry
+              </Button>
+            </div>
+          )}
+
+          {(filter === 'movies' || filter === 'series') && loading && videos.length === 0 && (
+            <div className={uniformGridClass}>
+              {Array.from({ length: 8 }).map((_, i) => (
+                <div key={i} className="h-full rounded-2xl border border-border/60 bg-card/40 overflow-hidden space-y-3 p-3">
+                  <Skeleton className="w-full aspect-video rounded-xl" />
+                  <Skeleton className="h-4 w-3/4 rounded" />
+                  <Skeleton className="h-3 w-1/2 rounded" />
+                </div>
+              ))}
+            </div>
+          )}
+
           {/* Dedicated Movies Showcase (active when filter === 'movies') */}
-          {filter === 'movies' && !loading && (
+          {filter === 'movies' && (!loading || videos.length > 0) && (
             <div className="space-y-4">
               {/* Movies Toolbar */}
               <div className="p-3.5 rounded-2xl border border-border/70 bg-card/70 backdrop-blur-md flex flex-col md:flex-row items-start md:items-center justify-between gap-3 shadow-xs">
-                <div className="flex items-center gap-2.5">
+                <div className="flex items-center gap-2.5 min-w-0">
                   <div className="w-8 h-8 rounded-xl bg-primary/15 text-primary flex items-center justify-center shrink-0 shadow-inner">
                     <Film className="w-4 h-4" />
                   </div>
-                  <div>
-                    <div className="text-xs font-semibold text-foreground flex items-center gap-2">
+                  <div className="min-w-0">
+                    <div className="text-xs font-semibold text-foreground flex items-center gap-2 flex-wrap">
                       <span>Curated Movie Catalog</span>
                       <Badge variant="secondary" className="text-[10px] font-mono px-2 py-0">
-                        {movieTitleGroups.length} Titles • Auto-Filtered Highest Quality
+                        {movieTitleGroups.length} {movieTitleGroups.length === 1 ? 'Title' : 'Titles'} • Auto Highest Quality
                       </Badge>
+                      {loading && (
+                        <Badge variant="outline" className="text-[10px] gap-1 text-primary border-primary/30">
+                          <Loader2 className="w-3 h-3 animate-spin" /> Syncing
+                        </Badge>
+                      )}
                     </div>
                     <p className="text-[11px] text-muted-foreground mt-0.5">
-                      Canonical titles with auto-selected highest resolution release & single-file playback.
+                      Canonical titles with auto-selected highest resolution release &amp; single-file playback.
                     </p>
                   </div>
                 </div>
@@ -1408,16 +1840,7 @@ export const CinemaView: React.FC = () => {
                 <div className="flex items-center gap-2.5 flex-wrap">
                   <div className="flex items-center p-0.5 rounded-lg border border-border bg-background text-xs">
                     <button
-                      onClick={() => setMovieCollectionType('franchise')}
-                      className={`px-2 py-1 rounded-md transition-all cursor-pointer ${
-                        movieCollectionType === 'franchise'
-                          ? 'bg-primary text-primary-foreground font-semibold shadow-xs'
-                          : 'text-muted-foreground hover:text-foreground'
-                      }`}
-                    >
-                      Franchises ({movieFranchises.length})
-                    </button>
-                    <button
+                      type="button"
                       onClick={() => setMovieCollectionType('year')}
                       className={`px-2 py-1 rounded-md transition-all cursor-pointer ${
                         movieCollectionType === 'year'
@@ -1427,66 +1850,44 @@ export const CinemaView: React.FC = () => {
                     >
                       Years ({movieYearCollections.length})
                     </button>
+                    <button
+                      type="button"
+                      onClick={() => setMovieCollectionType('franchise')}
+                      className={`px-2 py-1 rounded-md transition-all cursor-pointer ${
+                        movieCollectionType === 'franchise'
+                          ? 'bg-primary text-primary-foreground font-semibold shadow-xs'
+                          : 'text-muted-foreground hover:text-foreground'
+                      }`}
+                    >
+                      Franchises ({movieFranchises.length})
+                    </button>
                   </div>
 
                   {/* Movie Sort Mode */}
-                  <div className="flex items-center gap-1.5 px-2.5 py-1 rounded-lg border border-border bg-background text-xs">
-                    <ArrowDownUp className="w-3.5 h-3.5 text-muted-foreground" />
+                  <div className="flex items-center gap-1.5 px-2.5 h-8 rounded-lg border border-border bg-background text-xs">
+                    <ArrowDownUp className="w-3.5 h-3.5 text-muted-foreground shrink-0" />
                     <span className="text-muted-foreground font-medium">Sort:</span>
-                    <select
+                    <InlineSelect
+                      ariaLabel="Sort Movie Collections By"
                       value={movieSortMode}
-                      onChange={(e) => setMovieSortMode(e.target.value as MovieSortOption)}
-                      aria-label="Sort Movie Collections By"
-                      className="bg-transparent text-xs font-medium focus:outline-none cursor-pointer"
-                    >
-                      <option value="date-desc" className="bg-card text-foreground">Date: Newest First</option>
-                      <option value="date-asc" className="bg-card text-foreground">Date: Oldest First</option>
-                      <option value="year-desc" className="bg-card text-foreground">Release Year: Newest First</option>
-                      <option value="year-asc" className="bg-card text-foreground">Release Year: Oldest First</option>
-                      <option value="title-asc" className="bg-card text-foreground">Title (A-Z)</option>
-                      <option value="size-desc" className="bg-card text-foreground">Largest Size</option>
-                    </select>
-                  </div>
-
-                  {/* View Style Switcher: Split vs Bundled vs Flat */}
-                  <div className="flex items-center p-0.5 rounded-lg border border-border bg-background text-xs">
-                    <button
-                      onClick={() => setMovieViewStyle('split')}
-                      className={`px-2.5 py-1 rounded-md transition-all cursor-pointer ${
-                        movieViewStyle === 'split'
-                          ? 'bg-primary text-primary-foreground font-semibold shadow-xs'
-                          : 'text-muted-foreground hover:text-foreground'
-                      }`}
-                    >
-                      Split View
-                    </button>
-                    <button
-                      onClick={() => setMovieViewStyle('bundled')}
-                      className={`px-2.5 py-1 rounded-md transition-all cursor-pointer ${
-                        movieViewStyle === 'bundled'
-                          ? 'bg-primary text-primary-foreground font-semibold shadow-xs'
-                          : 'text-muted-foreground hover:text-foreground'
-                      }`}
-                    >
-                      Bundled
-                    </button>
-                    <button
-                      onClick={() => setMovieViewStyle('flat')}
-                      className={`px-2.5 py-1 rounded-md transition-all cursor-pointer ${
-                        movieViewStyle === 'flat'
-                          ? 'bg-primary text-primary-foreground font-semibold shadow-xs'
-                          : 'text-muted-foreground hover:text-foreground'
-                      }`}
-                    >
-                      Flat Movies
-                    </button>
+                      onValueChange={(val) => setMovieSortMode(val as MovieSortOption)}
+                      options={[
+                        { value: 'upload-year-desc', label: 'Upload Year: Newest → Oldest' },
+                        { value: 'upload-year-asc', label: 'Upload Year: Oldest → Newest' },
+                        { value: 'date-desc', label: 'Date: Newest First' },
+                        { value: 'date-asc', label: 'Date: Oldest First' },
+                        { value: 'year-desc', label: 'Release Year: Newest First' },
+                        { value: 'year-asc', label: 'Release Year: Oldest First' },
+                        { value: 'title-asc', label: 'Title (A-Z)' },
+                        { value: 'size-desc', label: 'Largest Size' },
+                      ]}
+                    />
                   </div>
                 </div>
               </div>
 
-              {/* Split View for Movies */}
-              {movieViewStyle === 'split' && (
-                activeMovieCollections.length === 0 ? (
+              {/* Split View for Movies (Default & Exclusive Layout) */}
+              {activeMovieCollections.length === 0 ? (
                   <div className="p-12 text-center rounded-2xl border border-dashed border-border/80 bg-card/20 flex flex-col items-center justify-center gap-2">
                     <Film className="w-10 h-10 text-muted-foreground/40 mb-1" />
                     <p className="text-sm font-semibold text-foreground">No Movie Collections Found</p>
@@ -1530,14 +1931,14 @@ export const CinemaView: React.FC = () => {
                                 <div className="text-xs font-semibold truncate text-foreground leading-snug">
                                   {collection.collectionTitle}
                                 </div>
-                                <div className="flex items-center gap-1.5 text-[10px] text-muted-foreground mt-0.5 font-mono">
-                                  <span>{collection.totalMovies} {collection.totalMovies === 1 ? 'Movie' : 'Movies'}</span>
+                                <div className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[10px] text-muted-foreground mt-0.5 font-mono">
+                                  <span className="whitespace-nowrap">{collection.totalMovies} {collection.totalMovies === 1 ? 'Movie' : 'Movies'}</span>
                                   <span>•</span>
-                                  <span>{formatBytes(collection.totalBytes)}</span>
+                                  <span className="whitespace-nowrap">{formatBytes(collection.totalBytes)}</span>
                                   {collection.latestDateFormatted && (
                                     <>
                                       <span>•</span>
-                                      <span className="text-primary truncate">{collection.latestDateFormatted}</span>
+                                      <span className="text-primary whitespace-nowrap">{collection.latestDateFormatted}</span>
                                     </>
                                   )}
                                 </div>
@@ -1632,7 +2033,7 @@ export const CinemaView: React.FC = () => {
                           </div>
 
                           {/* Movie Cards Grid */}
-                          <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-3 2xl:grid-cols-4 gap-3.5 pt-1">
+                          <div className={`${uniformGridClass} pt-1`}>
                             {activeSelectedMovieCollection.movies.map((item) => {
                               const movieVideo = item.video;
                               const movieThumb = movieVideo.thumb_url || `/stream/${encodeURIComponent(String(movieVideo.chat_id))}/${movieVideo.message_id}/thumb`;
@@ -1641,54 +2042,56 @@ export const CinemaView: React.FC = () => {
                               return (
                                 <div
                                   key={`${movieVideo.chat_id}_${movieVideo.message_id}`}
-                                  className={`rounded-xl border bg-background/60 hover:bg-accent/40 backdrop-blur-xs p-2.5 transition-all flex flex-col justify-between shadow-xs group ${
-                                    isMovieSelected ? 'border-primary ring-2 ring-primary/30' : 'border-border/60 hover:border-primary/40'
+                                  onClickCapture={handleCardSelectCapture(movieVideo.message_id)}
+                                  role={isSelectionMode ? 'checkbox' : undefined}
+                                  aria-checked={isSelectionMode ? isMovieSelected : undefined}
+                                  className={`relative h-full rounded-xl border bg-background/60 hover:bg-accent/40 backdrop-blur-xs p-2.5 transition-all flex flex-col justify-between shadow-xs group ${
+                                    isSelectionMode ? 'cursor-pointer select-none' : ''
+                                  } ${
+                                    isMovieSelected
+                                      ? 'border-primary ring-2 ring-primary/40 bg-primary/10'
+                                      : isSelectionMode
+                                      ? 'border-border/80 hover:border-primary/70 hover:bg-primary/5'
+                                      : 'border-border/60 hover:border-primary/40'
                                   }`}
                                 >
                                   {/* Thumbnail Frame */}
                                   <div className="relative aspect-video rounded-lg overflow-hidden bg-zinc-950 flex items-center justify-center">
+                                    <div className="absolute inset-0 flex items-center justify-center bg-zinc-900 pointer-events-none z-0">
+                                      <Film className="w-6 h-6 text-zinc-600" />
+                                    </div>
                                     <img
                                       src={movieThumb}
-                                      alt={item.cleanTitle}
+                                      alt=""
+                                      aria-hidden="true"
                                       loading="lazy"
-                                      className="w-full h-full object-cover transition-transform group-hover:scale-105 duration-300"
+                                      className="relative z-[1] w-full h-full object-cover transition-transform group-hover:scale-105 duration-300"
                                       onError={(e) => {
                                         (e.currentTarget as HTMLElement).style.display = 'none';
                                       }}
                                     />
-                                    <div className="absolute inset-0 flex items-center justify-center bg-zinc-900 pointer-events-none -z-0">
-                                      <Film className="w-6 h-6 text-zinc-600" />
-                                    </div>
+                                    {isSelectionMode && (
+                                      <div
+                                        className={`absolute top-1.5 right-1.5 z-30 w-5 h-5 rounded-md border flex items-center justify-center shadow-sm ${
+                                          isMovieSelected
+                                            ? 'bg-primary border-primary text-primary-foreground'
+                                            : 'bg-black/65 border-white/50 text-transparent'
+                                        }`}
+                                      >
+                                        <Check className="w-3 h-3 stroke-[3]" />
+                                      </div>
+                                    )}
                                     <div className="absolute top-1.5 left-1.5 z-10 flex items-center gap-1 flex-wrap">
                                       {item.partNumber && (
                                         <span className="px-1.5 py-0.5 rounded text-[9px] font-mono font-bold uppercase bg-primary text-primary-foreground shadow-xs">
                                           Part {item.partNumber}
                                         </span>
                                       )}
-                                      {item.year && (
-                                        <span className="px-1.5 py-0.5 rounded text-[9px] font-mono font-bold bg-black/75 text-white backdrop-blur-md">
-                                          {item.year}
-                                        </span>
-                                      )}
                                       {item.resolution && (
-                                        <span className="px-1 py-0.5 rounded text-[8px] font-mono font-semibold bg-primary/20 text-primary border border-primary/30">
+                                        <span className="px-1 py-0.5 rounded text-[8px] font-mono font-semibold bg-black/75 text-emerald-400 border border-emerald-500/30">
                                           {item.resolution}
                                         </span>
                                       )}
-                                    </div>
-                                    <div className="absolute top-1.5 right-1.5 z-40">
-                                      <button
-                                        onClick={(e) => {
-                                          e.stopPropagation();
-                                          toggleSelectVideo(movieVideo.message_id);
-                                        }}
-                                        className={`w-5 h-5 rounded flex items-center justify-center transition-all cursor-pointer ${
-                                          isMovieSelected ? 'bg-primary text-primary-foreground shadow' : 'bg-black/60 text-white/70 hover:text-white'
-                                        }`}
-                                        title="Select movie"
-                                      >
-                                        {isMovieSelected && <Check className="w-3 h-3 stroke-[3]" />}
-                                      </button>
                                     </div>
                                     <div className="absolute bottom-1.5 right-1.5 z-10">
                                       <span className="px-1.5 py-0.5 rounded text-[9px] font-mono bg-black/75 text-white backdrop-blur-md">
@@ -1698,28 +2101,33 @@ export const CinemaView: React.FC = () => {
                                     <div
                                       className="absolute inset-0 bg-black/40 opacity-0 group-hover:opacity-100 transition-opacity flex items-center justify-center z-20 pointer-events-none"
                                     >
-                                      <div
+                                      <button
+                                        type="button"
                                         onClick={(e) => {
                                           e.stopPropagation();
-                                          handleStartPlay(movieVideo);
+                                          handleStartPlay(movieVideo, true);
                                         }}
+                                        aria-label={`Stream ${item.cleanTitle}`}
                                         className="w-9 h-9 rounded-full bg-primary text-primary-foreground flex items-center justify-center shadow-lg group-hover:scale-110 transition-transform cursor-pointer pointer-events-auto"
                                         title="Stream Movie"
                                       >
                                         <Play className="w-4 h-4 fill-current ml-0.5" />
-                                      </div>
+                                      </button>
                                     </div>
                                   </div>
 
                                   {/* Movie Meta */}
                                   <div className="pt-2 space-y-1.5 flex-1 flex flex-col justify-between">
                                     <div>
-                                      <div
-                                        onClick={() => handleStartPlay(movieVideo)}
-                                        className="text-xs font-semibold text-foreground line-clamp-1 hover:text-primary transition-colors cursor-pointer"
-                                        title={item.cleanTitle}
-                                      >
-                                        {item.cleanTitle}
+                                      <div className="flex items-center justify-between gap-1.5">
+                                        <button
+                                          type="button"
+                                          onClick={() => handleStartPlay(movieVideo, true)}
+                                          className="text-left text-xs font-semibold text-foreground line-clamp-1 hover:text-primary transition-colors cursor-pointer min-w-0 flex-1"
+                                          title={item.cleanTitle}
+                                        >
+                                          {item.cleanTitle}
+                                        </button>
                                       </div>
                                       <div className="flex items-center justify-between text-[10px] text-muted-foreground font-mono mt-1">
                                         <span>{item.sizeFormatted}</span>
@@ -1737,7 +2145,7 @@ export const CinemaView: React.FC = () => {
                                       <Button
                                         size="sm"
                                         variant="default"
-                                        onClick={() => handleStartPlay(movieVideo)}
+                                        onClick={() => handleStartPlay(movieVideo, true)}
                                         className="h-6 flex-1 text-[10px] px-2 gap-1 cursor-pointer bg-primary text-primary-foreground hover:opacity-90 font-medium"
                                       >
                                         <Play className="w-2.5 h-2.5 fill-current" />
@@ -1748,7 +2156,7 @@ export const CinemaView: React.FC = () => {
                                         variant="secondary"
                                         disabled={launchingVlcId === `${movieVideo.chat_id}_${movieVideo.message_id}`}
                                         onClick={() => void handlePlayInVlc(movieVideo)}
-                                        className="h-6 px-2 text-[10px] gap-1 cursor-pointer text-orange-400 hover:text-orange-300"
+                                        className="h-6 px-2 text-[10px] gap-1 font-medium cursor-pointer text-orange-700 dark:text-orange-400 hover:bg-orange-500/10 transition-colors"
                                         title="Play in VLC"
                                       >
                                         {launchingVlcId === `${movieVideo.chat_id}_${movieVideo.message_id}` ? (
@@ -1757,9 +2165,11 @@ export const CinemaView: React.FC = () => {
                                         <span>{launchingVlcId === `${movieVideo.chat_id}_${movieVideo.message_id}` ? 'Opening...' : 'VLC'}</span>
                                       </Button>
                                       <button
+                                        type="button"
                                         onClick={() => handleCopyStreamLink(movieVideo)}
                                         className="w-6 h-6 rounded text-muted-foreground hover:text-foreground flex items-center justify-center hover:bg-muted/60 transition-colors cursor-pointer"
                                         title="Copy link"
+                                        aria-label={`Copy link for ${item.cleanTitle}`}
                                       >
                                         <Copy className="w-3 h-3" />
                                       </button>
@@ -1773,178 +2183,30 @@ export const CinemaView: React.FC = () => {
                       );
                     })()}
                   </div>
-                )
-              )}
-
-              {/* Bundled View for Movies */}
-              {movieViewStyle === 'bundled' && (
-                activeMovieCollections.length === 0 ? (
-                  <div className="p-12 text-center rounded-2xl border border-dashed border-border/80 bg-card/20 flex flex-col items-center justify-center gap-2">
-                    <Film className="w-10 h-10 text-muted-foreground/40 mb-1" />
-                    <p className="text-sm font-semibold text-foreground">No Movies Found</p>
-                    <p className="text-xs text-muted-foreground max-w-sm">
-                      No matching movies found in this channel.
-                    </p>
-                  </div>
-                ) : (
-                  <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 xl:grid-cols-4 2xl:grid-cols-5 gap-3.5">
-                    {activeMovieCollections.map((collection) => {
-                      const bestItem = collection.movies[0];
-                      if (!bestItem) return null;
-                      const movieVideo = bestItem.video;
-                      const movieThumb =
-                        collection.leadThumbUrl ||
-                        movieVideo.thumb_url ||
-                        `/stream/${encodeURIComponent(String(movieVideo.chat_id))}/${movieVideo.message_id}/thumb`;
-                      const isMovieSelected = selectedIds.has(movieVideo.message_id);
-
-                      return (
-                        <div
-                          key={collection.id}
-                          className={`rounded-xl border bg-card/85 backdrop-blur-md p-2.5 transition-all flex flex-col justify-between shadow-xs hover:border-primary/50 group ${
-                            isMovieSelected ? 'border-primary ring-2 ring-primary/30' : 'border-border/70'
-                          }`}
-                        >
-                          <div className="relative aspect-video rounded-lg overflow-hidden bg-zinc-950 flex items-center justify-center">
-                            <img
-                              src={movieThumb}
-                              alt={collection.collectionTitle}
-                              loading="lazy"
-                              className="w-full h-full object-cover transition-transform group-hover:scale-105 duration-300"
-                              onError={(e) => {
-                                (e.currentTarget as HTMLElement).style.display = 'none';
-                              }}
-                            />
-                            <div className="absolute inset-0 flex items-center justify-center bg-zinc-900 pointer-events-none -z-0">
-                              <Film className="w-6 h-6 text-zinc-600" />
-                            </div>
-
-                            <div className="absolute top-1.5 left-1.5 z-10 flex items-center gap-1 flex-wrap">
-                              {movieVideo.resolution && (
-                                <span className="px-1.5 py-0.5 rounded text-[9px] font-mono font-bold uppercase bg-emerald-500/90 text-white shadow-xs">
-                                  {movieVideo.resolution}
-                                </span>
-                              )}
-                              {collection.movies.length > 1 && (
-                                <span className="px-1.5 py-0.5 rounded text-[9px] font-mono font-semibold bg-primary/80 text-white shadow-xs">
-                                  {collection.movies.length} versions
-                                </span>
-                              )}
-                            </div>
-
-                            <div className="absolute top-1.5 right-1.5 z-40">
-                              <button
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  toggleSelectVideo(movieVideo.message_id);
-                                }}
-                                className={`w-5 h-5 rounded flex items-center justify-center transition-all cursor-pointer ${
-                                  isMovieSelected ? 'bg-primary text-primary-foreground shadow' : 'bg-black/60 text-white/70 hover:text-white'
-                                }`}
-                                title="Select movie"
-                              >
-                                {isMovieSelected && <Check className="w-3 h-3 stroke-[3]" />}
-                              </button>
-                            </div>
-
-                            <div className="absolute bottom-1.5 right-1.5 z-10">
-                              <span className="px-1.5 py-0.5 rounded text-[9px] font-mono bg-black/75 text-white backdrop-blur-md">
-                                {bestItem.durationFormatted}
-                              </span>
-                            </div>
-
-                            <div
-                              className="absolute inset-0 bg-black/40 opacity-0 group-hover:opacity-100 transition-opacity flex items-center justify-center z-20 pointer-events-none"
-                            >
-                              <div
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  handleStartPlay(movieVideo);
-                                }}
-                                className="w-9 h-9 rounded-full bg-primary text-primary-foreground flex items-center justify-center shadow-lg group-hover:scale-110 transition-transform cursor-pointer pointer-events-auto"
-                                title="Stream Movie"
-                              >
-                                <Play className="w-4 h-4 fill-current ml-0.5" />
-                              </div>
-                            </div>
-                          </div>
-
-                          <div className="pt-2.5 space-y-2 flex-1 flex flex-col justify-between">
-                            <div>
-                              <div
-                                onClick={() => handleStartPlay(movieVideo)}
-                                className="text-xs font-semibold text-foreground line-clamp-1 hover:text-primary transition-colors cursor-pointer"
-                                title={collection.collectionTitle}
-                              >
-                                {collection.collectionTitle}
-                              </div>
-                              <div className="flex items-center justify-between text-[10px] text-muted-foreground font-mono mt-1">
-                                <span>{bestItem.sizeFormatted}</span>
-                                {bestItem.formattedDate && (
-                                  <span className="flex items-center gap-1">
-                                    <Calendar className="w-2.5 h-2.5 text-muted-foreground/60" />
-                                    {bestItem.formattedDate}
-                                  </span>
-                                )}
-                              </div>
-                            </div>
-
-                            <div className="flex items-center gap-1.5 pt-1.5 border-t border-border/40">
-                              <Button
-                                size="sm"
-                                variant="default"
-                                onClick={() => handleStartPlay(movieVideo)}
-                                className="h-7 flex-1 text-xs px-2 gap-1 cursor-pointer bg-primary text-primary-foreground hover:opacity-90 font-medium"
-                              >
-                                <Play className="w-3 h-3 fill-current" />
-                                <span>Play</span>
-                              </Button>
-                              <Button
-                                size="sm"
-                                variant="secondary"
-                                disabled={launchingVlcId === `${movieVideo.chat_id}_${movieVideo.message_id}`}
-                                onClick={() => void handlePlayInVlc(movieVideo)}
-                                className="h-7 px-2.5 text-xs gap-1 cursor-pointer text-orange-400 hover:text-orange-300 font-medium"
-                                title="Play highest quality release in VLC"
-                              >
-                                {launchingVlcId === `${movieVideo.chat_id}_${movieVideo.message_id}` ? (
-                                  <Loader2 className="w-3 h-3 animate-spin" />
-                                ) : null}
-                                <span>{launchingVlcId === `${movieVideo.chat_id}_${movieVideo.message_id}` ? 'Opening...' : 'VLC'}</span>
-                              </Button>
-                              <button
-                                onClick={() => handleCopyStreamLink(movieVideo)}
-                                className="w-7 h-7 rounded text-muted-foreground hover:text-foreground flex items-center justify-center hover:bg-muted/60 transition-colors cursor-pointer"
-                                title="Copy direct stream link"
-                              >
-                                <Copy className="w-3.5 h-3.5" />
-                              </button>
-                            </div>
-                          </div>
-                        </div>
-                      );
-                    })}
-                  </div>
-                )
-              )}
+                )}
             </div>
           )}
 
           {/* Dedicated Web Series by Season Showcase (active when filter === 'series') */}
-          {filter === 'series' && !loading && webSeriesDrafts.length > 0 && (
+          {filter === 'series' && webSeriesDrafts.length > 0 && (
             <div className="space-y-4">
               {/* Web Series Toolbar */}
               <div className="p-3.5 rounded-2xl border border-border/70 bg-card/70 backdrop-blur-md flex flex-col md:flex-row items-start md:items-center justify-between gap-3 shadow-xs">
-                <div className="flex items-center gap-2.5">
+                <div className="flex items-center gap-2.5 min-w-0">
                   <div className="w-8 h-8 rounded-xl bg-primary/15 text-primary flex items-center justify-center shrink-0 shadow-inner">
                     <Tv className="w-4 h-4" />
                   </div>
-                  <div>
-                    <div className="text-xs font-semibold text-foreground flex items-center gap-2">
+                  <div className="min-w-0">
+                    <div className="text-xs font-semibold text-foreground flex items-center gap-2 flex-wrap">
                       <span>Drafted Web Series</span>
                       <Badge variant="secondary" className="text-[10px] font-mono px-2 py-0">
-                        {webSeriesDrafts.length} Shows Found
+                        {webSeriesDrafts.length} {webSeriesDrafts.length === 1 ? 'Show Found' : 'Shows Found'}
                       </Badge>
+                      {loading && (
+                        <Badge variant="outline" className="text-[10px] gap-1 text-primary border-primary/30">
+                          <Loader2 className="w-3 h-3 animate-spin" /> Syncing
+                        </Badge>
+                      )}
                     </div>
                     <p className="text-[11px] text-muted-foreground mt-0.5">
                       Organized by seasons with date-based sorting and continuous playback.
@@ -1954,42 +2216,43 @@ export const CinemaView: React.FC = () => {
 
                 <div className="flex items-center gap-2.5 flex-wrap">
                   {/* Series Sort Order */}
-                  <div className="flex items-center gap-1.5 px-2.5 py-1 rounded-lg border border-border bg-background text-xs">
-                    <ArrowDownUp className="w-3.5 h-3.5 text-muted-foreground" />
+                  <div className="flex items-center gap-1.5 px-2.5 h-8 rounded-lg border border-border bg-background text-xs">
+                    <ArrowDownUp className="w-3.5 h-3.5 text-muted-foreground shrink-0" />
                     <span className="text-muted-foreground font-medium">Show:</span>
-                    <select
+                    <InlineSelect
+                      ariaLabel="Sort Web Series By"
                       value={seriesSortMode}
-                      onChange={(e) => setSeriesSortMode(e.target.value as SeriesSortOption)}
-                      aria-label="Sort Web Series By"
-                      className="bg-transparent text-xs font-medium focus:outline-none cursor-pointer"
-                    >
-                      <option value="date-desc" className="bg-card text-foreground">Date: Newest First</option>
-                      <option value="date-asc" className="bg-card text-foreground">Date: Oldest First</option>
-                      <option value="title-asc" className="bg-card text-foreground">Title (A-Z)</option>
-                      <option value="episodes-desc" className="bg-card text-foreground">Most Episodes</option>
-                    </select>
+                      onValueChange={(val) => setSeriesSortMode(val as SeriesSortOption)}
+                      options={[
+                        { value: 'date-desc', label: 'Date: Newest First' },
+                        { value: 'date-asc', label: 'Date: Oldest First' },
+                        { value: 'title-asc', label: 'Title (A-Z)' },
+                        { value: 'episodes-desc', label: 'Most Episodes' },
+                      ]}
+                    />
                   </div>
 
                   {/* Episode Sort Order within Seasons */}
-                  <div className="flex items-center gap-1.5 px-2.5 py-1 rounded-lg border border-border bg-background text-xs">
-                    <SlidersHorizontal className="w-3.5 h-3.5 text-muted-foreground" />
+                  <div className="flex items-center gap-1.5 px-2.5 h-8 rounded-lg border border-border bg-background text-xs">
+                    <SlidersHorizontal className="w-3.5 h-3.5 text-muted-foreground shrink-0" />
                     <span className="text-muted-foreground font-medium">Episodes:</span>
-                    <select
+                    <InlineSelect
+                      ariaLabel="Sort Episodes By"
                       value={episodeSortMode}
-                      onChange={(e) => setEpisodeSortMode(e.target.value as EpisodeSortOption)}
-                      aria-label="Sort Episodes By"
-                      className="bg-transparent text-xs font-medium focus:outline-none cursor-pointer"
-                    >
-                      <option value="episode-asc" className="bg-card text-foreground">Episode 1 → N</option>
-                      <option value="episode-desc" className="bg-card text-foreground">Episode N → 1</option>
-                      <option value="date-desc" className="bg-card text-foreground">Date: Newest First</option>
-                      <option value="date-asc" className="bg-card text-foreground">Date: Oldest First</option>
-                    </select>
+                      onValueChange={(val) => setEpisodeSortMode(val as EpisodeSortOption)}
+                      options={[
+                        { value: 'episode-asc', label: 'Episode 1 → N' },
+                        { value: 'episode-desc', label: 'Episode N → 1' },
+                        { value: 'date-desc', label: 'Date: Newest First' },
+                        { value: 'date-asc', label: 'Date: Oldest First' },
+                      ]}
+                    />
                   </div>
 
                   {/* View Style Toggle: Split vs Grouped vs Flat */}
                   <div className="flex items-center p-0.5 rounded-lg border border-border bg-background text-xs">
                     <button
+                      type="button"
                       onClick={() => setSeriesViewStyle('split')}
                       className={`px-2.5 py-1 rounded-md transition-all cursor-pointer ${
                         seriesViewStyle === 'split'
@@ -2000,6 +2263,7 @@ export const CinemaView: React.FC = () => {
                       Split View
                     </button>
                     <button
+                      type="button"
                       onClick={() => setSeriesViewStyle('grouped')}
                       className={`px-2.5 py-1 rounded-md transition-all cursor-pointer ${
                         seriesViewStyle === 'grouped'
@@ -2008,16 +2272,6 @@ export const CinemaView: React.FC = () => {
                       }`}
                     >
                       Stacked Bundles
-                    </button>
-                    <button
-                      onClick={() => setSeriesViewStyle('flat')}
-                      className={`px-2.5 py-1 rounded-md transition-all cursor-pointer ${
-                        seriesViewStyle === 'flat'
-                          ? 'bg-primary text-primary-foreground font-semibold shadow-xs'
-                          : 'text-muted-foreground hover:text-foreground'
-                      }`}
-                    >
-                      Flat Episodes
                     </button>
                   </div>
                 </div>
@@ -2036,12 +2290,12 @@ export const CinemaView: React.FC = () => {
                 ) : (
                   <div className="flex flex-col lg:flex-row gap-5 items-start w-full">
                     {/* Left Pane: Shows List */}
-                    <div className="w-full lg:w-52 xl:w-60 shrink-0 space-y-2 p-3 rounded-2xl border border-border/70 bg-card/75 backdrop-blur-md shadow-xs">
+                    <div className="w-full lg:w-60 xl:w-72 2xl:w-80 shrink-0 space-y-2 p-3 rounded-2xl border border-border/70 bg-card/75 backdrop-blur-md shadow-xs">
                       <div className="flex items-center justify-between pb-2 border-b border-border/40 px-1">
                         <span className="text-xs font-semibold text-foreground">Web Series ({webSeriesDrafts.length})</span>
                         <span className="text-[10px] text-muted-foreground font-mono">Select a Show</span>
                       </div>
-                      <div className="space-y-1.5 max-h-[640px] overflow-y-auto scrollbar-thin pr-1">
+                      <div className="space-y-1.5 max-h-[320px] lg:max-h-[calc(100vh-210px)] overflow-y-auto scrollbar-thin pr-1">
                         {webSeriesDrafts.map((draft) => {
                           const isSelected = activeSelectedShow?.id === draft.id;
                           return (
@@ -2068,7 +2322,7 @@ export const CinemaView: React.FC = () => {
                                 <div className="flex items-center gap-1.5 text-[10px] text-muted-foreground mt-0.5 font-mono">
                                   <span>{draft.totalSeasons}S</span>
                                   <span>•</span>
-                                  <span>{draft.totalEpisodes}EPs</span>
+                                  <span>{draft.totalEpisodes}{draft.totalEpisodes === 1 ? 'EP' : 'EPs'}</span>
                                   {draft.latestDateFormatted && (
                                     <>
                                       <span>•</span>
@@ -2107,9 +2361,9 @@ export const CinemaView: React.FC = () => {
                                 </h3>
                                 <div className="flex items-center gap-2 text-xs text-muted-foreground mt-0.5 flex-wrap font-mono">
                                   <Badge variant="outline" className="text-[10px] h-4.5 px-1.5 border-primary/30 text-primary font-semibold">
-                                    {activeSelectedShow.totalSeasons} Seasons
+                                    {activeSelectedShow.totalSeasons} {activeSelectedShow.totalSeasons === 1 ? 'Season' : 'Seasons'}
                                   </Badge>
-                                  <span>{activeSelectedShow.totalEpisodes} Total Episodes</span>
+                                  <span>{activeSelectedShow.totalEpisodes} {activeSelectedShow.totalEpisodes === 1 ? 'Episode' : 'Episodes'}</span>
                                   <span>•</span>
                                   <span>{formatBytes(activeSelectedShow.totalBytes)}</span>
                                   {activeSelectedShow.latestDateFormatted && (
@@ -2156,6 +2410,20 @@ export const CinemaView: React.FC = () => {
                                   <CheckSquare className="w-3 h-3" />
                                   <span>{allSeasonSelected ? 'Deselect Season' : 'Select Season'}</span>
                                 </Button>
+                                <Button
+                                  size="sm"
+                                  variant={isShowTracked(activeSelectedShow.seriesTitle) ? 'secondary' : 'outline'}
+                                  onClick={() => openTrackUpcomingModal(activeSelectedShow)}
+                                  className={`h-8 px-2.5 text-xs gap-1 cursor-pointer ${
+                                    isShowTracked(activeSelectedShow.seriesTitle)
+                                      ? 'border-emerald-500/40 bg-emerald-500/15 text-emerald-700 dark:text-emerald-400'
+                                      : 'border-primary/40 text-primary hover:bg-primary/10'
+                                  }`}
+                                  title="Watch Telegram channels automatically for the next high-quality episode"
+                                >
+                                  <Bell className="w-3 h-3" />
+                                  <span>{isShowTracked(activeSelectedShow.seriesTitle) ? 'Tracking Next' : 'Track Next'}</span>
+                                </Button>
                               </div>
                             )}
                           </div>
@@ -2167,17 +2435,18 @@ export const CinemaView: React.FC = () => {
                                 const isActive = season.seasonNumber === currentSeasonNum;
                                 return (
                                   <button
+                                    type="button"
                                     key={season.seasonNumber}
                                     onClick={() => setActiveSeasons((prev) => ({ ...prev, [activeSelectedShow.id]: season.seasonNumber }))}
-                                    className={`text-xs px-3 py-1.5 rounded-lg transition-all cursor-pointer flex items-center gap-1.5 font-medium ${
+                                    className={`text-xs px-3 py-1.5 rounded-lg transition-all cursor-pointer flex items-center gap-1.5 font-medium shrink-0 ${
                                       isActive
                                         ? 'bg-primary text-primary-foreground font-semibold shadow-xs'
                                         : 'bg-muted/40 text-muted-foreground hover:bg-muted hover:text-foreground'
                                     }`}
                                   >
                                     <span>{season.seasonLabel}</span>
-                                    <span className={`text-[10px] font-mono px-1 py-0.2 rounded ${isActive ? 'bg-black/25 text-white' : 'bg-black/10 text-muted-foreground'}`}>
-                                      {season.totalEpisodes} EPs
+                                    <span className={`text-[10px] font-mono px-1 py-0.2 rounded shrink-0 ${isActive ? 'bg-primary-foreground/15 text-primary-foreground' : 'bg-muted text-muted-foreground'}`}>
+                                      {season.totalEpisodes} {season.totalEpisodes === 1 ? 'EP' : 'EPs'}
                                     </span>
                                     <span className="text-[10px] opacity-75 font-mono">
                                       {formatBytes(season.totalBytes)}
@@ -2190,7 +2459,7 @@ export const CinemaView: React.FC = () => {
 
                           {/* Episodes Grid in Right Pane */}
                           {currentSeason && (
-                            <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-3 2xl:grid-cols-4 gap-3.5 pt-1">
+                            <div className={`${uniformGridClass} pt-1`}>
                               {currentSeason.episodes.map((ep) => {
                                 const epVideo = ep.video;
                                 const epThumb = epVideo.thumb_url || `/stream/${encodeURIComponent(String(epVideo.chat_id))}/${epVideo.message_id}/thumb`;
@@ -2199,42 +2468,49 @@ export const CinemaView: React.FC = () => {
                                 return (
                                   <div
                                     key={`${epVideo.chat_id}_${epVideo.message_id}`}
-                                    className={`rounded-xl border bg-background/60 hover:bg-accent/40 backdrop-blur-xs p-2.5 transition-all flex flex-col justify-between shadow-xs group ${
-                                      isEpSelected ? 'border-primary ring-2 ring-primary/30' : 'border-border/60 hover:border-primary/40'
+                                    onClickCapture={handleCardSelectCapture(epVideo.message_id)}
+                                    role={isSelectionMode ? 'checkbox' : undefined}
+                                    aria-checked={isSelectionMode ? isEpSelected : undefined}
+                                    className={`relative h-full rounded-xl border bg-background/60 hover:bg-accent/40 backdrop-blur-xs p-2.5 transition-all flex flex-col justify-between shadow-xs group ${
+                                      isSelectionMode ? 'cursor-pointer select-none' : ''
+                                    } ${
+                                      isEpSelected
+                                        ? 'border-primary ring-2 ring-primary/40 bg-primary/10'
+                                        : isSelectionMode
+                                        ? 'border-border/80 hover:border-primary/70 hover:bg-primary/5'
+                                        : 'border-border/60 hover:border-primary/40'
                                     }`}
                                   >
                                     {/* Thumbnail Frame */}
                                     <div className="relative aspect-video rounded-lg overflow-hidden bg-zinc-950 flex items-center justify-center">
+                                      <div className="absolute inset-0 flex items-center justify-center bg-zinc-900 pointer-events-none z-0">
+                                        <Film className="w-6 h-6 text-zinc-600" />
+                                      </div>
                                       <img
                                         src={epThumb}
-                                        alt={ep.displayTitle}
+                                        alt=""
+                                        aria-hidden="true"
                                         loading="lazy"
-                                        className="w-full h-full object-cover transition-transform group-hover:scale-105 duration-300"
+                                        className="relative z-[1] w-full h-full object-cover transition-transform group-hover:scale-105 duration-300"
                                         onError={(e) => {
                                           (e.currentTarget as HTMLElement).style.display = 'none';
                                         }}
                                       />
-                                      <div className="absolute inset-0 flex items-center justify-center bg-zinc-900 pointer-events-none -z-0">
-                                        <Film className="w-6 h-6 text-zinc-600" />
-                                      </div>
+                                      {isSelectionMode && (
+                                        <div
+                                          className={`absolute top-1.5 right-1.5 z-30 w-5 h-5 rounded-md border flex items-center justify-center shadow-sm ${
+                                            isEpSelected
+                                              ? 'bg-primary border-primary text-primary-foreground'
+                                              : 'bg-black/65 border-white/50 text-transparent'
+                                          }`}
+                                        >
+                                          <Check className="w-3 h-3 stroke-[3]" />
+                                        </div>
+                                      )}
                                       <div className="absolute top-1.5 left-1.5 z-10 flex items-center gap-1">
                                         <span className="px-1.5 py-0.5 rounded text-[9px] font-mono font-bold uppercase bg-primary text-primary-foreground shadow-xs">
                                           {ep.episodeLabel}
                                         </span>
-                                      </div>
-                                      <div className="absolute top-1.5 right-1.5 z-40">
-                                        <button
-                                          onClick={(e) => {
-                                            e.stopPropagation();
-                                            toggleSelectVideo(epVideo.message_id);
-                                          }}
-                                          className={`w-5 h-5 rounded flex items-center justify-center transition-all cursor-pointer ${
-                                            isEpSelected ? 'bg-primary text-primary-foreground shadow' : 'bg-black/60 text-white/70 hover:text-white'
-                                          }`}
-                                          title="Select episode"
-                                        >
-                                          {isEpSelected && <Check className="w-3 h-3 stroke-[3]" />}
-                                        </button>
                                       </div>
                                       <div className="absolute bottom-1.5 right-1.5 z-10">
                                         <span className="px-1.5 py-0.5 rounded text-[9px] font-mono bg-black/75 text-white backdrop-blur-md">
@@ -2244,28 +2520,33 @@ export const CinemaView: React.FC = () => {
                                       <div
                                         className="absolute inset-0 bg-black/40 opacity-0 group-hover:opacity-100 transition-opacity flex items-center justify-center z-20 pointer-events-none"
                                       >
-                                        <div
+                                        <button
+                                          type="button"
                                           onClick={(e) => {
                                             e.stopPropagation();
-                                            handleStartPlay(epVideo);
+                                            handleStartPlay(epVideo, true);
                                           }}
+                                          aria-label={`Stream ${ep.displayTitle}`}
                                           className="w-9 h-9 rounded-full bg-primary text-primary-foreground flex items-center justify-center shadow-lg group-hover:scale-110 transition-transform cursor-pointer pointer-events-auto"
                                           title="Stream Episode"
                                         >
                                           <Play className="w-4 h-4 fill-current ml-0.5" />
-                                        </div>
+                                        </button>
                                       </div>
                                     </div>
 
                                     {/* Episode Meta */}
                                     <div className="pt-2 space-y-1.5 flex-1 flex flex-col justify-between">
                                       <div>
-                                        <div
-                                          onClick={() => handleStartPlay(epVideo)}
-                                          className="text-xs font-semibold text-foreground line-clamp-1 hover:text-primary transition-colors cursor-pointer"
-                                          title={ep.displayTitle}
-                                        >
-                                          {ep.displayTitle}
+                                        <div className="flex items-center justify-between gap-1.5">
+                                          <button
+                                            type="button"
+                                            onClick={() => handleStartPlay(epVideo, true)}
+                                            className="text-left text-xs font-semibold text-foreground line-clamp-1 hover:text-primary transition-colors cursor-pointer min-w-0 flex-1"
+                                            title={ep.displayTitle}
+                                          >
+                                            {ep.displayTitle}
+                                          </button>
                                         </div>
                                         <div className="flex items-center justify-between text-[10px] text-muted-foreground font-mono mt-1">
                                           <span>{ep.sizeFormatted}</span>
@@ -2283,7 +2564,7 @@ export const CinemaView: React.FC = () => {
                                         <Button
                                           size="sm"
                                           variant="default"
-                                          onClick={() => handleStartPlay(epVideo)}
+                                          onClick={() => handleStartPlay(epVideo, true)}
                                           className="h-6 flex-1 text-[10px] px-2 gap-1 cursor-pointer bg-primary text-primary-foreground hover:opacity-90 font-medium"
                                         >
                                           <Play className="w-2.5 h-2.5 fill-current" />
@@ -2293,15 +2574,17 @@ export const CinemaView: React.FC = () => {
                                           size="sm"
                                           variant="secondary"
                                           onClick={() => void handlePlayInVlc(epVideo)}
-                                          className="h-6 px-2 text-[10px] gap-1 cursor-pointer text-orange-400 hover:text-orange-300"
+                                          className="h-6 px-2 text-[10px] gap-1 font-medium cursor-pointer text-orange-700 dark:text-orange-400 hover:bg-orange-500/10 transition-colors"
                                           title="Play in VLC"
                                         >
                                           <span>VLC</span>
                                         </Button>
                                         <button
+                                          type="button"
                                           onClick={() => handleCopyStreamLink(epVideo)}
                                           className="w-6 h-6 rounded text-muted-foreground hover:text-foreground flex items-center justify-center hover:bg-muted/60 transition-colors cursor-pointer"
                                           title="Copy link"
+                                          aria-label={`Copy link for ${ep.displayTitle}`}
                                         >
                                           <Copy className="w-3 h-3" />
                                         </button>
@@ -2350,7 +2633,8 @@ export const CinemaView: React.FC = () => {
                                 {draft.leadThumbUrl ? (
                                   <img
                                     src={draft.leadThumbUrl}
-                                    alt={draft.seriesTitle}
+                                    alt=""
+                                    aria-hidden="true"
                                     loading="lazy"
                                     className="w-full h-full object-cover"
                                     onError={(e) => {
@@ -2444,17 +2728,18 @@ export const CinemaView: React.FC = () => {
                                 const isActive = season.seasonNumber === activeSeasonNum;
                                 return (
                                   <button
+                                    type="button"
                                     key={season.seasonNumber}
                                     onClick={() => setActiveSeasons((prev) => ({ ...prev, [draft.id]: season.seasonNumber }))}
-                                    className={`text-xs px-3 py-1.5 rounded-lg transition-all cursor-pointer flex items-center gap-1.5 font-medium ${
+                                    className={`text-xs px-3 py-1.5 rounded-lg transition-all cursor-pointer flex items-center gap-1.5 font-medium shrink-0 ${
                                       isActive
                                         ? 'bg-primary text-primary-foreground font-semibold shadow-xs'
                                         : 'bg-muted/40 text-muted-foreground hover:bg-muted hover:text-foreground'
                                     }`}
                                   >
                                     <span>{season.seasonLabel}</span>
-                                    <span className={`text-[10px] font-mono px-1 py-0.2 rounded ${isActive ? 'bg-black/25 text-white' : 'bg-black/10 text-muted-foreground'}`}>
-                                      {season.totalEpisodes} EPs
+                                    <span className={`text-[10px] font-mono px-1 py-0.2 rounded shrink-0 ${isActive ? 'bg-primary-foreground/15 text-primary-foreground' : 'bg-muted text-muted-foreground'}`}>
+                                      {season.totalEpisodes} {season.totalEpisodes === 1 ? 'EP' : 'EPs'}
                                     </span>
                                     <span className="text-[10px] opacity-75 font-mono">
                                       {formatBytes(season.totalBytes)}
@@ -2478,47 +2763,54 @@ export const CinemaView: React.FC = () => {
                                   return (
                                     <div
                                       key={`${epVideo.chat_id}_${epVideo.message_id}`}
-                                      className={`w-64 sm:w-72 shrink-0 rounded-xl border bg-background/60 hover:bg-accent/40 backdrop-blur-xs p-2.5 transition-all flex flex-col justify-between shadow-xs group ${
-                                        isEpSelected ? 'border-primary ring-2 ring-primary/30' : 'border-border/60 hover:border-primary/40'
+                                      onClickCapture={handleCardSelectCapture(epVideo.message_id)}
+                                      role={isSelectionMode ? 'checkbox' : undefined}
+                                      aria-checked={isSelectionMode ? isEpSelected : undefined}
+                                      className={`relative w-64 sm:w-72 shrink-0 rounded-xl border bg-background/60 hover:bg-accent/40 backdrop-blur-xs p-2.5 transition-all flex flex-col justify-between shadow-xs group ${
+                                        isSelectionMode ? 'cursor-pointer select-none' : ''
+                                      } ${
+                                        isEpSelected
+                                          ? 'border-primary ring-2 ring-primary/40 bg-primary/10'
+                                          : isSelectionMode
+                                          ? 'border-border/80 hover:border-primary/70 hover:bg-primary/5'
+                                          : 'border-border/60 hover:border-primary/40'
                                       }`}
                                     >
                                       {/* Episode Thumbnail Frame */}
                                       <div className="relative aspect-video rounded-lg overflow-hidden bg-zinc-950 flex items-center justify-center">
+                                        {/* Fallback */}
+                                        <div className="absolute inset-0 flex items-center justify-center bg-zinc-900 pointer-events-none z-0">
+                                          <Film className="w-6 h-6 text-zinc-600" />
+                                        </div>
+
                                         <img
                                           src={epThumb}
-                                          alt={ep.displayTitle}
+                                          alt=""
+                                          aria-hidden="true"
                                           loading="lazy"
-                                          className="w-full h-full object-cover transition-transform group-hover:scale-105 duration-300"
+                                          className="relative z-[1] w-full h-full object-cover transition-transform group-hover:scale-105 duration-300"
                                           onError={(e) => {
                                             (e.currentTarget as HTMLElement).style.display = 'none';
                                           }}
                                         />
 
-                                        {/* Fallback */}
-                                        <div className="absolute inset-0 flex items-center justify-center bg-zinc-900 pointer-events-none -z-0">
-                                          <Film className="w-6 h-6 text-zinc-600" />
-                                        </div>
+                                        {isSelectionMode && (
+                                          <div
+                                            className={`absolute top-1.5 right-1.5 z-30 w-5 h-5 rounded-md border flex items-center justify-center shadow-sm ${
+                                              isEpSelected
+                                                ? 'bg-primary border-primary text-primary-foreground'
+                                                : 'bg-black/65 border-white/50 text-transparent'
+                                            }`}
+                                          >
+                                            <Check className="w-3 h-3 stroke-[3]" />
+                                          </div>
+                                        )}
 
                                         {/* Badges Overlay */}
                                         <div className="absolute top-1.5 left-1.5 z-10 flex items-center gap-1">
                                           <span className="px-1.5 py-0.5 rounded text-[9px] font-mono font-bold uppercase bg-primary text-primary-foreground shadow-xs">
                                             {ep.episodeLabel}
                                           </span>
-                                        </div>
-
-                                        <div className="absolute top-1.5 right-1.5 z-40">
-                                          <button
-                                            onClick={(e) => {
-                                              e.stopPropagation();
-                                              toggleSelectVideo(epVideo.message_id);
-                                            }}
-                                            className={`w-5 h-5 rounded flex items-center justify-center transition-all cursor-pointer ${
-                                              isEpSelected ? 'bg-primary text-primary-foreground shadow' : 'bg-black/60 text-white/70 hover:text-white'
-                                            }`}
-                                            title="Select episode"
-                                          >
-                                            {isEpSelected && <Check className="w-3 h-3 stroke-[3]" />}
-                                          </button>
                                         </div>
 
                                         <div className="absolute bottom-1.5 right-1.5 z-10">
@@ -2531,28 +2823,33 @@ export const CinemaView: React.FC = () => {
                                         <div
                                           className="absolute inset-0 bg-black/40 opacity-0 group-hover:opacity-100 transition-opacity flex items-center justify-center z-20 pointer-events-none"
                                         >
-                                          <div
+                                          <button
+                                            type="button"
                                             onClick={(e) => {
                                               e.stopPropagation();
-                                              handleStartPlay(epVideo);
+                                              handleStartPlay(epVideo, true);
                                             }}
+                                            aria-label={`Stream ${ep.displayTitle}`}
                                             className="w-10 h-10 rounded-full bg-primary text-primary-foreground flex items-center justify-center shadow-lg group-hover:scale-110 transition-transform cursor-pointer pointer-events-auto"
                                             title="Stream Episode"
                                           >
                                             <Play className="w-4 h-4 fill-current ml-0.5" />
-                                          </div>
+                                          </button>
                                         </div>
                                       </div>
 
                                       {/* Episode Info */}
                                       <div className="pt-2 space-y-1.5 flex-1 flex flex-col justify-between">
                                         <div>
-                                          <div
-                                            onClick={() => handleStartPlay(epVideo)}
-                                            className="text-xs font-semibold text-foreground line-clamp-1 hover:text-primary transition-colors cursor-pointer"
-                                            title={ep.displayTitle}
-                                          >
-                                            {ep.displayTitle}
+                                          <div className="flex items-center justify-between gap-1.5">
+                                            <button
+                                              type="button"
+                                              onClick={() => handleStartPlay(epVideo, true)}
+                                              className="text-left text-xs font-semibold text-foreground line-clamp-1 hover:text-primary transition-colors cursor-pointer min-w-0 flex-1"
+                                              title={ep.displayTitle}
+                                            >
+                                              {ep.displayTitle}
+                                            </button>
                                           </div>
                                           <div className="flex items-center justify-between text-[10px] text-muted-foreground font-mono mt-1">
                                             <span>{ep.sizeFormatted}</span>
@@ -2570,7 +2867,7 @@ export const CinemaView: React.FC = () => {
                                           <Button
                                             size="sm"
                                             variant="default"
-                                            onClick={() => handleStartPlay(epVideo)}
+                                            onClick={() => handleStartPlay(epVideo, true)}
                                             className="h-6 flex-1 text-[10px] px-2 gap-1 cursor-pointer bg-primary text-primary-foreground hover:opacity-90 font-medium"
                                           >
                                             <Play className="w-2.5 h-2.5 fill-current" />
@@ -2580,15 +2877,17 @@ export const CinemaView: React.FC = () => {
                                             size="sm"
                                             variant="secondary"
                                             onClick={() => void handlePlayInVlc(epVideo)}
-                                            className="h-6 px-2 text-[10px] gap-1 cursor-pointer text-orange-400 hover:text-orange-300"
+                                            className="h-6 px-2 text-[10px] gap-1 font-medium cursor-pointer text-orange-700 dark:text-orange-400 hover:bg-orange-500/10 transition-colors"
                                             title="Play in desktop VLC"
                                           >
                                             <span>VLC</span>
                                           </Button>
                                           <button
+                                            type="button"
                                             onClick={() => handleCopyStreamLink(epVideo)}
                                             className="w-6 h-6 rounded text-muted-foreground hover:text-foreground flex items-center justify-center hover:bg-muted/60 transition-colors cursor-pointer"
                                             title="Copy direct stream link"
+                                            aria-label={`Copy link for ${ep.displayTitle}`}
                                           >
                                             <Copy className="w-3 h-3" />
                                           </button>
@@ -2610,22 +2909,37 @@ export const CinemaView: React.FC = () => {
           )}
 
           {/* Videos Grid / Table Content (Shown when in all, hd, or flat mode for series/movies) */}
-          {((filter !== 'series' && filter !== 'movies') || (filter === 'series' && (seriesViewStyle === 'flat' || webSeriesDrafts.length === 0)) || (filter === 'movies' && (movieViewStyle === 'flat' || activeMovieCollections.length === 0))) && (
+          {((filter !== 'series' && filter !== 'movies') || (filter === 'series' && webSeriesDrafts.length === 0)) && (
             <>
               {loading && videos.length === 0 ? (
-              <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 xl:grid-cols-4 gap-4">
-                {Array.from({ length: 8 }).map((_, i) => (
-                  <div key={i} className="rounded-2xl border border-border/60 bg-card/40 overflow-hidden space-y-3 p-3">
-                    <Skeleton className="w-full aspect-video rounded-xl" />
-                    <Skeleton className="h-4 w-3/4 rounded" />
-                    <Skeleton className="h-3 w-1/2 rounded" />
-                    <div className="grid grid-cols-3 gap-2 pt-2">
-                      <Skeleton className="h-7 rounded" />
-                      <Skeleton className="h-7 rounded" />
-                      <Skeleton className="h-7 rounded" />
-                    </div>
+              <div className="space-y-3">
+                <div className="rounded-xl border border-border/60 bg-card/60 px-3.5 py-2.5 space-y-1.5">
+                  <div className="flex items-center justify-between text-[11px] font-mono text-muted-foreground">
+                    <span>Loading Telegram media catalog...</span>
+                    <span className="text-primary animate-pulse">Syncing</span>
                   </div>
-                ))}
+                  <div
+                    role="progressbar"
+                    aria-label="Loading Telegram media catalog"
+                    className="w-full h-1.5 rounded-full bg-muted overflow-hidden"
+                  >
+                    <div className="h-full rounded-full bg-gradient-to-r from-primary via-sky-400 to-primary tg-progress-indeterminate" />
+                  </div>
+                </div>
+                <div className={uniformGridClass}>
+                  {Array.from({ length: 8 }).map((_, i) => (
+                    <div key={i} className="h-full rounded-2xl border border-border/60 bg-card/40 overflow-hidden space-y-3 p-3">
+                      <Skeleton className="w-full aspect-video rounded-xl" />
+                      <Skeleton className="h-4 w-3/4 rounded" />
+                      <Skeleton className="h-3 w-1/2 rounded" />
+                      <div className="grid grid-cols-3 gap-2 pt-2">
+                        <Skeleton className="h-7 rounded" />
+                        <Skeleton className="h-7 rounded" />
+                        <Skeleton className="h-7 rounded" />
+                      </div>
+                    </div>
+                  ))}
+                </div>
               </div>
             ) : filteredVideos.length === 0 ? (
               <div className="p-16 text-center rounded-2xl border border-dashed border-border/80 bg-card/20 flex flex-col items-center justify-center gap-2">
@@ -2636,95 +2950,130 @@ export const CinemaView: React.FC = () => {
                 </p>
               </div>
             ) : viewMode !== 'files' ? (
-            <div id="cinema-media-grid" className="w-full cinema-date-panels-flow">
-              {visibleDateGroups.map((group, gIdx) => {
-                const groupSelected = group.videos.length > 0 && group.videos.every((v) => selectedIds.has(v.message_id));
-                const count = group.videos.length;
-                const panelFlexStyle =
-                  count === 1
-                    ? { flex: '1 1 240px', maxWidth: '360px' }
-                    : count === 2
-                    ? { flex: '2 2 460px', maxWidth: '660px' }
-                    : count === 3
-                    ? { flex: '3 3 660px', maxWidth: '940px' }
-                    : { flex: '1 1 100%', width: '100%' };
+            <div
+              id="cinema-media-grid"
+              ref={setGridContainerEl}
+              data-grid-cols={gridMetrics.cols}
+              data-card-width={gridMetrics.cardWidth}
+              className="w-full cinema-date-panels-flow"
+            >
+              {packedDateRows.map((row, rowIdx) => {
+                const isSoloFullRow =
+                  row.chunks.length === 1 &&
+                  (row.chunks[0].videos.length >= gridMetrics.cols || gridMetrics.cols <= 1);
+                const rowSlots = isSoloFullRow
+                  ? gridMetrics.cols
+                  : row.chunks.reduce((acc, c) => acc + c.videos.length, 0);
+                const isRowFull = gridMetrics.cols <= 1 || rowSlots >= gridMetrics.cols;
+                const rowFixedPx =
+                  row.chunks.length * CINEMA_PANEL_CHROME_X +
+                  rowSlots * gridMetrics.cardWidth +
+                  Math.max(0, rowSlots - 1) * gridMetrics.gap;
+                const rowExtraPx = isRowFull ? Math.max(0, gridMetrics.safeWidth - rowFixedPx) : 0;
 
                 return (
-                  <div
-                    key={group.key}
-                    data-date-container={group.key}
-                    data-date-count={group.videos.length}
-                    style={panelFlexStyle}
-                    className="cinema-date-panel rounded-2xl border border-border/60 bg-card/60 backdrop-blur-md overflow-hidden shadow-sm flex flex-col"
-                  >
-                    {/* Date Container Header */}
-                    <div
-                      data-date-marker={group.key}
-                      className="cinema-date-header px-4 py-2.5 bg-gradient-to-r from-emerald-950/60 via-card/80 to-card/60 border-b border-emerald-500/25 flex items-center justify-between gap-2 select-none"
-                    >
-                      <div className="flex items-center gap-2 min-w-0 flex-1 overflow-hidden">
-                        <span className="w-2.5 h-2.5 rounded-full bg-emerald-400 shrink-0 shadow-xs shadow-emerald-400/50" />
-                        <span className="text-sm font-bold text-foreground truncate" title={group.label}>
-                          {group.label}
-                        </span>
-                        {group.subLabel && (
-                          <span className="text-xs text-muted-foreground/70 font-mono hidden sm:inline">
-                            {group.subLabel}
-                          </span>
-                        )}
-                        <Badge
-                          variant="outline"
-                          className="text-[10px] h-5 px-1.5 border-emerald-500/40 bg-emerald-500/10 text-emerald-400 font-semibold shrink-0"
+                <div
+                  key={row.chunks.map((c) => c.sliceKey).join('|') || `row-${rowIdx}`}
+                  data-date-row={rowIdx}
+                  data-row-cols={gridMetrics.cols}
+                  className="cinema-date-row"
+                  style={{ gap: `${gridMetrics.gap}px` }}
+                >
+                  {row.chunks.map((chunk, chunkIdx) => {
+                    const { group, videos: chunkVideos, sliceKey, isContinuation, totalCount } = chunk;
+                    const groupSelected = chunkVideos.length > 0 && chunkVideos.every((v) => selectedIds.has(v.message_id));
+                    const count = chunkVideos.length;
+                    const isSoloRow = row.chunks.length === 1;
+                    const isFullPanel = (isSoloRow && count >= gridMetrics.cols) || gridMetrics.cols <= 1;
+                    const panelCols = isFullPanel ? gridMetrics.cols : count;
+                    const isSingleCardNarrow = !isFullPanel && panelCols === 1 && gridMetrics.cols > 1;
+                    const panelWidth =
+                      CINEMA_PANEL_CHROME_X +
+                      panelCols * gridMetrics.cardWidth +
+                      Math.max(0, panelCols - 1) * gridMetrics.gap;
+                    const extraShare = isRowFull
+                      ? Math.floor(rowExtraPx / row.chunks.length) +
+                        (chunkIdx === row.chunks.length - 1 ? rowExtraPx % row.chunks.length : 0)
+                      : 0;
+                    const panelStyle: React.CSSProperties =
+                      gridMetrics.cols <= 1
+                        ? { width: '100%', flex: '1 1 100%' }
+                        : isRowFull
+                        ? { minWidth: `${panelWidth}px`, flex: `${panelCols} 0 ${panelWidth + extraShare}px` }
+                        : { width: `${panelWidth}px`, flex: `0 0 ${panelWidth}px` };
+                    const innerGridStyle: React.CSSProperties = {
+                      gridTemplateColumns: `repeat(${panelCols}, ${gridMetrics.cardWidth}px)`,
+                      columnGap: `${gridMetrics.gap}px`,
+                      rowGap: `${gridMetrics.gap}px`,
+                      width: gridMetrics.cols <= 1 ? '100%' : 'fit-content',
+                      marginInline: isRowFull && gridMetrics.cols > 1 ? 'auto' : undefined,
+                    };
+
+                    return (
+                      <div
+                        key={sliceKey}
+                        data-date-container={sliceKey}
+                        data-date-key={group.key}
+                        data-date-count={count}
+                        data-date-total-count={totalCount}
+                        data-panel-cols={panelCols}
+                        data-panel-full={isFullPanel ? 'true' : 'false'}
+                        data-panel-continuation={isContinuation ? 'true' : 'false'}
+                        style={panelStyle}
+                        className="cinema-date-panel rounded-2xl border border-border/60 bg-card/85 overflow-hidden shadow-sm flex flex-col"
+                      >
+                        {/* Date Container Header */}
+                        <div
+                          data-date-marker={isContinuation ? undefined : group.key}
+                          className={`cinema-date-header h-10 ${isSingleCardNarrow ? 'px-2.5' : 'px-3.5'} bg-gradient-to-r from-emerald-500/15 via-card/85 to-card/70 border-b border-emerald-500/25 flex items-center justify-between gap-1.5 select-none`}
                         >
-                          {group.videos.length} {group.videos.length === 1 ? 'file' : 'files'}
-                        </Badge>
-                        <span className="text-xs text-muted-foreground font-mono truncate hidden sm:inline" title={formatBytes(group.totalSize)}>
-                          • {formatBytes(group.totalSize)}
-                        </span>
+                          <div className="flex items-center gap-1.5 min-w-0 flex-1 overflow-hidden">
+                            <span className="w-2.5 h-2.5 rounded-full bg-emerald-500 shrink-0 shadow-xs shadow-emerald-500/40" />
+                            <span className="text-sm font-bold text-foreground truncate" title={group.label}>
+                              {group.label}
+                            </span>
+                            {!isSingleCardNarrow && group.subLabel && (
+                              <span className="text-xs text-muted-foreground/70 font-mono hidden sm:inline shrink-0">
+                                {group.subLabel}
+                              </span>
+                            )}
+                        </div>
+
+                        {isSelectionMode && (
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              const vIds = chunkVideos.map((v) => v.message_id);
+                              const allSel = vIds.every((id) => selectedIds.has(id));
+                              setSelectedIds((prev) => {
+                                const next = new Set(prev);
+                                if (allSel) {
+                                  vIds.forEach((id) => next.delete(id));
+                                } else {
+                                  vIds.forEach((id) => next.add(id));
+                                }
+                                return next;
+                              });
+                            }}
+                            title={groupSelected ? `Deselect all in ${group.label}` : `Select all in ${group.label}`}
+                            aria-label={groupSelected ? `Deselect all ${chunkVideos.length} files in ${group.label}` : `Select all ${chunkVideos.length} files in ${group.label}`}
+                            className={`h-6 ${isSingleCardNarrow ? 'px-1.5' : 'px-2'} text-[10px] font-semibold shrink-0 rounded-lg cursor-pointer transition-colors ${
+                              groupSelected
+                                ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-400 border border-emerald-500/40 hover:bg-emerald-500/25'
+                                : 'bg-muted/50 text-muted-foreground hover:text-foreground hover:bg-muted border border-border/50'
+                            }`}
+                          >
+                            {groupSelected ? 'Deselect all' : 'Select all'}
+                          </button>
+                        )}
                       </div>
 
-                      <Button
-                        size="sm"
-                        variant="ghost"
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          const vIds = group.videos.map((v) => v.message_id);
-                          const allSel = vIds.every((id) => selectedIds.has(id));
-                          setSelectedIds((prev) => {
-                            const next = new Set(prev);
-                            if (allSel) {
-                              vIds.forEach((id) => next.delete(id));
-                            } else {
-                              vIds.forEach((id) => next.add(id));
-                            }
-                            return next;
-                          });
-                        }}
-                        title={groupSelected ? `Deselect all in ${group.label}` : `Select all in ${group.label}`}
-                        aria-label={groupSelected ? `Deselect all ${group.videos.length} files in ${group.label}` : `Select all ${group.videos.length} files in ${group.label}`}
-                        className={`h-6 px-2 text-[10px] font-semibold gap-1.5 shrink-0 rounded-lg cursor-pointer transition-colors ${
-                          groupSelected
-                            ? 'bg-emerald-500/20 text-emerald-400 border border-emerald-500/40 hover:bg-emerald-500/30'
-                            : 'bg-muted/50 text-muted-foreground hover:text-foreground hover:bg-muted border border-border/50'
-                        }`}
-                      >
-                        <CheckSquare className="w-3.5 h-3.5 shrink-0" />
-                        <span>{groupSelected ? 'Deselect' : 'Select'}</span>
-                      </Button>
-                    </div>
-
-                    {/* Cards Grid Inside Date Container */}
-                    <div
-                      className={`p-3 ${
-                        viewMode === 'fit'
-                          ? 'cinema-cross-date-grid cinema-cross-date-grid-fit'
-                          : viewMode === 'large'
-                          ? 'cinema-cross-date-grid cinema-cross-date-grid-large'
-                          : 'cinema-cross-date-grid cinema-cross-date-grid-dense'
-                      }`}
-                    >
-                      {group.videos.map((video, vIdx) => {
+                        {/* Cards Grid Inside Date Container */}
+                        <div className="p-1.5 grid items-stretch" style={innerGridStyle}>
+                      {chunkVideos.map((video) => {
                         const media = parseMediaInfo(video.filename);
+                        const cardDensity = CINEMA_CARD_DENSITY_STYLES[viewMode === 'fit' || viewMode === 'large' ? viewMode : 'dense'];
                         const thumbUrl = `/stream/${encodeURIComponent(String(video.chat_id))}/${video.message_id}/thumb`;
                         const isSelected = selectedIds.has(video.message_id);
                         const fileSize = video.size || video.file_size || 0;
@@ -2740,91 +3089,106 @@ export const CinemaView: React.FC = () => {
                               ? '720p'
                               : `${video.height}p`)
                             : null);
-                        const ext = (video.filename.split('.').pop() || '').toUpperCase();
 
                         return (
                           <div
                             key={`${video.chat_id}_${video.message_id}`}
                             data-date-group={group.key}
-                            style={{ contentVisibility: 'auto', containIntrinsicSize: '0 320px' }}
-                            className={`group relative rounded-2xl border bg-card/85 backdrop-blur-md overflow-hidden shadow-xs hover:shadow-xl transition-all duration-200 flex flex-col justify-between cinema-media-card ${
+                            onClickCapture={handleCardSelectCapture(video.message_id)}
+                            role={isSelectionMode ? 'checkbox' : undefined}
+                            aria-checked={isSelectionMode ? isSelected : undefined}
+                            style={{ contain: 'layout style' }}
+                            className={`group relative rounded-2xl border bg-card/95 overflow-hidden shadow-xs hover:shadow-lg transition-[border-color,box-shadow] duration-150 flex flex-col justify-between cinema-media-card ${
+                              isSelectionMode ? 'cursor-pointer select-none' : ''
+                            } ${
                               isSelected
-                                ? 'border-primary ring-2 ring-primary/40 bg-card'
+                                ? 'border-primary ring-2 ring-primary/40 bg-primary/10'
+                                : isSelectionMode
+                                ? 'border-border/80 hover:border-primary/70 hover:bg-primary/5'
                                 : 'border-border/70 hover:border-primary/50'
                             }`}
                           >
                     <div
-                      className="relative aspect-video bg-zinc-950/90 overflow-hidden flex items-center justify-center cursor-pointer shrink-0"
-                      onClick={() => void handlePlayInVlc(video)}
+                      role="button"
+                      tabIndex={0}
+                      aria-label={isSelectionMode ? `Toggle selection for ${media.cleanTitle}` : `Play ${media.cleanTitle}`}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter' || e.key === ' ') {
+                          e.preventDefault();
+                          if (isSelectionMode) {
+                            toggleSelectVideo(video.message_id);
+                          } else {
+                            handleStartPlay(video, true);
+                          }
+                        }
+                      }}
+                      className="relative aspect-video bg-zinc-950/90 overflow-hidden flex items-center justify-center cursor-pointer shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary"
+                      onClick={() => handleStartPlay(video, true)}
                     >
+                      <div className="absolute inset-0 flex items-center justify-center bg-gradient-to-br from-zinc-900 via-zinc-950 to-zinc-900 pointer-events-none z-0">
+                        <Clapperboard className="w-8 h-8 text-primary/30" />
+                      </div>
+
                       <img
                         src={thumbUrl}
-                        alt={`Poster frame for ${media.cleanTitle}`}
+                        alt=""
+                        aria-hidden="true"
                         loading="lazy"
                         decoding="async"
-                        className="w-full h-full object-cover transition-transform duration-500 group-hover:scale-105 z-10"
+                        className="relative z-[1] w-full h-full object-cover transition-transform duration-300 group-hover:scale-105"
                         onError={(e) => {
                           (e.currentTarget as HTMLElement).style.display = 'none';
                         }}
                       />
 
-                      <div className="absolute inset-0 flex flex-col items-center justify-center p-3 text-center bg-gradient-to-br from-zinc-900 via-zinc-950 to-zinc-900 pointer-events-none z-0">
-                        <Clapperboard className="w-8 h-8 mb-2 text-primary/30" />
-                        <span className="text-xs font-semibold text-zinc-300 line-clamp-2 px-2">
-                          {media.cleanTitle}
-                        </span>
-                      </div>
-
                       <div className="absolute inset-0 bg-gradient-to-t from-black/85 via-black/20 to-transparent pointer-events-none z-10" />
                       <div className="absolute inset-0 bg-black/50 opacity-0 group-hover:opacity-100 transition-opacity pointer-events-none z-20" />
 
-                      <div className="absolute top-2.5 left-2.5 right-2.5 flex items-center justify-between z-40">
-                        <div className="flex items-center gap-1 flex-wrap">
+                      <div className="absolute top-2.5 left-2.5 right-2.5 flex items-center justify-between gap-1.5 z-40">
+                        <div className="flex items-center gap-1 flex-wrap min-w-0">
+                          {isSelectionMode && (
+                            <span
+                              className={`w-5 h-5 rounded-md border flex items-center justify-center shadow-sm shrink-0 ${
+                                isSelected
+                                  ? 'bg-primary border-primary text-primary-foreground'
+                                  : 'bg-black/65 border-white/50 text-transparent'
+                              }`}
+                            >
+                              <Check className="w-3 h-3 stroke-[3]" />
+                            </span>
+                          )}
                           {resolution && (
-                            <span className="px-1.5 py-0.5 rounded text-[10px] font-extrabold uppercase bg-emerald-500/90 text-white shadow-xs backdrop-blur-md tracking-wider">
+                            <span className="px-1.5 py-0.5 rounded text-[10px] font-extrabold uppercase bg-emerald-600 text-white shadow-xs tracking-wider">
                               {resolution}
                             </span>
                           )}
-                          {ext && (
-                            <span className="px-1.5 py-0.5 rounded text-[10px] font-mono uppercase bg-black/60 text-zinc-300 border border-white/10 backdrop-blur-md">
-                              {ext}
-                            </span>
-                          )}
                           {media.audio && (
-                            <span className="px-1.5 py-0.5 rounded text-[10px] font-semibold uppercase bg-black/60 text-emerald-400 border border-emerald-500/30 backdrop-blur-md">
+                            <span className="px-1.5 py-0.5 rounded text-[10px] font-semibold uppercase bg-black/75 text-emerald-400 border border-emerald-500/30">
                               {media.audio}
                             </span>
                           )}
-                          {media.year && (
-                            <span className="px-1.5 py-0.5 rounded text-[10px] font-mono bg-black/60 text-white/90 border border-white/10 backdrop-blur-md">
-                              {media.year}
+                          {media.season ? (
+                            <span className="px-1.5 py-0.5 rounded text-[10px] font-mono font-bold uppercase bg-primary text-primary-foreground shadow-xs">
+                              {media.season}
                             </span>
-                          )}
+                          ) : !media.episode && media.seasonEpisode ? (
+                            <span className="px-1.5 py-0.5 rounded text-[10px] font-mono font-bold uppercase bg-primary text-primary-foreground shadow-xs">
+                              {media.seasonEpisode}
+                            </span>
+                          ) : null}
                         </div>
-
-                        <button
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            toggleSelectVideo(video.message_id);
-                          }}
-                          aria-label={isSelected ? `Deselect ${media.cleanTitle}` : `Select ${media.cleanTitle} for playlist`}
-                          aria-pressed={isSelected}
-                          className={`w-7 h-7 rounded-lg flex items-center justify-center transition-all cursor-pointer backdrop-blur-md focus-visible:ring-2 focus-visible:ring-primary focus-visible:outline-none pointer-events-auto ${
-                            isSelected
-                              ? 'bg-primary text-primary-foreground shadow-md ring-2 ring-primary/50'
-                              : 'bg-black/60 text-white/70 border border-white/20 hover:scale-105 hover:text-white'
-                          }`}
-                          title={isSelected ? 'Deselect video' : 'Select for playlist'}
-                        >
-                          {isSelected ? <Check className="w-3.5 h-3.5 stroke-[3]" /> : null}
-                        </button>
+                        {media.episode && (
+                          <span className="shrink-0 px-1.5 py-0.5 rounded text-[10px] font-mono font-bold uppercase bg-primary text-primary-foreground shadow-xs">
+                            {media.episode}
+                          </span>
+                        )}
                       </div>
 
                       <div className="absolute bottom-2.5 left-2.5 right-2.5 text-[10px] flex items-center justify-between z-20">
-                        <span className="font-mono text-zinc-300 font-medium bg-black/60 px-1.5 py-0.5 rounded backdrop-blur-md border border-white/10">
+                        <span className="font-mono text-zinc-300 font-medium bg-black/75 px-1.5 py-0.5 rounded border border-white/10">
                           {formatBytes(fileSize)}
                         </span>
-                        <span className="px-1.5 py-0.5 rounded-md font-mono font-medium bg-black/75 text-white backdrop-blur-md border border-white/10">
+                        <span className="px-1.5 py-0.5 rounded-md font-mono font-medium bg-black/80 text-white border border-white/10">
                           {formatDuration(video.duration)}
                         </span>
                       </div>
@@ -2846,53 +3210,42 @@ export const CinemaView: React.FC = () => {
                       })()}
                     </div>
 
-                    <div className={`${viewMode === 'fit' ? 'p-2 space-y-1.5' : viewMode === 'dense' ? 'p-2.5 space-y-2' : 'p-3.5 space-y-2.5'} flex-1 flex flex-col justify-between`}>
-                      <div>
-                        <div
-                          className={`${viewMode === 'fit' ? 'text-xs' : 'text-sm sm:text-[13px]'} font-semibold text-foreground line-clamp-1 leading-snug hover:text-primary transition-colors cursor-pointer`}
+                    <div className={`${cardDensity.body} flex-1 flex flex-col justify-between`}>
+                      <div className="flex items-center justify-between gap-1.5 min-w-0">
+                        <button
+                          type="button"
+                          className={`text-left ${cardDensity.title} font-semibold text-foreground line-clamp-1 leading-tight hover:text-primary transition-colors cursor-pointer min-w-0 flex-1`}
                           title={video.filename}
-                          onClick={() => void handlePlayInVlc(video)}
+                          onClick={() => handleStartPlay(video, true)}
                         >
                           {media.cleanTitle}
-                        </div>
-
-                        <div className={`flex items-center ${viewMode === 'fit' ? 'gap-1 mt-0.5 text-[11px]' : 'gap-1.5 mt-1 text-xs'} text-muted-foreground flex-wrap`}>
-                          {media.seasonEpisode && (
-                            <Badge variant="outline" className={`${viewMode === 'fit' ? 'text-[10px] px-1 h-3.5' : 'text-[11px] px-1.5 h-4'} border-primary/30 text-primary bg-primary/5 font-semibold`}>
-                              {media.seasonEpisode}
-                            </Badge>
-                          )}
-                          {video.date ? (
-                            <span className={`${viewMode === 'fit' ? 'text-[10px] px-1.5 py-0.5' : 'text-[11px] px-1.5 py-0.5'} text-muted-foreground/80 bg-muted/40 font-mono flex items-center gap-1 rounded`}>
-                              <Calendar className="w-3 h-3" />
-                              {formatMediaDate(video.date)}
-                            </span>
-                          ) : null}
-                          <span className={`${viewMode === 'fit' ? 'text-[10px]' : 'text-[11px]'} text-muted-foreground/70 truncate font-mono max-w-full`} title={video.filename}>
-                            {video.filename}
-                          </span>
-                        </div>
+                        </button>
                       </div>
 
-                      <div className={`flex items-center gap-1.5 ${viewMode === 'fit' ? 'pt-1.5' : 'pt-2'} border-t border-border/40`}>
+                      <div className={`flex items-center ${cardDensity.actionRow} border-t border-border/40`}>
                         <Button
                           size="sm"
-                          variant="default"
+                          variant="secondary"
                           onClick={() => void handlePlayInVlc(video)}
                           disabled={launchingVlcId === `${video.chat_id}_${video.message_id}`}
                           aria-label={`Play ${media.cleanTitle} in desktop VLC`}
-                          className={`${viewMode === 'fit' ? 'h-6.5 text-[11px] px-2' : 'h-7.5 sm:h-8 text-xs'} flex-1 gap-1.5 font-medium bg-primary text-primary-foreground hover:opacity-90 cursor-pointer shadow-xs`}
+                          className={`${cardDensity.actionBtn} text-orange-700 dark:text-orange-400 hover:bg-orange-500/10`}
                           title="Play in Desktop VLC (Default)"
                         >
                           {launchingVlcId === `${video.chat_id}_${video.message_id}` ? (
                             <>
-                              <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                              <span>Launching...</span>
+                              <Loader2 className={`${cardDensity.actionIcon} animate-spin`} />
+                              <span className="truncate">VLC...</span>
                             </>
                           ) : (
                             <>
-                              <PlayCircle className="w-3.5 h-3.5 fill-current" />
-                              <span>VLC</span>
+                              <svg className={cardDensity.actionIcon} viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg">
+                                <path d="M12 2L9.5 9H14.5L12 2Z" fill="#FF8800"/>
+                                <path d="M8.5 12L6 18H18L15.5 12H8.5Z" fill="#FF6600"/>
+                                <path d="M5 20C5 20 4 22 5.5 22H18.5C20 22 19 20 19 20H5Z" fill="#FF6600"/>
+                                <path d="M9.5 9L8.5 12H15.5L14.5 9H9.5Z" fill="#FF7700"/>
+                              </svg>
+                              <span className="truncate">VLC</span>
                             </>
                           )}
                         </Button>
@@ -2900,13 +3253,31 @@ export const CinemaView: React.FC = () => {
                         <Button
                           size="sm"
                           variant="secondary"
-                          onClick={() => handleStartPlay(video, true)}
-                          aria-label={`Stream ${media.cleanTitle} in browser`}
-                          className={`${viewMode === 'fit' ? 'h-6.5 px-2 text-[11px]' : 'h-7.5 sm:h-8 px-2.5 text-xs'} font-medium gap-1 text-sky-400 hover:text-sky-300 hover:bg-sky-500/10 transition-colors cursor-pointer`}
-                          title="Stream in Browser Player"
+                          onClick={() => void handleTriggerFdm(video)}
+                          aria-label={`Send ${media.cleanTitle} to FDM Downloader`}
+                          className={`${cardDensity.actionBtn} text-emerald-700 dark:text-emerald-400 hover:bg-emerald-500/10`}
+                          title="Send to FDM Downloader"
                         >
-                          <Play className="w-3.5 h-3.5" />
-                          <span>Stream</span>
+                          <ExternalLink className={cardDensity.actionIcon} />
+                          <span className="truncate">FDM</span>
+                        </Button>
+
+                        <Button
+                          size="sm"
+                          variant="secondary"
+                          asChild
+                          className={`${cardDensity.actionBtn} text-sky-700 dark:text-sky-400 hover:bg-sky-500/10`}
+                          title="Direct File Download"
+                        >
+                          <a
+                            href={`/dl/${encodeURIComponent(String(video.chat_id))}/${video.message_id}/${encodeURIComponent(video.filename)}`}
+                            download={video.filename}
+                            aria-label={`Download ${media.cleanTitle}`}
+                            onClick={(e) => void handleDirectDownload(e, video)}
+                          >
+                            <Download className={cardDensity.actionIcon} />
+                            <span className="truncate">DL</span>
+                          </a>
                         </Button>
 
                         <DropdownMenu>
@@ -2914,8 +3285,8 @@ export const CinemaView: React.FC = () => {
                             <Button
                               size="sm"
                               variant="ghost"
-                              aria-label="More media options"
-                              className={`${viewMode === 'fit' ? 'h-6.5 w-6.5' : 'h-7.5 sm:h-8 w-7.5 sm:w-8'} p-0 text-muted-foreground hover:text-foreground hover:bg-muted/60 cursor-pointer`}
+                              aria-label={`More media options for ${media.cleanTitle}`}
+                              className={`${cardDensity.moreBtn} text-muted-foreground hover:text-foreground hover:bg-muted/60 cursor-pointer`}
                             >
                               <MoreVertical className="w-4 h-4" />
                             </Button>
@@ -2925,25 +3296,8 @@ export const CinemaView: React.FC = () => {
                               onClick={() => setQrModalVideo(video)}
                               className="cursor-pointer gap-2 py-2 text-xs"
                             >
-                              <QrCode className="w-4 h-4 text-amber-400 shrink-0" />
+                              <QrCode className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0" />
                               <span>Mobile / TV (QR Code)</span>
-                            </DropdownMenuItem>
-                            <DropdownMenuItem
-                              onClick={() => void handleTriggerFdm(video)}
-                              className="cursor-pointer gap-2 py-2 text-xs"
-                            >
-                              <ExternalLink className="w-4 h-4 text-emerald-400 shrink-0" />
-                              <span>Send to FDM Downloader</span>
-                            </DropdownMenuItem>
-                            <DropdownMenuItem asChild className="cursor-pointer gap-2 py-2 text-xs">
-                              <a
-                                href={`/dl/${encodeURIComponent(String(video.chat_id))}/${video.message_id}/${encodeURIComponent(video.filename)}`}
-                                download={video.filename}
-                                className="flex items-center gap-2 w-full text-foreground"
-                              >
-                                <Download className="w-4 h-4 text-sky-400 shrink-0" />
-                                <span>Direct File Download</span>
-                              </a>
                             </DropdownMenuItem>
                             <DropdownMenuSeparator className="bg-border/50" />
                             <DropdownMenuItem
@@ -2962,6 +3316,9 @@ export const CinemaView: React.FC = () => {
                     })}
                     </div>
                   </div>
+                    );
+                  })}
+                </div>
                 );
               })}
             </div>
@@ -2974,9 +3331,11 @@ export const CinemaView: React.FC = () => {
                     <tr>
                       <th className="py-2 px-2.5 w-10 text-center">
                         <button
+                          type="button"
                           onClick={handleSelectAll}
                           className="w-4 h-4 rounded border border-muted-foreground/40 inline-flex items-center justify-center cursor-pointer"
                           title="Select / Deselect All Filtered Videos"
+                          aria-label="Select or deselect all filtered videos"
                         >
                           {filteredVideos.length > 0 && filteredVideos.every((v) => selectedIds.has(v.message_id)) && (
                             <Check className="w-3 h-3 text-primary stroke-[3]" />
@@ -2999,9 +3358,9 @@ export const CinemaView: React.FC = () => {
                           {/* Date Break Line in Table */}
                           <tr className="bg-muted/15 select-none hover:bg-muted/15">
                             <td colSpan={7} className="py-1.5 px-3">
-                              <div className="flex items-center gap-2">
-                                <div className="h-px flex-1 bg-gradient-to-r from-transparent via-border to-border/70" />
-                                <div className="flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-semibold bg-card/90 text-foreground border border-border shadow-xs backdrop-blur-md">
+                              <div className="flex items-center justify-start sm:justify-center gap-2">
+                                <div className="hidden sm:block h-px flex-1 bg-gradient-to-r from-transparent via-border to-border/70" />
+                                <div className="sticky left-2 w-fit max-w-[calc(100vw-3.5rem)] sm:max-w-full sm:static flex flex-wrap items-center gap-1.5 px-2.5 py-1 rounded-2xl sm:rounded-full text-xs font-semibold bg-card/90 text-foreground border border-border shadow-xs backdrop-blur-md">
                                   <Calendar className="w-3 h-3 text-primary shrink-0" />
                                   <span>{group.label}</span>
                                   {group.subLabel && (
@@ -3011,8 +3370,10 @@ export const CinemaView: React.FC = () => {
                                     {group.videos.length} {group.videos.length === 1 ? 'file' : 'files'} • {formatBytes(group.totalSize)}
                                   </span>
                                   <button
+                                    type="button"
                                     onClick={() => handleToggleSelectDateGroup(group.videos)}
                                     title={groupSelected ? `Deselect all on ${group.label}` : `Select all on ${group.label}`}
+                                    aria-label={groupSelected ? `Deselect all on ${group.label}` : `Select all on ${group.label}`}
                                     className={`ml-1 px-1.5 py-0.2 rounded text-[10px] font-mono transition-colors cursor-pointer border ${
                                       groupSelected
                                         ? 'bg-primary text-primary-foreground border-primary font-bold'
@@ -3022,7 +3383,7 @@ export const CinemaView: React.FC = () => {
                                     {groupSelected ? 'Deselect' : 'Select'}
                                   </button>
                                 </div>
-                                <div className="h-px flex-1 bg-gradient-to-l from-transparent via-border to-border/70" />
+                                <div className="hidden sm:block h-px flex-1 bg-gradient-to-l from-transparent via-border to-border/70" />
                               </div>
                             </td>
                           </tr>
@@ -3097,7 +3458,7 @@ export const CinemaView: React.FC = () => {
                                       </span>
                                     )}
                                     {resolution && (
-                                      <span className="px-1 py-0.2 rounded text-[9px] font-extrabold uppercase bg-emerald-500/15 text-emerald-400 border border-emerald-500/30">
+                                      <span className="px-1 py-0.2 rounded text-[9px] font-extrabold uppercase bg-emerald-500/15 text-emerald-700 dark:text-emerald-400 border border-emerald-500/30">
                                         {resolution}
                                       </span>
                                     )}
@@ -3142,7 +3503,7 @@ export const CinemaView: React.FC = () => {
                                       variant="secondary"
                                       disabled={launchingVlcId === `${video.chat_id}_${video.message_id}`}
                                       onClick={() => void handlePlayInVlc(video)}
-                                      className="h-6 px-1.5 text-[11px] font-medium gap-1 text-orange-400 hover:text-orange-300 hover:bg-orange-500/10 cursor-pointer"
+                                      className="h-6 px-2 text-[11px] font-medium gap-1 text-orange-700 dark:text-orange-400 hover:bg-orange-500/10 transition-colors cursor-pointer"
                                       title="Play in Desktop VLC"
                                     >
                                       {launchingVlcId === `${video.chat_id}_${video.message_id}` ? (
@@ -3158,6 +3519,7 @@ export const CinemaView: React.FC = () => {
                                         <Button
                                           size="sm"
                                           variant="ghost"
+                                          aria-label={`More actions for ${media.cleanTitle}`}
                                           className="h-6 w-6 p-0 cursor-pointer text-muted-foreground hover:text-foreground"
                                         >
                                           <MoreVertical className="w-3.5 h-3.5" />
@@ -3168,23 +3530,24 @@ export const CinemaView: React.FC = () => {
                                           onClick={() => setQrModalVideo(video)}
                                           className="cursor-pointer gap-2 py-2 text-xs"
                                         >
-                                          <QrCode className="w-3.5 h-3.5 text-amber-400" />
+                                          <QrCode className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400" />
                                           <span>Stream to Mobile / TV (QR)</span>
                                         </DropdownMenuItem>
                                         <DropdownMenuItem
                                           onClick={() => void handleTriggerFdm(video)}
                                           className="cursor-pointer gap-2 py-2 text-xs"
                                         >
-                                          <ExternalLink className="w-3.5 h-3.5 text-emerald-400" />
+                                          <ExternalLink className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
                                           <span>Send to FDM Downloader</span>
                                         </DropdownMenuItem>
                                         <DropdownMenuItem asChild className="cursor-pointer gap-2 py-2 text-xs">
                                           <a
                                             href={`/dl/${encodeURIComponent(String(video.chat_id))}/${video.message_id}/${encodeURIComponent(video.filename)}`}
                                             download={video.filename}
+                                            onClick={(e) => void handleDirectDownload(e, video)}
                                             className="flex items-center gap-2 w-full text-foreground"
                                           >
-                                            <Download className="w-3.5 h-3.5 text-sky-400" />
+                                            <Download className="w-3.5 h-3.5 text-sky-600 dark:text-sky-400" />
                                             <span>Direct File Download</span>
                                           </a>
                                         </DropdownMenuItem>
@@ -3278,7 +3641,7 @@ export const CinemaView: React.FC = () => {
                 last_chunk_index: item.last_chunk_index,
                 last_byte_offset: item.last_byte_offset,
               };
-              const playerPref = localStorage.getItem('tg_player_pref') || 'vlc';
+              const playerPref = readStorage('tg_player_pref', 'vlc');
               if (playerPref === 'vlc') {
                 void handlePlayInVlc(videoObj);
               } else {
@@ -3286,22 +3649,8 @@ export const CinemaView: React.FC = () => {
               }
             }}
             onRemove={handleRemoveContinueWatching}
-            onClose={() => {
-              setContinueWatchingOpen(false);
-              localStorage.setItem('cinema_resume_dock_open', 'false');
-            }}
+            onClose={handleCloseContinueWatching}
           />
-        ) : hasContinueWatching ? (
-          <div className="shrink-0 flex items-center h-full">
-            <button
-              onClick={handleOpenContinueWatching}
-              className="h-28 w-5 sm:w-6 flex flex-col items-center justify-center rounded-l-xl border border-r-0 border-border/70 bg-card/90 hover:bg-card hover:border-amber-500/50 text-muted-foreground hover:text-foreground shadow-md transition-all cursor-pointer group z-20"
-              title={`Open Continue Watching (${continueWatching.length})`}
-              aria-label="Open Continue Watching"
-            >
-              <ChevronLeft className="w-4 h-4 text-amber-400 group-hover:scale-110 transition-transform" />
-            </button>
-          </div>
         ) : null}
       </div>
 
@@ -3333,6 +3682,92 @@ export const CinemaView: React.FC = () => {
         open={Boolean(qrModalVideo)}
         onOpenChange={(open) => !open && setQrModalVideo(null)}
       />
+
+      <Dialog open={trackModalOpen} onOpenChange={setTrackModalOpen}>
+        <DialogContent className="sm:max-w-md">
+          <DialogHeader>
+            <DialogTitle className="flex items-center gap-2 text-base">
+              <Bell className="w-4 h-4 text-primary" />
+              <span>Track Upcoming Episodes</span>
+            </DialogTitle>
+          </DialogHeader>
+          <form onSubmit={handleSaveTrackModal} className="space-y-3">
+            <div className="space-y-1">
+              <label htmlFor="cinema-track-title" className="text-xs font-medium text-muted-foreground">Show Title</label>
+              <Input
+                id="cinema-track-title"
+                value={trackTitle}
+                onChange={(e) => setTrackTitle(e.target.value)}
+                placeholder="e.g. Heart Beat"
+                className="h-8 text-xs"
+              />
+            </div>
+            <div className="grid grid-cols-2 gap-3">
+              <div className="space-y-1">
+                <label htmlFor="cinema-track-season" className="text-xs font-medium text-muted-foreground">Last Seen Season</label>
+                <Input
+                  id="cinema-track-season"
+                  type="number"
+                  min={0}
+                  value={trackSeason}
+                  onChange={(e) => setTrackSeason(Number(e.target.value) || 0)}
+                  className="h-8 text-xs"
+                />
+              </div>
+              <div className="space-y-1">
+                <label htmlFor="cinema-track-ep" className="text-xs font-medium text-muted-foreground">Last Seen Episode</label>
+                <Input
+                  id="cinema-track-ep"
+                  type="number"
+                  min={0}
+                  value={trackEpisode}
+                  onChange={(e) => setTrackEpisode(Number(e.target.value) || 0)}
+                  className="h-8 text-xs"
+                />
+              </div>
+            </div>
+            <div className="space-y-1">
+              <label htmlFor="cinema-track-quality" className="text-xs font-medium text-muted-foreground">Quality Preference</label>
+              <select
+                id="cinema-track-quality"
+                value={trackPrefQuality}
+                onChange={(e) => setTrackPrefQuality(Number(e.target.value))}
+                className="w-full h-8 rounded-md border border-input bg-background text-foreground px-2.5 text-xs focus:outline-none focus:ring-1 focus:ring-primary cursor-pointer"
+              >
+                <option value={0} className="bg-card text-foreground">Auto Best (4K &gt; 1080p &gt; 720p, Upgrade on better release)</option>
+                <option value={1080} className="bg-card text-foreground">1080p Target (upgrade up to 1080p)</option>
+                <option value={720} className="bg-card text-foreground">720p Target</option>
+              </select>
+            </div>
+            <div className="space-y-2 pt-1 text-xs">
+              <label htmlFor="cinema-track-notify" className="flex items-center gap-2 cursor-pointer">
+                <Checkbox id="cinema-track-notify" checked={trackAutoNotify} onCheckedChange={(v) => setTrackAutoNotify(Boolean(v))} />
+                <span>Notify me &amp; show in Upcoming Watchlist</span>
+              </label>
+              <label htmlFor="cinema-track-save" className="flex items-center gap-2 cursor-pointer">
+                <Checkbox id="cinema-track-save" checked={trackAutoSaveMe} onCheckedChange={(v) => setTrackAutoSaveMe(Boolean(v))} />
+                <span>Auto-forward best release to Saved Messages</span>
+              </label>
+              <label htmlFor="cinema-track-dl" className="flex items-center gap-2 cursor-pointer">
+                <Checkbox id="cinema-track-dl" checked={trackAutoDownload} onCheckedChange={(v) => setTrackAutoDownload(Boolean(v))} />
+                <span>Auto-download best release via FDM / Download Manager</span>
+              </label>
+              <label htmlFor="cinema-track-chat" className="flex items-center gap-2 cursor-pointer text-muted-foreground">
+                <Checkbox id="cinema-track-chat" checked={trackCurrentChatOnly} onCheckedChange={(v) => setTrackCurrentChatOnly(Boolean(v))} />
+                <span>Only watch this chat ({selectedChat.name}) instead of all chats</span>
+              </label>
+            </div>
+            <DialogFooter className="pt-2">
+              <Button type="button" variant="outline" size="sm" onClick={() => setTrackModalOpen(false)} className="cursor-pointer">
+                Cancel
+              </Button>
+              <Button type="submit" size="sm" disabled={trackSaving} className="cursor-pointer">
+                {trackSaving ? 'Scanning...' : 'Track & Scan Now'}
+              </Button>
+            </DialogFooter>
+          </form>
+        </DialogContent>
+      </Dialog>
     </div>
   );
 };

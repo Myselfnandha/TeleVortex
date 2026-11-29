@@ -6,7 +6,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db.session import get_db
 from app.auth_v3.models import Principal, DeviceInfo, ApproveDeviceRequest
-from app.auth_v3.session_service import get_current_principal
+from app.auth_v3.session_service import get_current_principal, require_verified_device
 from app.auth_v3.device_service import DeviceService
 
 logger = logging.getLogger("devices_v3_router")
@@ -76,7 +76,7 @@ async def approve_device(
 @router.post("/{device_id}/revoke")
 async def revoke_device(
     device_id: str,
-    principal: Principal = Depends(get_current_principal),
+    principal: Principal = Depends(require_verified_device),
     db: AsyncSession = Depends(get_db)
 ):
     try:

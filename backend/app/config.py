@@ -1,8 +1,15 @@
 import os
 import sys
+import sqlite3
+import tempfile
+import threading
+import logging
 from pathlib import Path
-from typing import Dict, Any, List
+from typing import Any, Dict, List, Optional
 from dotenv import load_dotenv
+
+logger = logging.getLogger("config")
+_ENV_FILE_LOCK = threading.Lock()
 
 # Base paths
 APP_DIR = Path(__file__).resolve().parent
@@ -45,9 +52,10 @@ except Exception:
 DATA_DIR.mkdir(parents=True, exist_ok=True)
 DOWNLOADS_DIR.mkdir(parents=True, exist_ok=True)
 
-# Point system temporary file directory to local workspace NVMe storage (prevents /tmp 7.5GB RAM exhaustion)
+# Point system temporary file directory to local workspace NVMe storage outside tests (prevents /tmp 7.5GB RAM exhaustion)
 import tempfile
-tempfile.tempdir = str(TEMP_UPLOAD_DIR)
+if not os.getenv("TG_TEST_MODE") and "pytest" not in sys.modules:
+    tempfile.tempdir = str(TEMP_UPLOAD_DIR)
 
 # Database
 DB_PATH = DATA_DIR / "history.db"
@@ -83,14 +91,14 @@ SESSION_STRING = os.getenv("TG_SESSION_STRING", "").strip()
 SESSION_NAME_2 = (os.getenv("TG_SESSION_NAME_2", "").strip()) or "tg_suite_secondary_session"
 SESSION_FILE_PATH_2 = SESSION_DIR / SESSION_NAME_2
 SESSION_STRING_2 = os.getenv("TG_SESSION_STRING_2", "").strip()
-ENABLE_MULTI_ACCOUNT_TURBO = os.getenv("ENABLE_MULTI_ACCOUNT_TURBO", "true").lower() in ("1", "true", "yes")
+ENABLE_MULTI_ACCOUNT_TURBO = os.getenv("ENABLE_MULTI_ACCOUNT_TURBO", "true").lower() in ("1", "true", "yes", "on")
 
-# TG Power Suite v3.0 Feature Flags (default false for 100% v2.0.0 backward compatibility)
+# TG Power Suite v3.0 Feature Flags (default false for 100% v2.0.0 backward compatibility; Adaptive Multi-Turbo defaults true)
 MULTI_TENANT_ENABLED = os.getenv("MULTI_TENANT_ENABLED", "false").lower() in ("1", "true", "yes")
 SESSION_VAULT_ENABLED = os.getenv("SESSION_VAULT_ENABLED", "false").lower() in ("1", "true", "yes")
 DEVICE_VERIFICATION_REQUIRED = os.getenv("DEVICE_VERIFICATION_REQUIRED", "false").lower() in ("1", "true", "yes")
 MULTI_TENANT_STREAMING_ENABLED = os.getenv("MULTI_TENANT_STREAMING_ENABLED", "false").lower() in ("1", "true", "yes")
-ADAPTIVE_MULTI_TURBO_ENABLED = os.getenv("ADAPTIVE_MULTI_TURBO_ENABLED", "false").lower() in ("1", "true", "yes")
+ADAPTIVE_MULTI_TURBO_ENABLED = os.getenv("ADAPTIVE_MULTI_TURBO_ENABLED", "true").lower() in ("1", "true", "yes", "on")
 RUST_MULTI_TENANT_ENABLED = os.getenv("RUST_MULTI_TENANT_ENABLED", "false").lower() in ("1", "true", "yes")
 ENABLE_LEGACY_LOOPBACK = os.getenv("ENABLE_LEGACY_LOOPBACK", "true").lower() in ("1", "true", "yes")
 
@@ -135,16 +143,42 @@ def get_env_dict() -> Dict[str, str]:
     return config
 
 
+def _atomic_write_lines(target: Path, lines: List[str]) -> None:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{target.name}.tmp.", dir=str(target.parent))
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.writelines(lines)
+        try:
+            os.chmod(tmp_path, 0o600)
+        except Exception:
+            pass
+        os.replace(tmp_path, target)
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
 def save_env_dict(updates: Dict[str, Any]) -> None:
-    """Updates key-value pairs in the .env files and reloads environment."""
+    """Updates key-value pairs atomically in the .env files after validating keys/values against injection."""
+    import re
     if not updates:
         return
 
-    # Security: never persist raw session strings to plaintext .env files
-    filtered_updates = {
-        k: v for k, v in updates.items()
-        if "SESSION_STRING" not in k.upper()
-    }
+    # Security: validate env keys, strip newlines/NULs, and never persist session strings
+    filtered_updates: Dict[str, str] = {}
+    for raw_k, raw_v in updates.items():
+        k_str = str(raw_k).strip()
+        if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", k_str):
+            raise ValueError(f"Invalid environment variable key: {k_str!r}")
+        if "SESSION_STRING" in k_str.upper():
+            continue
+        v_str = str(raw_v if raw_v is not None else "")
+        if "\n" in v_str or "\r" in v_str or "\x00" in v_str:
+            raise ValueError(f"Newlines or null bytes are not allowed in env value for '{k_str}'")
+        filtered_updates[k_str] = v_str
+
     if not filtered_updates:
         return
 
@@ -153,68 +187,151 @@ def save_env_dict(updates: Dict[str, Any]) -> None:
     if etc_env.exists() and os.access(etc_env, os.W_OK):
         targets.append(etc_env)
 
-    for target in targets:
-        if not target.exists() and target != BACKEND_DIR / ".env":
-            continue
-        try:
-            existing_lines: List[str] = []
-            if target.exists():
-                with open(target, "r", encoding="utf-8", errors="replace") as f:
-                    existing_lines = f.readlines()
+    with _ENV_FILE_LOCK:
+        for target in targets:
+            if not target.exists() and target != BACKEND_DIR / ".env":
+                continue
+            try:
+                existing_lines: List[str] = []
+                if target.exists():
+                    with open(target, "r", encoding="utf-8", errors="replace") as f:
+                        existing_lines = f.readlines()
 
-            keys_written = set()
-            new_lines = []
+                keys_written = set()
+                new_lines = []
 
-            for line in existing_lines:
-                stripped = line.strip()
-                if stripped and not stripped.startswith("#") and "=" in stripped:
-                    key = stripped.split("=", 1)[0].strip()
-                    if key in filtered_updates:
-                        new_lines.append(f"{key}={filtered_updates[key]}\n")
-                        keys_written.add(key)
-                        continue
-                new_lines.append(line)
+                for line in existing_lines:
+                    stripped = line.strip()
+                    if stripped and not stripped.startswith("#") and "=" in stripped:
+                        key = stripped.split("=", 1)[0].strip()
+                        if key in filtered_updates:
+                            new_lines.append(f"{key}={filtered_updates[key]}\n")
+                            keys_written.add(key)
+                            continue
+                    new_lines.append(line)
 
-            for k, v in filtered_updates.items():
-                if k not in keys_written:
-                    new_lines.append(f"{k}={v}\n")
+                for k, v in filtered_updates.items():
+                    if k not in keys_written:
+                        new_lines.append(f"{k}={v}\n")
 
-            with open(target, "w", encoding="utf-8") as f:
-                f.writelines(new_lines)
-            
-            load_dotenv(target, override=True)
-        except Exception:
-            pass
+                _atomic_write_lines(target, new_lines)
+                load_dotenv(target, override=True)
+            except Exception as e:
+                logger.warning(f"Failed updating env file {target}: {e}")
 
 
 def set_multi_account_turbo(enabled: bool) -> None:
-    """Updates ENABLE_MULTI_ACCOUNT_TURBO in runtime environment and .env file."""
+    """Updates ENABLE_MULTI_ACCOUNT_TURBO in runtime environment, .env, and SQLite DB."""
     global ENABLE_MULTI_ACCOUNT_TURBO
-    ENABLE_MULTI_ACCOUNT_TURBO = enabled
-    os.environ["ENABLE_MULTI_ACCOUNT_TURBO"] = "true" if enabled else "false"
-    save_env_dict({"ENABLE_MULTI_ACCOUNT_TURBO": "true" if enabled else "false"})
+    ENABLE_MULTI_ACCOUNT_TURBO = bool(enabled)
+    val_str = "true" if ENABLE_MULTI_ACCOUNT_TURBO else "false"
+    os.environ["ENABLE_MULTI_ACCOUNT_TURBO"] = val_str
+    save_env_dict({"ENABLE_MULTI_ACCOUNT_TURBO": val_str})
+    try:
+        from app.services.app_settings_store import set_setting
+        set_setting("ENABLE_MULTI_ACCOUNT_TURBO", ENABLE_MULTI_ACCOUNT_TURBO)
+    except Exception as e:
+        logger.warning(f"Failed to persist ENABLE_MULTI_ACCOUNT_TURBO in DB: {e}")
+
+
+def get_multi_account_turbo() -> bool:
+    """Returns current ENABLE_MULTI_ACCOUNT_TURBO boolean dynamically."""
+    return bool(ENABLE_MULTI_ACCOUNT_TURBO)
 
 
 AUTO_SAVE_STREAM = os.getenv("TG_AUTO_SAVE_STREAM", "false").lower() in ("1", "true", "yes")
 DEFAULT_SUBTITLE_LANG = os.getenv("DEFAULT_SUBTITLE_LANG", "eng,tam,hin").strip()
 
 
+def _purge_keys_from_env_files(keys_to_purge: set[str]) -> None:
+    """Removes sensitive keys (such as legacy plaintext session strings) from .env files."""
+    if not keys_to_purge:
+        return
+
+    upper_purge = {k.upper() for k in keys_to_purge}
+    targets = [ROOT_DIR / ".env", BACKEND_DIR / ".env"]
+    etc_env = Path("/etc/secrets/.env")
+    if etc_env.exists() and os.access(etc_env, os.W_OK):
+        targets.append(etc_env)
+
+    with _ENV_FILE_LOCK:
+        for target in targets:
+            if not target.exists():
+                continue
+            try:
+                with open(target, "r", encoding="utf-8", errors="replace") as f:
+                    existing_lines = f.readlines()
+
+                new_lines = []
+                removed = False
+                for line in existing_lines:
+                    stripped = line.strip()
+                    if stripped and not stripped.startswith("#") and "=" in stripped:
+                        key = stripped.split("=", 1)[0].strip()
+                        if key.upper() in upper_purge:
+                            removed = True
+                            continue
+                    new_lines.append(line)
+
+                if removed:
+                    _atomic_write_lines(target, new_lines)
+            except Exception as e:
+                logger.warning(f"Failed purging env keys in {target}: {e}")
+
+
+def _sqlite_session_has_auth_key(session_path: Path) -> bool:
+    """Returns True if an existing SQLite .session file contains a stored auth_key."""
+    target = session_path.with_suffix(".session") if not str(session_path).endswith(".session") else session_path
+    if not target.exists() or target.stat().st_size == 0:
+        return False
+    sess = None
+    try:
+        from telethon.sessions import SQLiteSession
+        base = target.with_suffix("")
+        sess = SQLiteSession(str(base))
+        return bool(getattr(sess, "auth_key", None))
+    except Exception:
+        return False
+    finally:
+        if sess is not None:
+            try:
+                sess.close()
+            except Exception:
+                pass
+
+
 def update_session_string_in_env(session_string: str, persist: bool = True) -> None:
-    """Updates in-memory session string and auto-persists to .env file."""
+    """Updates in-memory session string and persists securely to SQLite .session file."""
     global SESSION_STRING
     SESSION_STRING = session_string
     os.environ["TG_SESSION_STRING"] = session_string
-    if persist and session_string:
-        save_env_dict({"TG_SESSION_STRING": session_string})
+    if persist:
+        if session_string:
+            try:
+                from app.services.app_settings_store import save_session_string_to_sqlite
+                save_session_string_to_sqlite(session_string, SESSION_FILE_PATH)
+            except Exception as e:
+                logger.warning(f"Failed to persist primary session to SQLite: {e}")
+        else:
+            os.environ.pop("SESSION_STRING", None)
+        _purge_keys_from_env_files({"TG_SESSION_STRING", "SESSION_STRING"})
 
 
 def update_secondary_session_string_in_env(session_string: str, persist: bool = True) -> None:
-    """Updates in-memory secondary session string and auto-persists to .env file."""
+    """Updates in-memory secondary session string and persists securely to SQLite .session file."""
     global SESSION_STRING_2
     SESSION_STRING_2 = session_string
     os.environ["TG_SESSION_STRING_2"] = session_string
-    if persist and session_string:
-        save_env_dict({"TG_SESSION_STRING_2": session_string})
+    if persist:
+        if session_string:
+            try:
+                from app.services.app_settings_store import save_session_string_to_sqlite
+                save_session_string_to_sqlite(session_string, SESSION_FILE_PATH_2)
+            except Exception as e:
+                logger.warning(f"Failed to persist secondary session to SQLite: {e}")
+        else:
+            os.environ.pop("SESSION_STRING_2", None)
+        _purge_keys_from_env_files({"TG_SESSION_STRING_2", "SESSION_STRING_2"})
 
 
 def migrate_and_purge_env_sessions() -> None:
@@ -223,7 +340,7 @@ def migrate_and_purge_env_sessions() -> None:
     (with 0600 file permissions and 0700 directory permissions), then purges plaintext
     session credentials from .env.
     """
-    from telethon.sessions import StringSession, SQLiteSession
+    from app.services.app_settings_store import save_session_string_to_sqlite
 
     SESSION_DIR.mkdir(parents=True, exist_ok=True)
     try:
@@ -231,41 +348,13 @@ def migrate_and_purge_env_sessions() -> None:
     except Exception:
         pass
 
-    primary_target = SESSION_FILE_PATH.with_suffix(".session") if not str(SESSION_FILE_PATH).endswith(".session") else SESSION_FILE_PATH
-    if SESSION_STRING:
-        if not primary_target.exists():
-            try:
-                src = StringSession(SESSION_STRING)
-                if src.auth_key:
-                    dst = SQLiteSession(str(SESSION_FILE_PATH))
-                    dst.set_dc(src.dc_id, src.server_address, src.port)
-                    dst.auth_key = src.auth_key
-                    dst.save()
-                    dst.close()
-                    try:
-                        os.chmod(primary_target, 0o600)
-                    except Exception:
-                        pass
-            except Exception:
-                pass
+    if SESSION_STRING and not _sqlite_session_has_auth_key(SESSION_FILE_PATH):
+        save_session_string_to_sqlite(SESSION_STRING, SESSION_FILE_PATH)
 
-    sec_target = SESSION_FILE_PATH_2.with_suffix(".session") if not str(SESSION_FILE_PATH_2).endswith(".session") else SESSION_FILE_PATH_2
-    if SESSION_STRING_2:
-        if not sec_target.exists():
-            try:
-                src2 = StringSession(SESSION_STRING_2)
-                if src2.auth_key:
-                    dst2 = SQLiteSession(str(SESSION_FILE_PATH_2))
-                    dst2.set_dc(src2.dc_id, src2.server_address, src2.port)
-                    dst2.auth_key = src2.auth_key
-                    dst2.save()
-                    dst2.close()
-                    try:
-                        os.chmod(sec_target, 0o600)
-                    except Exception:
-                        pass
-            except Exception:
-                pass
+    if SESSION_STRING_2 and not _sqlite_session_has_auth_key(SESSION_FILE_PATH_2):
+        save_session_string_to_sqlite(SESSION_STRING_2, SESSION_FILE_PATH_2)
+
+    _purge_keys_from_env_files({"TG_SESSION_STRING", "SESSION_STRING", "TG_SESSION_STRING_2", "SESSION_STRING_2"})
 
     # Ensure all session files have 0600 permissions
     for sf in SESSION_DIR.glob("*.session"):
@@ -274,18 +363,62 @@ def migrate_and_purge_env_sessions() -> None:
         except Exception:
             pass
 
+def hydrate_config_from_db() -> None:
+    """Hydrates persistent runtime flags from SQLite app_settings or seeds DB from .env defaults."""
+    global ENABLE_MULTI_ACCOUNT_TURBO, STREAMING_RELAY_CHANNEL_ID, AUTO_SAVE_STREAM
+    try:
+        from app.services.app_settings_store import get_setting, set_setting
+
+        db_turbo = get_setting("ENABLE_MULTI_ACCOUNT_TURBO", default=None)
+        if db_turbo is not None:
+            if isinstance(db_turbo, bool):
+                ENABLE_MULTI_ACCOUNT_TURBO = db_turbo
+            else:
+                ENABLE_MULTI_ACCOUNT_TURBO = str(db_turbo).strip().lower() in ("1", "true", "yes", "on")
+            os.environ["ENABLE_MULTI_ACCOUNT_TURBO"] = "true" if ENABLE_MULTI_ACCOUNT_TURBO else "false"
+        else:
+            set_setting("ENABLE_MULTI_ACCOUNT_TURBO", bool(ENABLE_MULTI_ACCOUNT_TURBO))
+
+        db_relay = get_setting("STREAMING_RELAY_CHANNEL_ID", default=None)
+        if db_relay is not None and str(db_relay).strip():
+            try:
+                STREAMING_RELAY_CHANNEL_ID = int(db_relay)
+                os.environ["STREAMING_RELAY_CHANNEL_ID"] = str(STREAMING_RELAY_CHANNEL_ID)
+            except (TypeError, ValueError):
+                pass
+        elif STREAMING_RELAY_CHANNEL_ID:
+            set_setting("STREAMING_RELAY_CHANNEL_ID", int(STREAMING_RELAY_CHANNEL_ID))
+
+        db_auto_save = get_setting("offline_saver_enabled", default=None)
+        if db_auto_save is not None:
+            AUTO_SAVE_STREAM = bool(db_auto_save)
+            os.environ["TG_AUTO_SAVE_STREAM"] = "true" if AUTO_SAVE_STREAM else "false"
+    except Exception as e:
+        logger.warning(f"Config DB hydration notice: {e}")
+
+
 # Auto-execute migration of legacy plaintext session strings
 try:
     migrate_and_purge_env_sessions()
 except Exception:
     pass
 
+try:
+    hydrate_config_from_db()
+except Exception:
+    pass
+
 
 def update_relay_channel_id_in_env(channel_id: int) -> None:
     global STREAMING_RELAY_CHANNEL_ID
-    STREAMING_RELAY_CHANNEL_ID = channel_id
-    os.environ["STREAMING_RELAY_CHANNEL_ID"] = str(channel_id)
-    save_env_dict({"STREAMING_RELAY_CHANNEL_ID": str(channel_id)})
+    STREAMING_RELAY_CHANNEL_ID = int(channel_id)
+    os.environ["STREAMING_RELAY_CHANNEL_ID"] = str(STREAMING_RELAY_CHANNEL_ID)
+    save_env_dict({"STREAMING_RELAY_CHANNEL_ID": str(STREAMING_RELAY_CHANNEL_ID)})
+    try:
+        from app.services.app_settings_store import set_setting
+        set_setting("STREAMING_RELAY_CHANNEL_ID", STREAMING_RELAY_CHANNEL_ID)
+    except Exception as e:
+        logger.warning(f"Failed to persist STREAMING_RELAY_CHANNEL_ID in DB: {e}")
 
 
 
@@ -327,7 +460,6 @@ if _render_url:
 if _render_host:
     _extra_origins.append(f"https://{_render_host}")
     _extra_origins.append(f"http://{_render_host}")
-_extra_origins.append("https://telegram-pcu.onrender.com")
 
 CORS_ORIGINS = list(dict.fromkeys([
     f"http://localhost:{PORT}",

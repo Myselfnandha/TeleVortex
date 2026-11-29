@@ -1,21 +1,29 @@
+import asyncio
 import logging
-from typing import Optional, List, Union
-from fastapi import APIRouter, HTTPException
-from pydantic import BaseModel
-from app.services.sniffer_service import sniffer_service
+from typing import Optional
+from fastapi import APIRouter, Depends, HTTPException
+from pydantic import BaseModel, Field
+from telethon import utils
+from app.auth import verify_admin_auth
+from app.services.sniffer_service import auto_rename, sniffer_service
 
 logger = logging.getLogger("sniffer_route")
 
-router = APIRouter(prefix="/api/sniffer", tags=["sniffer"])
+router = APIRouter(
+    prefix="/api/sniffer",
+    tags=["sniffer"],
+    dependencies=[Depends(verify_admin_auth)],
+)
+
 
 class ChannelRequest(BaseModel):
-    channel: str
-    limit: Optional[int] = 15
+    channel: str = Field(..., min_length=1, max_length=200)
+    limit: Optional[int] = Field(15, ge=1, le=50)
 
 @router.get("/status")
 async def get_sniffer_status():
     """Returns current status of sniffer service, watched channels, and detected managers."""
-    return sniffer_service.get_status()
+    return await asyncio.to_thread(sniffer_service.get_status)
 
 @router.post("/channels/add")
 async def add_watched_channel(req: ChannelRequest):
@@ -68,7 +76,7 @@ async def process_chat_media(req: ChannelRequest):
                 class EventWrapper:
                     def __init__(self, message, chat_entity):
                         self.message = message
-                        self.chat_id = chat_entity.id
+                        self.chat_id = utils.get_peer_id(chat_entity)
                         self.chat = chat_entity
                     async def reply(self, text):
                         try:
@@ -80,16 +88,15 @@ async def process_chat_media(req: ChannelRequest):
                 await sniffer_service._process_incoming_media(wrapper)
                 # Flush group immediately
                 raw_name = m.file.name or f"media_{m.id}.bin"
-                from app.services.sniffer_service import auto_rename
                 fname = auto_rename(raw_name)
                 group_key = sniffer_service._group_key(fname, getattr(m, "grouped_id", None))
-                buf_key = (entity.id, group_key)
+                buf_key = (wrapper.chat_id, group_key)
                 if buf_key in sniffer_service._quality_timers:
                     sniffer_service._quality_timers[buf_key].cancel()
                 await sniffer_service._flush_quality_group(buf_key, force=True)
                 processed += 1
         return {"success": True, "processed": processed}
     except Exception as e:
-        logger.error(f"Error processing chat media: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
+        logger.error(f"Error processing chat media: {e}", exc_info=True)
+        raise HTTPException(status_code=500, detail="Failed to scan chat media.")
 

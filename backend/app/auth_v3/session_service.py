@@ -20,7 +20,12 @@ logger = logging.getLogger("session_service")
 
 SESSION_TTL_HOURS = int(os.getenv("APP_SESSION_TTL_HOURS", "168"))  # 7 days
 COOKIE_NAME = "tg_session"
-IS_PRODUCTION = os.getenv("ENVIRONMENT", "development").lower() in ("production", "prod")
+IS_PRODUCTION = (
+    os.getenv("ENVIRONMENT", "").lower() in ("production", "prod")
+    or os.getenv("APP_ENV", "").lower() in ("production", "prod")
+    or os.getenv("RENDER", "").lower() in ("1", "true", "yes")
+    or os.getenv("DEPLOYMENT_PROFILE", "").lower() in ("production", "render_free")
+)
 
 security_bearer = HTTPBearer(auto_error=False)
 
@@ -68,13 +73,20 @@ class SessionService:
             return None
 
         # Verify device validity if attached
+        is_device_verified = True
         if app_sess.device_id:
             device = await user_repo.get_device(app_sess.device_id, app_sess.user_id)
             if not device or device.revoked_at is not None:
                 # Device was revoked - session is invalid
                 return None
-            # Update device last seen
-            await user_repo.update_device_seen(device.id)
+            is_device_verified = device.verified_at is not None
+            # Debounce device last_seen_at writes (every 5 minutes) to prevent SQLite write-lock contention on every request
+            now = utc_now()
+            last_seen = device.last_seen_at
+            if last_seen is not None and last_seen.tzinfo is None:
+                last_seen = last_seen.replace(tzinfo=timezone.utc)
+            if last_seen is None or (now - last_seen).total_seconds() > 300:
+                await user_repo.update_device_seen(device.id)
 
         user = await user_repo.get_by_id(app_sess.user_id)
         if not user or user.status != "active":
@@ -85,7 +97,8 @@ class SessionService:
             role=user.role,
             display_name=user.display_name,
             device_id=app_sess.device_id,
-            session_id=app_sess.id
+            session_id=app_sess.id,
+            is_device_verified=is_device_verified,
         )
 
     @classmethod
@@ -123,23 +136,31 @@ class SessionService:
         return count
 
     @staticmethod
-    def set_session_cookie(response: Response, raw_token: str, ttl_hours: int = SESSION_TTL_HOURS) -> None:
+    def set_session_cookie(
+        response: Response,
+        raw_token: str,
+        ttl_hours: int = SESSION_TTL_HOURS,
+        secure: Optional[bool] = None,
+    ) -> None:
+        is_secure = IS_PRODUCTION if secure is None else (IS_PRODUCTION or bool(secure))
         response.set_cookie(
             key=COOKIE_NAME,
             value=raw_token,
             max_age=ttl_hours * 3600,
             httponly=True,
-            secure=IS_PRODUCTION,
+            secure=is_secure,
             samesite="lax",
             path="/"
         )
 
     @staticmethod
-    def clear_session_cookie(response: Response) -> None:
+    def clear_session_cookie(response: Response, secure: Optional[bool] = None) -> None:
+        is_secure = IS_PRODUCTION if secure is None else (IS_PRODUCTION or bool(secure))
         response.delete_cookie(
             key=COOKIE_NAME,
             path="/",
             httponly=True,
+            secure=is_secure,
             samesite="lax"
         )
 
@@ -174,6 +195,19 @@ async def get_current_principal(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Authentication required.",
             headers={"WWW-Authenticate": "Bearer"}
+        )
+    return principal
+
+
+async def require_verified_device(
+    principal: Principal = Depends(get_current_principal)
+) -> Principal:
+    """Enforces trusted device verification when DEVICE_VERIFICATION_REQUIRED is enabled."""
+    import app.config as cfg
+    if cfg.DEVICE_VERIFICATION_REQUIRED and not principal.is_device_verified:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Pending device verification: approve this device from a trusted device before accessing Telegram or media.",
         )
     return principal
 

@@ -1,10 +1,13 @@
 import React, { useCallback, useDeferredValue, useEffect, useMemo, useState } from 'react';
 import { useApp } from '@/context/AppContext';
 import type { CinemaVideo, SnifferFeedItem } from '@/types';
-import { api } from '@/services/api';
+import { api, toContextualError } from '@/services/api';
+import { ErrorStateBanner, type ContextualErrorInfo } from '@/components/ErrorStateBanner';
 import { socketService } from '@/services/socket';
 import { cleanFileName, formatBytes, getFileCategory } from '@/lib/formatters';
+import { safeCopyToClipboard, readStorage, writeStorage } from '@/lib/clipboard';
 import { ChatPickerModal } from '@/components/ChatPickerModal';
+import { SeriesWatchlistPanel } from '@/components/SeriesWatchlistPanel';
 import { VideoPlayerModal } from '@/components/VideoPlayerModal';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
@@ -32,6 +35,9 @@ export const SnifferView: React.FC<{ isDocked?: boolean }> = ({ isDocked = false
   const [feed, setFeed] = useState<SnifferFeedItem[]>([]);
   const [detectedManagers, setDetectedManagers] = useState<Record<string, string>>({});
   const [loading, setLoading] = useState(false);
+  const [feedError, setFeedError] = useState<string | null>(null);
+  const [statusError, setStatusError] = useState<ContextualErrorInfo | null>(null);
+  const [confirmClearFeed, setConfirmClearFeed] = useState(false);
   const [isChatPickerOpen, setChatPickerOpen] = useState(false);
   const [manualChannelInput, setManualChannelInput] = useState('');
   const [search, setSearch] = useState('');
@@ -42,7 +48,7 @@ export const SnifferView: React.FC<{ isDocked?: boolean }> = ({ isDocked = false
 
   const isItemCleared = (item: SnifferFeedItem) => {
     try {
-      const clearedAtStr = localStorage.getItem('tg_sniffer_cleared_at');
+      const clearedAtStr = readStorage('tg_sniffer_cleared_at', '');
       if (!clearedAtStr) return false;
       const clearedTime = new Date(clearedAtStr).getTime();
       if (!clearedTime || isNaN(clearedTime)) return false;
@@ -60,32 +66,38 @@ export const SnifferView: React.FC<{ isDocked?: boolean }> = ({ isDocked = false
     }
   };
 
-  const loadStatus = async () => {
+  const loadStatus = useCallback(async () => {
     try {
       const status = await api.getSnifferStatus();
       setActiveChannels(status.active_channels || []);
       setDetectedManagers(status.detected_managers || {});
+      setStatusError(null);
     } catch (e) {
-      console.debug('Failed to load sniffer status:', e);
+      setStatusError(toContextualError(e, 'Sniffer Service Status', 'Failed to load watched channels and downloader managers.'));
     }
-  };
+  }, []);
 
-  const loadFeed = async () => {
+  const loadFeed = useCallback(async () => {
     setLoading(true);
+    setFeedError(null);
     try {
       const items = await api.getSnifferFeed();
       const filtered = (items || []).filter((item: SnifferFeedItem) => !isItemCleared(item));
       setFeed(filtered);
-    } catch (e) {
-      console.debug('Failed to load sniffer feed:', e);
+    } catch (e: any) {
+      setFeedError(e?.message || 'Failed to load sniffer media feed.');
     } finally {
       setLoading(false);
     }
-  };
+  }, []);
 
   useEffect(() => {
-    loadStatus();
-    loadFeed();
+    let active = true;
+    const timer = setTimeout(() => {
+      if (!active) return;
+      void loadStatus();
+      void loadFeed();
+    }, 0);
 
     let lastToast = 0;
     const unsubFeed = socketService.onSnifferFeed((item) => {
@@ -110,9 +122,11 @@ export const SnifferView: React.FC<{ isDocked?: boolean }> = ({ isDocked = false
     });
 
     return () => {
+      active = false;
+      clearTimeout(timer);
       unsubFeed();
     };
-  }, []);
+  }, [addToast, loadFeed, loadStatus]);
 
   const handleAddChannel = async (channelIdOrUsername: string) => {
     if (!channelIdOrUsername.trim()) return;
@@ -155,35 +169,41 @@ export const SnifferView: React.FC<{ isDocked?: boolean }> = ({ isDocked = false
         message: `Sent "${item.filename}" to Free Download Manager!`,
       });
     } catch {
+      const copied = await safeCopyToClipboard(window.location.origin + url);
       addToast({
-        type: 'warning',
-        title: 'Trigger Failed',
-        message: 'Could not trigger local manager. Copied link instead.',
+        type: copied ? 'warning' : 'error',
+        title: copied ? 'Trigger Failed' : 'Dispatch Failed',
+        message: copied
+          ? 'Could not trigger local manager. Copied link instead.'
+          : 'Could not trigger local manager or access clipboard.',
       });
-      navigator.clipboard.writeText(window.location.origin + url);
     }
   };
 
 
-  const handleCopyLink = (item: SnifferFeedItem) => {
+  const handleCopyLink = async (item: SnifferFeedItem) => {
     const url =
       item.download_url ||
       `${window.location.origin}/dl/${item.chat_id}/${item.message_id}/${encodeURIComponent(item.filename)}`;
-    navigator.clipboard.writeText(url);
+    const ok = await safeCopyToClipboard(url);
     addToast({
-      type: 'success',
-      title: 'Link Copied',
-      message: 'Direct media link copied to clipboard.',
+      type: ok ? 'success' : 'error',
+      title: ok ? 'Link Copied' : 'Copy Failed',
+      message: ok ? 'Direct media link copied to clipboard.' : 'Could not access clipboard.',
     });
   };
 
   const handleClearFeed = async () => {
+    setConfirmClearFeed(false);
     try {
-      localStorage.setItem('tg_sniffer_cleared_at', new Date().toISOString());
+      writeStorage('tg_sniffer_cleared_at', new Date().toISOString());
       await api.clearSnifferFeed();
-    } catch {}
-    setFeed([]);
-    addToast({ type: 'info', title: 'Feed Cleared', message: 'Cleared active media feed view.' });
+      setFeed([]);
+      addToast({ type: 'info', title: 'Feed Cleared', message: 'Cleared active media feed view.' });
+    } catch (err) {
+      const ctx = toContextualError(err, 'Clearing media sniffer feed');
+      addToast({ type: 'error', title: ctx.title, message: ctx.message });
+    }
   };
 
   const filteredFeed = feed.filter((item) => {
@@ -241,11 +261,11 @@ export const SnifferView: React.FC<{ isDocked?: boolean }> = ({ isDocked = false
     const cat = getFileCategory(filename);
     switch (cat) {
       case 'video':
-        return <FileVideo className="w-4 h-4 text-sky-400" />;
+        return <FileVideo className="w-4 h-4 text-sky-600 dark:text-sky-400" />;
       case 'audio':
-        return <Music className="w-4 h-4 text-emerald-400" />;
+        return <Music className="w-4 h-4 text-emerald-600 dark:text-emerald-400" />;
       case 'archive':
-        return <FileArchive className="w-4 h-4 text-amber-400" />;
+        return <FileArchive className="w-4 h-4 text-amber-600 dark:text-amber-400" />;
       default:
         return <FileText className="w-4 h-4 text-muted-foreground" />;
     }
@@ -255,21 +275,35 @@ export const SnifferView: React.FC<{ isDocked?: boolean }> = ({ isDocked = false
     return (
       <div className="w-full h-full flex flex-col gap-2 p-1 overflow-hidden">
         <div className="flex items-center gap-1.5 shrink-0">
-          <div className="relative flex-1">
+          <div className="relative flex-1 min-w-0">
             <Search className="w-3.5 h-3.5 absolute left-2.5 top-1/2 -translate-y-1/2 text-muted-foreground" />
             <Input
+              aria-label="Search sniffed feed"
               placeholder="Search feed..."
               value={search}
               onChange={(e) => setSearch(e.target.value)}
               className="pl-7.5 h-7 text-xs bg-muted/30"
             />
           </div>
-          <Button variant="ghost" size="icon" onClick={loadFeed} className="h-7 w-7 shrink-0 cursor-pointer" title="Refresh Feed">
+          <Button variant="ghost" size="icon" onClick={loadFeed} disabled={loading} className="h-7 w-7 shrink-0 cursor-pointer" title="Refresh Feed" aria-label="Refresh feed">
             <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
           </Button>
-          <Button variant="ghost" size="icon" onClick={handleClearFeed} className="h-7 w-7 text-muted-foreground hover:text-destructive shrink-0 cursor-pointer" title="Clear Feed">
-            <Trash2 className="w-3.5 h-3.5" />
-          </Button>
+          {feed.length > 0 && (
+            confirmClearFeed ? (
+              <div className="flex items-center gap-1 shrink-0">
+                <Button size="sm" variant="destructive" onClick={handleClearFeed} className="h-7 px-2 text-[10px] cursor-pointer">
+                  Clear
+                </Button>
+                <Button size="sm" variant="outline" onClick={() => setConfirmClearFeed(false)} className="h-7 px-1.5 text-[10px] cursor-pointer">
+                  Cancel
+                </Button>
+              </div>
+            ) : (
+              <Button variant="ghost" size="icon" onClick={() => setConfirmClearFeed(true)} className="h-7 w-7 text-muted-foreground hover:text-destructive shrink-0 cursor-pointer" title="Clear Feed" aria-label="Clear feed">
+                <Trash2 className="w-3.5 h-3.5" />
+              </Button>
+            )
+          )}
         </div>
 
         <div className="flex items-center gap-1 overflow-x-auto pb-0.5 scrollbar-none shrink-0">
@@ -279,7 +313,7 @@ export const SnifferView: React.FC<{ isDocked?: boolean }> = ({ isDocked = false
             onClick={() => setChatPickerOpen(true)}
             className="h-6 text-[10px] px-2 gap-1 rounded-full shrink-0 cursor-pointer"
           >
-            <Plus className="w-3 h-3 text-emerald-400" />
+            <Plus className="w-3 h-3 text-emerald-600 dark:text-emerald-400" />
             <span>Watch Channel</span>
           </Button>
           {activeChannels.map((ch) => (
@@ -290,7 +324,9 @@ export const SnifferView: React.FC<{ isDocked?: boolean }> = ({ isDocked = false
               <span className="w-1.5 h-1.5 rounded-full bg-emerald-500" />
               <span>{ch}</span>
               <button
+                type="button"
                 onClick={() => handleRemoveChannel(ch)}
+                aria-label={`Stop watching ${ch}`}
                 className="hover:text-destructive text-muted-foreground ml-0.5 cursor-pointer"
               >
                 ×
@@ -300,69 +336,84 @@ export const SnifferView: React.FC<{ isDocked?: boolean }> = ({ isDocked = false
         </div>
 
         <div className="flex-1 min-h-0 overflow-y-auto space-y-1.5 pr-0.5 scrollbar-thin">
-          {filteredFeed.length === 0 ? (
+          <SeriesWatchlistPanel compact onPlayVideo={setPreviewVideo} />
+          {feedError ? (
+            <div className="p-3 rounded-xl border border-destructive/25 bg-destructive/10 text-destructive text-xs flex flex-col gap-2">
+              <span>{feedError}</span>
+              <Button size="sm" variant="outline" onClick={loadFeed} className="h-7 text-xs self-start cursor-pointer">
+                Retry
+              </Button>
+            </div>
+          ) : filteredFeed.length === 0 ? (
             <div className="p-8 text-center text-xs text-muted-foreground">
               {feed.length === 0 ? 'No media sniffed yet. Watching for new uploads.' : 'No items match filter.'}
             </div>
           ) : (
-            filteredFeed.map((item) => (
-              <div
-                key={item.id}
-                className="p-2.5 rounded-xl border border-border/60 bg-card/75 hover:bg-card hover:border-border transition-all space-y-2 shadow-2xs"
-              >
-                <div className="flex items-start gap-2">
-                  <div className="w-7 h-7 rounded-lg bg-emerald-500/10 text-emerald-400 flex items-center justify-center shrink-0 mt-0.5">
-                    {getCategoryIcon(item.filename)}
-                  </div>
-                  <div className="min-w-0 flex-1">
-                    <div className="text-xs font-semibold text-foreground truncate" title={item.filename}>
-                      {cleanFileName(item.filename)}
+            filteredFeed.map((item) => {
+              const isVideo = getFileCategory(item.filename) === 'video';
+              const displayName = cleanFileName(item.filename);
+              return (
+                <div
+                  key={item.id}
+                  className="p-2.5 rounded-xl border border-border/60 bg-card/75 hover:bg-card hover:border-border transition-all space-y-2 shadow-2xs"
+                >
+                  <div className="flex items-start gap-2">
+                    <div className="w-7 h-7 rounded-lg bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 flex items-center justify-center shrink-0 mt-0.5">
+                      {getCategoryIcon(item.filename)}
                     </div>
-                    <div className="flex items-center gap-2 text-[10px] text-muted-foreground mt-0.5">
-                      <span className="font-mono">{item.size_formatted || (item.size ? formatBytes(item.size) : 'File')}</span>
-                      <span className="truncate max-w-[100px]">{item.chat_title || item.chat_id}</span>
+                    <div className="min-w-0 flex-1">
+                      <div className="text-xs font-semibold text-foreground truncate" title={item.filename}>
+                        {displayName}
+                      </div>
+                      <div className="flex items-center gap-2 text-[10px] text-muted-foreground mt-0.5">
+                        <span className="font-mono">{item.size_formatted || (item.size ? formatBytes(item.size) : 'File')}</span>
+                        <span className="truncate max-w-[100px]">{item.chat_title || item.chat_id}</span>
+                      </div>
                     </div>
                   </div>
-                </div>
 
-                <div className="flex items-center gap-1.5 pt-1 border-t border-border/30">
-                  <Button
-                    size="sm"
-                    variant="default"
-                    onClick={() =>
-                      setPreviewVideo({
-                        chat_id: item.chat_id,
-                        message_id: item.message_id,
-                        filename: item.filename,
-                        size: item.size || 0,
-                      })
-                    }
-                    className="flex-1 h-6.5 text-[11px] gap-1 cursor-pointer bg-primary hover:bg-primary/90"
-                  >
-                    <Play className="w-3 h-3 fill-current" />
-                    <span>Play</span>
-                  </Button>
-                  <Button
-                    size="sm"
-                    variant="secondary"
-                    onClick={() => handleTriggerFdm(item)}
-                    className="flex-1 h-6.5 text-[11px] gap-1 cursor-pointer border border-border/60"
-                  >
-                    <Download className="w-3 h-3 text-sky-400" />
-                    <span>FDM</span>
-                  </Button>
-                  <Button
-                    size="icon"
-                    variant="ghost"
-                    onClick={() => handleCopyLink(item)}
-                    className="h-6.5 w-6.5 shrink-0 cursor-pointer"
-                    title="Copy URL"
-                  >
-                    <Copy className="w-3 h-3" />
-                  </Button>
+                  <div className="flex flex-wrap items-center gap-1.5 pt-1 border-t border-border/30">
+                    {isVideo && (
+                      <Button
+                        size="sm"
+                        variant="default"
+                        onClick={() =>
+                          setPreviewVideo({
+                            chat_id: item.chat_id,
+                            message_id: item.message_id,
+                            filename: item.filename,
+                            size: item.size || 0,
+                          })
+                        }
+                        className="flex-1 min-w-[70px] h-6.5 text-[11px] gap-1 cursor-pointer bg-primary hover:bg-primary/90"
+                      >
+                        <Play className="w-3 h-3 fill-current" />
+                        <span>Play</span>
+                      </Button>
+                    )}
+                    <Button
+                      size="sm"
+                      variant="secondary"
+                      onClick={() => handleTriggerFdm(item)}
+                      className="flex-1 min-w-[70px] h-6.5 text-[11px] gap-1 cursor-pointer border border-border/60"
+                    >
+                      <Download className="w-3 h-3 text-sky-600 dark:text-sky-400" />
+                      <span>FDM</span>
+                    </Button>
+                    <Button
+                      size="icon"
+                      variant="ghost"
+                      onClick={() => handleCopyLink(item)}
+                      className="h-6.5 w-6.5 shrink-0 cursor-pointer"
+                      title="Copy URL"
+                      aria-label={`Copy link for ${displayName}`}
+                    >
+                      <Copy className="w-3 h-3" />
+                    </Button>
+                  </div>
                 </div>
-              </div>
-            ))
+              );
+            })
           )}
         </div>
 
@@ -389,14 +440,14 @@ export const SnifferView: React.FC<{ isDocked?: boolean }> = ({ isDocked = false
       {/* Top Banner: Status & Channel Management */}
       <div className="p-5 rounded-2xl border border-border/60 bg-card/60 backdrop-blur-md shadow-sm space-y-4">
         <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4">
-          <div className="flex items-center gap-3">
-            <div className="w-10 h-10 rounded-xl bg-emerald-500/10 text-emerald-400 flex items-center justify-center shrink-0 shadow-inner">
+          <div className="flex items-center gap-3 min-w-0">
+            <div className="w-10 h-10 rounded-xl bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 flex items-center justify-center shrink-0 shadow-inner">
               <Radio className="w-5 h-5 animate-pulse" />
             </div>
-            <div>
-              <div className="text-sm font-semibold text-foreground flex items-center gap-2">
-                <span>Channel Sniffer & FDM Proxy Engine</span>
-                <Badge variant="outline" className="bg-emerald-500/10 text-emerald-400 border-emerald-500/20 text-[10px]">
+            <div className="min-w-0">
+              <div className="text-sm font-semibold text-foreground flex items-center gap-2 flex-wrap">
+                <span>Channel Sniffer &amp; FDM Proxy Engine</span>
+                <Badge variant="outline" className="bg-emerald-500/15 text-emerald-700 dark:text-emerald-400 border-emerald-500/30 text-[10px]">
                   Listening
                 </Badge>
               </div>
@@ -406,7 +457,7 @@ export const SnifferView: React.FC<{ isDocked?: boolean }> = ({ isDocked = false
             </div>
           </div>
 
-          <div className="flex items-center gap-2">
+          <div className="flex items-center gap-2 flex-wrap">
             <Button
               variant="default"
               size="sm"
@@ -430,26 +481,34 @@ export const SnifferView: React.FC<{ isDocked?: boolean }> = ({ isDocked = false
         </div>
 
         {/* Monitored Channels Badges */}
+        {statusError && (
+          <ErrorStateBanner
+            compact
+            error={statusError}
+            onRetry={() => void loadStatus()}
+          />
+        )}
         <div className="pt-2 border-t border-border/40 space-y-2">
-          <div className="flex items-center justify-between">
+          <div className="flex flex-wrap items-center justify-between gap-2">
             <span className="text-xs font-medium text-foreground">
               Watched Channels ({activeChannels.length})
             </span>
-            <div className="flex items-center gap-1.5">
+            <div className="flex items-center gap-1.5 w-full sm:w-auto">
               <Input
+                aria-label="Channel username or ID"
                 placeholder="Or type @channel or ID..."
                 value={manualChannelInput}
                 onChange={(e) => setManualChannelInput(e.target.value)}
                 onKeyDown={(e) => {
                   if (e.key === 'Enter') handleAddChannel(manualChannelInput);
                 }}
-                className="h-7 text-xs w-48"
+                className="h-7 text-xs flex-1 sm:w-48"
               />
               <Button
                 size="sm"
                 variant="secondary"
                 onClick={() => handleAddChannel(manualChannelInput)}
-                className="h-7 text-xs px-2.5 cursor-pointer"
+                className="h-7 text-xs px-2.5 cursor-pointer shrink-0"
               >
                 Add
               </Button>
@@ -458,7 +517,7 @@ export const SnifferView: React.FC<{ isDocked?: boolean }> = ({ isDocked = false
 
           {activeChannels.length === 0 ? (
             <div className="text-xs text-muted-foreground/70 italic py-1">
-              No channels monitored yet. Click "+ Pick Channel" above to start listening.
+              No channels monitored yet. Click &quot;+ Pick Channel&quot; above to start listening.
             </div>
           ) : (
             <div className="flex flex-wrap gap-2 pt-1">
@@ -467,23 +526,28 @@ export const SnifferView: React.FC<{ isDocked?: boolean }> = ({ isDocked = false
                 return (
                   <div
                     key={ch}
-                    onClick={() => setSelectedChannelFilter(isFiltered ? null : ch)}
-                    className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border text-xs font-mono transition-all cursor-pointer ${
+                    className={`inline-flex items-center rounded-lg border text-xs font-mono transition-all ${
                       isFiltered
                         ? 'border-primary bg-primary/10 text-primary font-semibold ring-1 ring-primary/40'
                         : 'border-border bg-background text-foreground hover:border-border/80'
                     }`}
-                    title={isFiltered ? 'Click to clear filter' : 'Click to filter feed'}
                   >
-                    <span className="w-1.5 h-1.5 rounded-full bg-emerald-500" />
-                    <span>{ch}</span>
                     <button
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        handleRemoveChannel(ch);
-                      }}
-                      className="text-muted-foreground hover:text-destructive p-0.5 rounded transition-colors cursor-pointer"
+                      type="button"
+                      onClick={() => setSelectedChannelFilter(isFiltered ? null : ch)}
+                      className="inline-flex items-center gap-1.5 px-2.5 py-1 cursor-pointer"
+                      title={isFiltered ? 'Click to clear filter' : 'Click to filter feed'}
+                      aria-pressed={isFiltered}
+                    >
+                      <span className="w-1.5 h-1.5 rounded-full bg-emerald-500" />
+                      <span>{ch}</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleRemoveChannel(ch)}
+                      className="text-muted-foreground hover:text-destructive p-1 pr-1.5 rounded-r-lg transition-colors cursor-pointer"
                       title="Stop watching"
+                      aria-label={`Stop watching ${ch}`}
                     >
                       <X className="w-3 h-3" />
                     </button>
@@ -492,6 +556,7 @@ export const SnifferView: React.FC<{ isDocked?: boolean }> = ({ isDocked = false
               })}
               {selectedChannelFilter && (
                 <button
+                  type="button"
                   onClick={() => setSelectedChannelFilter(null)}
                   className="text-xs text-muted-foreground hover:text-foreground underline cursor-pointer self-center"
                 >
@@ -502,6 +567,9 @@ export const SnifferView: React.FC<{ isDocked?: boolean }> = ({ isDocked = false
           )}
         </div>
       </div>
+
+      {/* Upcoming Series Watcher & Best-Quality Picker */}
+      <SeriesWatchlistPanel onPlayVideo={setPreviewVideo} />
 
       {/* Detected Managers */}
       {Object.keys(detectedManagers).length > 0 && (
@@ -521,26 +589,47 @@ export const SnifferView: React.FC<{ isDocked?: boolean }> = ({ isDocked = false
       {/* Live Dispatched Media Feed */}
       <div className="space-y-4">
         <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3">
-          <div className="flex items-center gap-2">
+          <div className="flex items-center gap-2 flex-wrap">
             <h2 className="text-sm font-semibold text-foreground">Dispatched Media Feed</h2>
             <Badge variant="secondary" className="text-xs h-5 px-2">
               {filteredFeed.length}
             </Badge>
             {feed.length > 0 && (
-              <Button
-                variant="ghost"
-                size="sm"
-                onClick={handleClearFeed}
-                className="h-7 text-xs text-muted-foreground hover:text-foreground cursor-pointer px-2 ml-1"
-              >
-                Clear
-              </Button>
+              confirmClearFeed ? (
+                <div className="flex items-center gap-1.5 ml-1">
+                  <Button
+                    variant="destructive"
+                    size="sm"
+                    onClick={handleClearFeed}
+                    className="h-7 text-xs px-2.5 cursor-pointer"
+                  >
+                    Confirm Clear
+                  </Button>
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    onClick={() => setConfirmClearFeed(false)}
+                    className="h-7 text-xs px-2 cursor-pointer"
+                  >
+                    Cancel
+                  </Button>
+                </div>
+              ) : (
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  onClick={() => setConfirmClearFeed(true)}
+                  className="h-7 text-xs text-muted-foreground hover:text-foreground cursor-pointer px-2 ml-1"
+                >
+                  Clear
+                </Button>
+              )
             )}
           </div>
 
-          <div className="flex items-center gap-2 w-full sm:w-auto">
+          <div className="flex flex-wrap items-center gap-2 w-full sm:w-auto">
             {/* Category Filter Chips */}
-            <div className="flex items-center gap-1 overflow-x-auto">
+            <div className="flex items-center gap-1 flex-wrap">
               {(
                 [
                   { id: 'all', label: 'All' },
@@ -550,6 +639,7 @@ export const SnifferView: React.FC<{ isDocked?: boolean }> = ({ isDocked = false
                 ] as const
               ).map((cat) => (
                 <button
+                  type="button"
                   key={cat.id}
                   onClick={() => setCategoryFilter(cat.id)}
                   className={`text-xs px-2.5 py-1 rounded-md transition-colors cursor-pointer ${
@@ -563,9 +653,10 @@ export const SnifferView: React.FC<{ isDocked?: boolean }> = ({ isDocked = false
               ))}
             </div>
 
-            <div className="relative w-48 sm:w-56 shrink-0">
+            <div className="relative flex-1 min-w-[160px] sm:flex-none sm:w-56">
               <Search className="w-3.5 h-3.5 absolute left-3 top-1/2 -translate-y-1/2 text-muted-foreground" />
               <Input
+                aria-label="Search sniffed media feed"
                 placeholder="Search feed..."
                 value={search}
                 onChange={(e) => setSearch(e.target.value)}
@@ -575,7 +666,14 @@ export const SnifferView: React.FC<{ isDocked?: boolean }> = ({ isDocked = false
           </div>
         </div>
 
-        {filteredFeed.length === 0 ? (
+        {feedError ? (
+          <div className="p-8 text-center rounded-2xl border border-destructive/25 bg-destructive/10 space-y-3">
+            <p className="text-xs text-destructive font-medium">{feedError}</p>
+            <Button size="sm" variant="outline" onClick={loadFeed} className="text-xs cursor-pointer">
+              Retry
+            </Button>
+          </div>
+        ) : filteredFeed.length === 0 ? (
           <div className="p-16 text-center rounded-2xl border border-dashed border-border/80 bg-card/20 flex flex-col items-center justify-center gap-2">
             <div className="w-12 h-12 rounded-full bg-muted flex items-center justify-center text-muted-foreground mb-1">
               <Radio className="w-6 h-6 opacity-40" />
@@ -611,7 +709,7 @@ export const SnifferView: React.FC<{ isDocked?: boolean }> = ({ isDocked = false
                       </div>
 
                       <div className="text-[11px] text-muted-foreground mt-1 flex items-center gap-2 flex-wrap">
-                        <span className="font-semibold text-emerald-400 font-mono">
+                        <span className="font-semibold text-emerald-700 dark:text-emerald-400 font-mono">
                           {item.size_formatted || (item.size ? formatBytes(item.size) : 'File')}
                         </span>
                         <span>•</span>
@@ -627,7 +725,7 @@ export const SnifferView: React.FC<{ isDocked?: boolean }> = ({ isDocked = false
                   </div>
 
                   {/* Enhanced Action Buttons Row */}
-                  <div className="flex items-center gap-2 pt-2 border-t border-border/40">
+                  <div className="flex flex-wrap items-center gap-2 pt-2 border-t border-border/40">
                     {isVideo && (
                       <Button
                         variant="default"
@@ -640,7 +738,7 @@ export const SnifferView: React.FC<{ isDocked?: boolean }> = ({ isDocked = false
                             size: item.size || 0,
                           })
                         }
-                        className="h-8 text-xs flex-1 gap-1.5 cursor-pointer bg-primary text-primary-foreground hover:opacity-90"
+                        className="h-8 text-xs flex-1 min-w-[100px] gap-1.5 cursor-pointer bg-primary text-primary-foreground hover:opacity-90"
                       >
                         <Play className="w-3.5 h-3.5 fill-current" />
                         <span>Stream Video</span>
@@ -650,7 +748,7 @@ export const SnifferView: React.FC<{ isDocked?: boolean }> = ({ isDocked = false
                       variant="secondary"
                       size="sm"
                       onClick={() => handleTriggerFdm(item)}
-                      className="h-8 text-xs flex-1 gap-1 cursor-pointer"
+                      className="h-8 text-xs flex-1 min-w-[90px] gap-1 cursor-pointer"
                     >
                       <Download className="w-3.5 h-3.5" />
                       <span>Send FDM</span>
@@ -661,6 +759,7 @@ export const SnifferView: React.FC<{ isDocked?: boolean }> = ({ isDocked = false
                       onClick={() => handleCopyLink(item)}
                       className="h-8 w-8 text-muted-foreground hover:text-foreground cursor-pointer shrink-0"
                       title="Copy Link"
+                      aria-label={`Copy link for ${displayName}`}
                     >
                       <Copy className="w-3.5 h-3.5" />
                     </Button>

@@ -8,6 +8,7 @@ import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Progress } from '@/components/ui/progress';
 import { Badge } from '@/components/ui/badge';
+import { InlineSelect } from '@/components/ui/inline-select';
 import { Switch } from '@/components/ui/switch';
 import {
   AlertTriangle,
@@ -42,31 +43,91 @@ export const UploaderView: React.FC<{ isDocked?: boolean }> = ({ isDocked = fals
   const fileInputRef = useRef<HTMLInputElement>(null);
   const folderInputRef = useRef<HTMLInputElement>(null);
   const activeXhrsRef = useRef<Map<string, XMLHttpRequest>>(new Map());
+  const uploadQueueRef = useRef<UploadTask[]>(uploadQueue);
+  const blobUrlsRef = useRef<Set<string>>(new Set());
+  const retryTimersRef = useRef<Set<ReturnType<typeof setTimeout>>>(new Set());
+  const mountedRef = useRef(true);
+  const [busyTaskIds, setBusyTaskIds] = useState<Set<string>>(new Set());
 
-  // Listen for clipboard file paste (Ctrl+V)
+  const revokePreviewUrl = (url?: string | null) => {
+    if (!url) return;
+    try {
+      URL.revokeObjectURL(url);
+    } catch (err) {
+      console.debug('Preview URL revoke notice:', err);
+    }
+    blobUrlsRef.current.delete(url);
+  };
+
+  const setTaskBusy = (taskId: string, busy: boolean) => {
+    if (!mountedRef.current) return;
+    setBusyTaskIds((prev) => {
+      const next = new Set(prev);
+      if (busy) next.add(taskId);
+      else next.delete(taskId);
+      return next;
+    });
+  };
+
+  const updateTaskQueue = (taskId: string, patch: Partial<UploadTask>) => {
+    uploadQueueRef.current = uploadQueueRef.current.map((t) =>
+      t.id === taskId ? { ...t, ...patch } : t
+    );
+    if (mountedRef.current) {
+      setUploadQueue((prev) => prev.map((t) => (t.id === taskId ? { ...t, ...patch } : t)));
+    }
+  };
+
+  const processNextUploadRef = useRef<(queue: UploadTask[]) => Promise<void>>(async () => {});
+
+  const scheduleProcessNext = () => {
+    const timer = setTimeout(() => {
+      retryTimersRef.current.delete(timer);
+      if (mountedRef.current) {
+        void processNextUploadRef.current(uploadQueueRef.current);
+      }
+    }, 50);
+    retryTimersRef.current.add(timer);
+  };
+
+  const isHaltedStatus = (status?: string) => status === 'paused' || status === 'cancelled';
+
+  const isTaskHalted = (task: UploadTask) => {
+    const latest = uploadQueueRef.current.find((u) => u.id === task.id);
+    return isHaltedStatus(task.status) || isHaltedStatus(latest?.status);
+  };
+
   useEffect(() => {
-    const handlePaste = (e: ClipboardEvent) => {
-      const items = e.clipboardData?.items;
-      if (!items) return;
-      const files: File[] = [];
-      for (let i = 0; i < items.length; i++) {
-        if (items[i].kind === 'file') {
-          const file = items[i].getAsFile();
-          if (file) files.push(file);
+    uploadQueueRef.current = uploadQueue;
+  }, [uploadQueue]);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    const xhrs = activeXhrsRef.current;
+    const timers = retryTimersRef.current;
+    const blobs = blobUrlsRef.current;
+    return () => {
+      mountedRef.current = false;
+      xhrs.forEach((xhr) => {
+        try {
+          xhr.abort();
+        } catch (err) {
+          console.debug('Upload XHR abort notice:', err);
         }
-      }
-      if (files.length > 0) {
-        handleFilesAdded(files);
-        addToast({
-          type: 'info',
-          title: 'Pasted from Clipboard',
-          message: `Queued ${files.length} file(s) from clipboard.`,
-        });
-      }
+      });
+      xhrs.clear();
+      timers.forEach((timer) => clearTimeout(timer));
+      timers.clear();
+      blobs.forEach((url) => {
+        try {
+          URL.revokeObjectURL(url);
+        } catch (err) {
+          console.debug('Preview blob revoke notice:', err);
+        }
+      });
+      blobs.clear();
     };
-    window.addEventListener('paste', handlePaste);
-    return () => window.removeEventListener('paste', handlePaste);
-  }, [selectedChat, caption, silentSend, sendAsDefault]);
+  }, []);
 
   const handleFilesAdded = (files: FileList | File[]) => {
     const fileArray = Array.from(files);
@@ -81,7 +142,10 @@ export const UploaderView: React.FC<{ isDocked?: boolean }> = ({ isDocked = fals
       if (cat === 'photo' || cat === 'video') {
         try {
           previewUrl = URL.createObjectURL(file);
-        } catch {}
+          blobUrlsRef.current.add(previewUrl);
+        } catch (err) {
+          console.debug('Media preview generation skipped:', err);
+        }
       }
 
       return {
@@ -93,6 +157,7 @@ export const UploaderView: React.FC<{ isDocked?: boolean }> = ({ isDocked = fals
         chatId: selectedChat.id,
         chatName: selectedChat.name,
         caption: caption,
+        silent: silentSend,
         sendAs: sendAsDefault,
         category: cat,
         previewUrl,
@@ -108,6 +173,7 @@ export const UploaderView: React.FC<{ isDocked?: boolean }> = ({ isDocked = fals
       };
     });
 
+    uploadQueueRef.current = [...uploadQueueRef.current, ...newTasks];
     setUploadQueue((prev) => [...prev, ...newTasks]);
     addToast({
       type: 'info',
@@ -115,7 +181,46 @@ export const UploaderView: React.FC<{ isDocked?: boolean }> = ({ isDocked = fals
       message: `Added ${newTasks.length} file(s) to the upload queue.`,
     });
 
-    setTimeout(() => processNextUpload([...uploadQueue, ...newTasks]), 50);
+    scheduleProcessNext();
+  };
+
+  const handleFilesAddedRef = useRef(handleFilesAdded);
+  useEffect(() => {
+    handleFilesAddedRef.current = handleFilesAdded;
+  });
+
+  // Listen for clipboard file paste (Ctrl+V)
+  useEffect(() => {
+    const handlePaste = (e: ClipboardEvent) => {
+      const items = e.clipboardData?.items;
+      if (!items) return;
+      const files: File[] = [];
+      for (let i = 0; i < items.length; i++) {
+        if (items[i].kind === 'file') {
+          const file = items[i].getAsFile();
+          if (file) files.push(file);
+        }
+      }
+      if (files.length > 0) {
+        handleFilesAddedRef.current(files);
+        addToast({
+          type: 'info',
+          title: 'Pasted from Clipboard',
+          message: `Queued ${files.length} file(s) from clipboard.`,
+        });
+      }
+    };
+    window.addEventListener('paste', handlePaste);
+    return () => window.removeEventListener('paste', handlePaste);
+  }, [addToast]);
+
+  const applyXhrAuthHeaders = (xhr: XMLHttpRequest) => {
+    xhr.withCredentials = true;
+    const token = api.getStoredToken();
+    if (token) {
+      xhr.setRequestHeader('Authorization', `Bearer ${token}`);
+      xhr.setRequestHeader('X-API-Key', token);
+    }
   };
 
   const processNextUpload = async (queue: UploadTask[]) => {
@@ -125,20 +230,26 @@ export const UploaderView: React.FC<{ isDocked?: boolean }> = ({ isDocked = fals
 
     if (!nextTask || !nextTask.file) return;
 
-    nextTask.isTransferring = true;
-    nextTask.status = 'streaming';
-    setUploadQueue([...queue]);
-
-    const file = nextTask.file;
-    const totalSize = file.size;
+    updateTaskQueue(nextTask.id, { isTransferring: true, status: 'streaming' });
+    const latestTask = uploadQueueRef.current.find((t) => t.id === nextTask.id) || nextTask;
+    const totalSize = latestTask.file!.size;
     const CHUNK_SIZE = 25 * 1024 * 1024;
 
-    if (totalSize > CHUNK_SIZE) {
-      await uploadInChunks(nextTask, CHUNK_SIZE);
-    } else {
-      await uploadDirect(nextTask);
+    try {
+      if (totalSize > CHUNK_SIZE) {
+        await uploadInChunks(latestTask, CHUNK_SIZE);
+      } else {
+        await uploadDirect(latestTask);
+      }
+    } finally {
+      updateTaskQueue(nextTask.id, { isTransferring: false });
+      scheduleProcessNext();
     }
   };
+
+  useEffect(() => {
+    processNextUploadRef.current = processNextUpload;
+  });
 
   const uploadDirect = async (task: UploadTask) => {
     const formData = new FormData();
@@ -147,7 +258,7 @@ export const UploaderView: React.FC<{ isDocked?: boolean }> = ({ isDocked = fals
     }
     formData.append('chat_id', String(task.chatId));
     if (task.caption) formData.append('caption', task.caption);
-    formData.append('silent', silentSend ? 'true' : 'false');
+    formData.append('silent', (task.silent ?? silentSend) ? 'true' : 'false');
     if (task.sendAs && task.sendAs !== 'auto') formData.append('send_as', task.sendAs);
 
     try {
@@ -159,32 +270,38 @@ export const UploaderView: React.FC<{ isDocked?: boolean }> = ({ isDocked = fals
         let lastLoaded = 0;
 
         xhr.upload.onprogress = (e) => {
-          if (e.lengthComputable) {
+          if (e.lengthComputable && mountedRef.current) {
             const now = performance.now();
             const elapsed = (now - lastTime) / 1000;
-            const pct = Math.min(99.0, (e.loaded / e.total) * 100);
+            const pct = Math.round(Math.min(99.0, (e.loaded / e.total) * 100) * 10) / 10;
 
-            task.progress = Math.round(pct * 10) / 10;
-            task.uploadedBytes = e.loaded;
+            const patch: Partial<UploadTask> = {
+              progress: pct,
+              uploadedBytes: e.loaded,
+            };
 
             if (elapsed >= 0.25) {
               const delta = e.loaded - lastLoaded;
-              task.speed = delta / elapsed;
-              task.eta = task.speed > 0 ? (e.total - e.loaded) / task.speed : 0;
+              const speed = delta / elapsed;
+              patch.speed = speed;
+              patch.eta = speed > 0 ? (e.total - e.loaded) / speed : 0;
               lastTime = now;
               lastLoaded = e.loaded;
             }
-            setUploadQueue((prev) => [...prev]);
+            updateTaskQueue(task.id, patch);
           }
         };
 
         xhr.onload = () => {
           activeXhrsRef.current.delete(task.id);
           if (xhr.status >= 200 && xhr.status < 300) {
-            task.transferredToServer = true;
-            task.status = 'uploading';
-            task.progress = 100;
-            setUploadQueue((prev) => [...prev]);
+            revokePreviewUrl(task.previewUrl);
+            updateTaskQueue(task.id, {
+              transferredToServer: true,
+              status: 'uploading',
+              progress: 100,
+              previewUrl: null,
+            });
             resolve();
           } else {
             reject(new Error(`Server error ${xhr.status}`));
@@ -196,13 +313,21 @@ export const UploaderView: React.FC<{ isDocked?: boolean }> = ({ isDocked = fals
           reject(new Error('Network error during upload'));
         };
 
+        xhr.onabort = () => {
+          activeXhrsRef.current.delete(task.id);
+          reject(new Error('__ABORTED__'));
+        };
+
         xhr.open('POST', '/api/upload', true);
+        applyXhrAuthHeaders(xhr);
         xhr.send(formData);
       });
     } catch (err: any) {
-      task.status = 'failed';
-      task.error = err.message || 'Upload failed';
-      setUploadQueue((prev) => [...prev]);
+      if (err?.message === '__ABORTED__' || isTaskHalted(task)) {
+        updateTaskQueue(task.id, { isTransferring: false });
+        return;
+      }
+      updateTaskQueue(task.id, { status: 'failed', error: err.message || 'Upload failed' });
     }
   };
 
@@ -212,9 +337,7 @@ export const UploaderView: React.FC<{ isDocked?: boolean }> = ({ isDocked = fals
 
     const totalSize = file.size;
     const totalChunks = Math.ceil(totalSize / chunkSize);
-    task.totalParts = totalChunks;
-    let lastTime = performance.now();
-    let lastLoaded = 0;
+    updateTaskQueue(task.id, { totalParts: totalChunks });
 
     // Check server for existing chunks to resume chunk-based upload seamlessly
     let startChunk = task.uploadedChunkIndex || 0;
@@ -222,18 +345,22 @@ export const UploaderView: React.FC<{ isDocked?: boolean }> = ({ isDocked = fals
       const serverStatus = await api.getChunkUploadStatus(task.id, task.filename, chunkSize);
       if (serverStatus && serverStatus.exists && serverStatus.next_chunk_index > startChunk) {
         startChunk = serverStatus.next_chunk_index;
-        task.uploadedChunkIndex = startChunk;
-        task.uploadedBytes = serverStatus.received_bytes;
-        task.progress = Math.min(99.0, Math.round(((startChunk * chunkSize) / totalSize) * 1000) / 10);
-        setUploadQueue((prev) => [...prev]);
+        updateTaskQueue(task.id, {
+          uploadedChunkIndex: startChunk,
+          uploadedBytes: serverStatus.received_bytes,
+          progress: Math.min(99.0, Math.round(((startChunk * chunkSize) / totalSize) * 1000) / 10),
+        });
       }
     } catch (statusErr) {
       console.debug('Could not query chunk status from server:', statusErr);
     }
 
+    let lastTime = performance.now();
+    let lastLoaded = 0;
+
     for (let chunkIdx = startChunk; chunkIdx < totalChunks; chunkIdx++) {
-      if (task.status === 'cancelled' || task.status === 'paused') {
-        task.isTransferring = false;
+      if (!mountedRef.current || isTaskHalted(task)) {
+        updateTaskQueue(task.id, { isTransferring: false });
         return;
       }
 
@@ -256,30 +383,33 @@ export const UploaderView: React.FC<{ isDocked?: boolean }> = ({ isDocked = fals
           activeXhrsRef.current.set(task.id, xhr);
 
           xhr.upload.onprogress = (e) => {
-            if (e.lengthComputable) {
+            if (e.lengthComputable && mountedRef.current) {
               const loaded = start + e.loaded;
               const now = performance.now();
               const elapsed = (now - lastTime) / 1000;
-              const pct = Math.min(99.0, (loaded / totalSize) * 100);
+              const pct = Math.round(Math.min(99.0, (loaded / totalSize) * 100) * 10) / 10;
 
-              task.progress = Math.round(pct * 10) / 10;
-              task.uploadedBytes = loaded;
+              const patch: Partial<UploadTask> = {
+                progress: pct,
+                uploadedBytes: loaded,
+              };
 
               if (elapsed >= 0.25) {
                 const delta = loaded - lastLoaded;
-                task.speed = delta / elapsed;
-                task.eta = task.speed > 0 ? (totalSize - loaded) / task.speed : 0;
+                const speed = delta / elapsed;
+                patch.speed = speed;
+                patch.eta = speed > 0 ? (totalSize - loaded) / speed : 0;
                 lastTime = now;
                 lastLoaded = loaded;
               }
-              setUploadQueue((prev) => [...prev]);
+              updateTaskQueue(task.id, patch);
             }
           };
 
           xhr.onload = () => {
             activeXhrsRef.current.delete(task.id);
             if (xhr.status >= 200 && xhr.status < 300) {
-              task.uploadedChunkIndex = chunkIdx + 1;
+              updateTaskQueue(task.id, { uploadedChunkIndex: chunkIdx + 1 });
               resolve();
             } else {
               reject(new Error(`Chunk ${chunkIdx} failed with code ${xhr.status}`));
@@ -291,13 +421,21 @@ export const UploaderView: React.FC<{ isDocked?: boolean }> = ({ isDocked = fals
             reject(new Error(`Network error on chunk ${chunkIdx}`));
           };
 
+          xhr.onabort = () => {
+            activeXhrsRef.current.delete(task.id);
+            reject(new Error('__ABORTED__'));
+          };
+
           xhr.open('POST', '/api/upload/chunk', true);
+          applyXhrAuthHeaders(xhr);
           xhr.send(formData);
         });
       } catch (err: any) {
-        task.status = 'failed';
-        task.error = err.message;
-        setUploadQueue((prev) => [...prev]);
+        if (err?.message === '__ABORTED__' || isTaskHalted(task)) {
+          updateTaskQueue(task.id, { isTransferring: false });
+          return;
+        }
+        updateTaskQueue(task.id, { status: 'failed', error: err.message });
         return;
       }
     }
@@ -309,80 +447,106 @@ export const UploaderView: React.FC<{ isDocked?: boolean }> = ({ isDocked = fals
         total_size: totalSize,
         chat_id: task.chatId,
         caption: task.caption,
-        silent: silentSend,
+        silent: task.silent ?? silentSend,
         send_as: task.sendAs,
         auto_split: true,
       });
 
-      task.transferredToServer = true;
-      task.status = 'uploading';
-      task.progress = 100;
-      setUploadQueue((prev) => [...prev]);
+      revokePreviewUrl(task.previewUrl);
+      updateTaskQueue(task.id, {
+        transferredToServer: true,
+        status: 'uploading',
+        progress: 100,
+        previewUrl: null,
+      });
     } catch (err: any) {
-      task.status = 'failed';
-      task.error = err.message;
-      setUploadQueue((prev) => [...prev]);
+      updateTaskQueue(task.id, { status: 'failed', error: err.message });
     }
   };
 
   const handlePauseTask = async (taskId: string) => {
-    const xhr = activeXhrsRef.current.get(taskId);
-    if (xhr) {
-      xhr.abort();
-      activeXhrsRef.current.delete(taskId);
-    }
+    if (busyTaskIds.has(taskId)) return;
+    setTaskBusy(taskId, true);
     try {
-      await api.pauseTask(taskId);
-    } catch {}
+      const xhr = activeXhrsRef.current.get(taskId);
+      if (xhr) {
+        xhr.abort();
+        activeXhrsRef.current.delete(taskId);
+      }
+      try {
+        await api.pauseTask(taskId);
+      } catch (err: any) {
+        if (err?.status !== 404) {
+          addToast({
+            type: 'warning',
+            title: 'Pause Sync Warning',
+            message: err?.message || 'Paused locally, but backend task pause synchronization failed.',
+          });
+        }
+      }
 
-    setUploadQueue((prev) =>
-      prev.map((t) => (t.id === taskId ? { ...t, status: 'paused', isTransferring: false } : t))
-    );
-    addToast({
-      type: 'info',
-      title: 'Upload Paused',
-      message: 'Upload transfer paused. You can resume from the last completed chunk anytime.',
-    });
+      updateTaskQueue(taskId, { status: 'paused', isTransferring: false });
+      addToast({
+        type: 'info',
+        title: 'Upload Paused',
+        message: 'Upload transfer paused. You can resume from the last completed chunk anytime.',
+      });
+    } finally {
+      setTaskBusy(taskId, false);
+    }
   };
 
   const handleResumeTask = (task: UploadTask) => {
-    task.status = 'queued';
-    task.error = null;
-    task.isTransferring = false;
-    setUploadQueue([...uploadQueue]);
+    updateTaskQueue(task.id, { status: 'queued', error: null, isTransferring: false });
     addToast({
       type: 'info',
       title: 'Resuming Upload',
       message: `Resuming "${task.filename}" from chunk ${(task.uploadedChunkIndex || 0) + 1}...`,
     });
-    processNextUpload(uploadQueue);
+    scheduleProcessNext();
   };
 
   const handleCancelTask = async (taskId: string) => {
-    const xhr = activeXhrsRef.current.get(taskId);
-    if (xhr) {
-      xhr.abort();
-      activeXhrsRef.current.delete(taskId);
-    }
+    if (busyTaskIds.has(taskId)) return;
+    setTaskBusy(taskId, true);
     try {
-      await api.cancelTask(taskId);
-    } catch {}
+      const xhr = activeXhrsRef.current.get(taskId);
+      if (xhr) {
+        xhr.abort();
+        activeXhrsRef.current.delete(taskId);
+      }
+      const existing = uploadQueueRef.current.find((t) => t.id === taskId);
+      revokePreviewUrl(existing?.previewUrl);
+      try {
+        await api.cancelTask(taskId);
+      } catch (err: any) {
+        if (err?.status !== 404) {
+          addToast({
+            type: 'warning',
+            title: 'Cancel Sync Warning',
+            message: err?.message || 'Cancelled locally, but backend task cancellation failed.',
+          });
+        }
+      }
 
-    setUploadQueue((prev) =>
-      prev.map((t) => (t.id === taskId ? { ...t, status: 'cancelled', isTransferring: false } : t))
-    );
+      updateTaskQueue(taskId, { status: 'cancelled', isTransferring: false, previewUrl: null });
+    } finally {
+      setTaskBusy(taskId, false);
+    }
   };
 
   const handleRetryTask = (task: UploadTask) => {
-    task.status = 'queued';
-    task.error = null;
-    task.transferredToServer = false;
     // Retain task.uploadedChunkIndex so chunk-based resume kicks in
-    setUploadQueue([...uploadQueue]);
-    processNextUpload(uploadQueue);
+    updateTaskQueue(task.id, { status: 'queued', error: null, transferredToServer: false });
+    scheduleProcessNext();
   };
 
   const handleClearCompleted = () => {
+    uploadQueueRef.current
+      .filter((t) => t.status === 'completed' || t.status === 'cancelled')
+      .forEach((t) => revokePreviewUrl(t.previewUrl));
+    const remaining = uploadQueueRef.current.filter((t) => t.status !== 'completed' && t.status !== 'cancelled');
+    uploadQueueRef.current = remaining;
     setUploadQueue((prev) => prev.filter((t) => t.status !== 'completed' && t.status !== 'cancelled'));
   };
 
@@ -403,13 +567,13 @@ export const UploaderView: React.FC<{ isDocked?: boolean }> = ({ isDocked = fals
   const getCategoryIcon = (cat?: string) => {
     switch (cat) {
       case 'video':
-        return <FileVideo className="w-4 h-4 text-sky-400" />;
+        return <FileVideo className="w-4 h-4 text-sky-600 dark:text-sky-400" />;
       case 'audio':
-        return <Music className="w-4 h-4 text-emerald-400" />;
+        return <Music className="w-4 h-4 text-emerald-600 dark:text-emerald-400" />;
       case 'photo':
-        return <ImageIcon className="w-4 h-4 text-violet-400" />;
+        return <ImageIcon className="w-4 h-4 text-violet-600 dark:text-violet-400" />;
       case 'archive':
-        return <FileArchive className="w-4 h-4 text-amber-400" />;
+        return <FileArchive className="w-4 h-4 text-amber-600 dark:text-amber-400" />;
       default:
         return <FileText className="w-4 h-4 text-muted-foreground" />;
     }
@@ -418,23 +582,23 @@ export const UploaderView: React.FC<{ isDocked?: boolean }> = ({ isDocked = fals
   return (
     <div className={`w-full space-y-4 animate-in fade-in duration-300 ${isDocked ? 'p-1 sm:p-2' : 'px-4 sm:px-6 lg:px-8 xl:px-10 py-6'}`}>
       {/* Top Destination & Controls Bar */}
-      <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4 p-4 rounded-2xl border border-border/60 bg-card/60 backdrop-blur-md shadow-sm">
-        <div className="flex items-center gap-3">
+      <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3 p-4 rounded-2xl border border-border/60 bg-card/60 backdrop-blur-md shadow-sm">
+        <div className="flex items-center gap-3 min-w-0">
           <div className="w-10 h-10 rounded-xl bg-primary/10 text-primary flex items-center justify-center shrink-0 shadow-inner">
             <UploadCloud className="w-5 h-5" />
           </div>
-          <div>
+          <div className="min-w-0">
             <div className="text-xs text-muted-foreground">Uploading Destination</div>
-            <div className="text-sm font-semibold text-foreground flex items-center gap-2">
-              <span>{selectedChat.name}</span>
+            <div className="text-sm font-semibold text-foreground flex items-center gap-2 flex-wrap">
+              <span className="truncate">{selectedChat.name}</span>
               {selectedChat.username && (
-                <span className="text-xs font-normal text-muted-foreground">(@{selectedChat.username})</span>
+                <span className="text-xs font-normal text-muted-foreground truncate">(@{selectedChat.username})</span>
               )}
             </div>
           </div>
         </div>
 
-        <div className="flex items-center gap-2 flex-wrap">
+        <div className="flex items-center gap-2 flex-wrap w-full sm:w-auto">
           <Button
             variant="outline"
             size="sm"
@@ -446,20 +610,22 @@ export const UploaderView: React.FC<{ isDocked?: boolean }> = ({ isDocked = fals
           </Button>
 
           {/* Speed Limit Selector */}
-          <div className="flex items-center gap-1.5 px-3 py-1 rounded-lg border border-border bg-background text-xs">
-            <Gauge className="w-3.5 h-3.5 text-muted-foreground" />
+          <div className="flex items-center gap-1.5 px-3 h-9 rounded-lg border border-border bg-background text-xs">
+            <Gauge className="w-3.5 h-3.5 text-muted-foreground shrink-0" />
             <span className="text-muted-foreground">Limit:</span>
-            <select
-              value={speedLimit}
-              onChange={(e) => handleSpeedLimitChange(Number(e.target.value))}
-              className="bg-transparent text-xs font-semibold focus:outline-none cursor-pointer"
-            >
-              <option value={0} className="bg-card text-foreground">Unlimited</option>
-              <option value={2} className="bg-card text-foreground">2 MB/s</option>
-              <option value={5} className="bg-card text-foreground">5 MB/s</option>
-              <option value={10} className="bg-card text-foreground">10 MB/s</option>
-              <option value={25} className="bg-card text-foreground">25 MB/s</option>
-            </select>
+            <InlineSelect
+              ariaLabel="Upload speed limit"
+              value={String(speedLimit)}
+              onValueChange={(val) => handleSpeedLimitChange(Number(val))}
+              triggerClassName="font-semibold"
+              options={[
+                { value: '0', label: 'Unlimited' },
+                { value: '2', label: '2 MB/s' },
+                { value: '5', label: '5 MB/s' },
+                { value: '10', label: '10 MB/s' },
+                { value: '25', label: '25 MB/s' },
+              ]}
+            />
           </div>
         </div>
       </div>
@@ -564,7 +730,7 @@ export const UploaderView: React.FC<{ isDocked?: boolean }> = ({ isDocked = fals
             {/* Send As Selector */}
             <div className="space-y-1.5">
               <label className="text-[11px] text-muted-foreground">Send Format</label>
-              <div className="grid grid-cols-3 gap-1.5">
+              <div className="flex flex-wrap gap-1.5">
                 {(
                   [
                     { id: 'auto', label: 'Auto Detect' },
@@ -576,7 +742,7 @@ export const UploaderView: React.FC<{ isDocked?: boolean }> = ({ isDocked = fals
                     key={opt.id}
                     type="button"
                     onClick={() => setSendAsDefault(opt.id)}
-                    className={`py-1.5 rounded-lg text-xs font-medium border text-center transition-all cursor-pointer ${
+                    className={`flex-1 min-w-fit px-2 py-1.5 whitespace-nowrap rounded-lg text-[11px] sm:text-xs font-medium border text-center transition-all cursor-pointer ${
                       sendAsDefault === opt.id
                         ? 'border-primary bg-primary/10 text-primary font-semibold'
                         : 'border-border bg-accent/20 text-muted-foreground hover:text-foreground'
@@ -592,7 +758,7 @@ export const UploaderView: React.FC<{ isDocked?: boolean }> = ({ isDocked = fals
             <div className="space-y-1.5">
               <label className="text-[11px] text-muted-foreground">Optional Message / Caption</label>
               <Input
-                placeholder="Caption sent with uploaded files..."
+                placeholder="Optional upload caption..."
                 value={caption}
                 onChange={(e) => setCaption(e.target.value)}
                 className="h-8 text-xs"
@@ -674,9 +840,9 @@ export const UploaderView: React.FC<{ isDocked?: boolean }> = ({ isDocked = fals
                         <div className="text-[11px] text-muted-foreground mt-0.5 flex items-center gap-2 flex-wrap">
                           <span className="font-mono font-medium text-foreground/80">{formatBytes(task.fileSize)}</span>
                           <span>•</span>
-                          <span>To: {task.chatName}</span>
+                          <span className="truncate max-w-[160px]" title={task.chatName}>To: {task.chatName}</span>
                           {task.totalParts > 1 && (
-                            <Badge variant="outline" className="text-[10px] h-4 px-1.5 bg-sky-500/10 text-sky-400 border-sky-500/20">
+                            <Badge variant="outline" className="text-[10px] h-4 px-1.5 bg-sky-500/15 text-sky-700 dark:text-sky-400 border-sky-500/30">
                               Part {task.currentPart}/{task.totalParts} (2GB split)
                             </Badge>
                           )}
@@ -684,9 +850,9 @@ export const UploaderView: React.FC<{ isDocked?: boolean }> = ({ isDocked = fals
                       </div>
 
                       {/* Status Badges & Action Buttons */}
-                      <div className="flex items-center gap-1.5 shrink-0">
+                      <div className="flex items-center gap-1.5 shrink-0 flex-wrap justify-end">
                         {isDone && (
-                          <Badge variant="outline" className="bg-emerald-500/10 text-emerald-400 border-emerald-500/20 text-[10px] gap-1">
+                          <Badge variant="outline" className="bg-emerald-500/15 text-emerald-700 dark:text-emerald-400 border-emerald-500/30 text-[10px] gap-1">
                             <CheckCircle2 className="w-3 h-3" />
                             Sent
                           </Badge>
@@ -702,6 +868,7 @@ export const UploaderView: React.FC<{ isDocked?: boolean }> = ({ isDocked = fals
                               onClick={() => handleRetryTask(task)}
                               className="w-7 h-7 text-muted-foreground hover:text-foreground cursor-pointer"
                               title="Resume / Retry from Last Chunk"
+                              aria-label={`Retry ${task.filename}`}
                             >
                               <RotateCcw className="w-3 h-3" />
                             </Button>
@@ -709,15 +876,16 @@ export const UploaderView: React.FC<{ isDocked?: boolean }> = ({ isDocked = fals
                         )}
                         {task.status === 'paused' && (
                           <div className="flex items-center gap-1">
-                            <Badge variant="outline" className="bg-amber-500/10 text-amber-400 border-amber-500/20 text-[10px]">
+                            <Badge variant="outline" className="bg-amber-500/15 text-amber-700 dark:text-amber-400 border-amber-500/30 text-[10px]">
                               Paused {task.uploadedChunkIndex ? `(chunk ${task.uploadedChunkIndex})` : ''}
                             </Badge>
                             <Button
                               variant="ghost"
                               size="icon"
                               onClick={() => handleResumeTask(task)}
-                              className="w-7 h-7 text-amber-400 hover:text-amber-300 hover:bg-amber-500/10 cursor-pointer"
+                              className="w-7 h-7 text-amber-600 dark:text-amber-400 hover:bg-amber-500/10 cursor-pointer"
                               title="Resume Chunk Upload"
+                              aria-label={`Resume ${task.filename}`}
                             >
                               <Play className="w-3.5 h-3.5 fill-current" />
                             </Button>
@@ -725,7 +893,7 @@ export const UploaderView: React.FC<{ isDocked?: boolean }> = ({ isDocked = fals
                         )}
                         {isUploading && (
                           <div className="flex items-center gap-1">
-                            <Badge variant="outline" className="bg-sky-500/10 text-sky-400 border-sky-500/20 text-[10px] animate-pulse">
+                            <Badge variant="outline" className="bg-sky-500/15 text-sky-700 dark:text-sky-400 border-sky-500/30 text-[10px] animate-pulse">
                               {task.status === 'streaming' ? 'Buffering' : 'Uploading'}
                               {task.uploadedChunkIndex ? ` (${task.uploadedChunkIndex}/${task.totalParts || '?'})` : ''}
                             </Badge>
@@ -733,8 +901,10 @@ export const UploaderView: React.FC<{ isDocked?: boolean }> = ({ isDocked = fals
                               variant="ghost"
                               size="icon"
                               onClick={() => handlePauseTask(task.id)}
-                              className="w-7 h-7 text-muted-foreground hover:text-amber-400 cursor-pointer"
+                              disabled={busyTaskIds.has(task.id)}
+                              className="w-7 h-7 text-muted-foreground hover:text-amber-600 dark:hover:text-amber-400 cursor-pointer"
                               title="Pause Upload"
+                              aria-label={`Pause ${task.filename}`}
                             >
                               <Pause className="w-3.5 h-3.5" />
                             </Button>
@@ -745,8 +915,10 @@ export const UploaderView: React.FC<{ isDocked?: boolean }> = ({ isDocked = fals
                           variant="ghost"
                           size="icon"
                           onClick={() => handleCancelTask(task.id)}
+                          disabled={busyTaskIds.has(task.id)}
                           className="w-7 h-7 text-muted-foreground hover:text-destructive cursor-pointer"
                           title="Cancel"
+                          aria-label={`Cancel ${task.filename}`}
                         >
                           <X className="w-3.5 h-3.5" />
                         </Button>

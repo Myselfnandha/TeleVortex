@@ -5,8 +5,8 @@ PartOf=graphical-session.target
 
 [Service]
 Type=simple
-WorkingDirectory=%h/Desktop/TG_TOOL
-ExecStart=%h/Desktop/TG_TOOL/venv/bin/python %h/Desktop/TG_TOOL/scripts/tray_app.py
+WorkingDirectory=__APP_DIR__
+ExecStart=__APP_DIR__/venv/bin/python __APP_DIR__/scripts/tray_app.py
 Restart=always
 RestartSec=3
 Environment=PYTHONUNBUFFERED=1

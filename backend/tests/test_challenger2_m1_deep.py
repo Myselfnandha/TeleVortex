@@ -186,39 +186,38 @@ def test_selection_checkbox_click_strictly_toggles_and_never_plays(browser_conte
 
     page.on("request", on_req)
 
+    # Cards must NOT render standalone square hover checkbox buttons outside Selection Mode
     for i in range(min(count, 3)):
         card = cards.nth(i)
         card.scroll_into_view_if_needed()
         card.hover()
         page.wait_for_timeout(150)
+        assert card.locator("button.backdrop-blur-md").count() == 0, f"Card {i} still renders standalone checkbox button"
 
-        checkbox = card.locator("button.backdrop-blur-md").first
-        assert checkbox.is_visible(), f"Checkbox button on card {i} is not visible"
+    # Verify Selection Mode makes clicking the grid card itself act as a checkbox without playing
+    select_mode_btn = page.locator('button[aria-label="Show checkboxes for grid selection"]')
+    select_mode_btn.click()
+    page.wait_for_timeout(150)
 
-        initial_state = checkbox.get_attribute("aria-pressed") == "true" or "bg-primary" in (checkbox.get_attribute("class") or "")
-        before_plays = len(play_requests)
+    for i in range(min(count, 3)):
+        card = cards.nth(i)
+        card.scroll_into_view_if_needed()
+        assert card.get_attribute("role") == "checkbox"
+        assert card.get_attribute("aria-checked") == "false"
 
-        box = checkbox.bounding_box()
-        assert box is not None, f"Checkbox bounding box is None on card {i}"
-        page.mouse.click(box["x"] + box["width"] / 2, box["y"] + box["height"] / 2)
-        page.wait_for_timeout(250)
+        before_mode_plays = len(play_requests)
+        card.click()
+        page.wait_for_timeout(200)
+        assert card.get_attribute("aria-checked") == "true"
+        assert len(play_requests) == before_mode_plays
+        assert page.locator('[role="dialog"]').count() == 0
 
-        after_state = checkbox.get_attribute("aria-pressed") == "true" or "bg-primary" in (checkbox.get_attribute("class") or "")
-        assert after_state != initial_state, f"Card {i} checkbox failed to toggle selection state on first click"
-        assert len(play_requests) == before_plays, f"Card {i} checkbox click triggered playback request: {play_requests[before_plays:]}"
+        card.click()
+        page.wait_for_timeout(200)
+        assert card.get_attribute("aria-checked") == "false"
+        assert len(play_requests) == before_mode_plays
 
-        modal_count = page.locator('[role="dialog"]').count()
-        assert modal_count == 0, f"Card {i} checkbox click triggered video modal popup"
-
-        box_recomputed = checkbox.bounding_box()
-        assert box_recomputed is not None, f"Checkbox bounding box recomputation is None on card {i}"
-        page.mouse.click(box_recomputed["x"] + box_recomputed["width"] / 2, box_recomputed["y"] + box_recomputed["height"] / 2)
-        page.wait_for_timeout(250)
-
-        reverted_state = checkbox.get_attribute("aria-pressed") == "true" or "bg-primary" in (checkbox.get_attribute("class") or "")
-        assert reverted_state == initial_state, f"Card {i} checkbox failed to untoggle on second click"
-        assert len(play_requests) == before_plays, f"Card {i} checkbox second click triggered playback request: {play_requests[before_plays:]}"
-
+    page.locator('button[aria-label="Hide grid selection checkboxes"]').click()
     page.close()
 
 def test_absence_of_hd_across_frontend_source_and_dom(browser_context):
@@ -259,3 +258,104 @@ def test_absence_of_hd_across_frontend_source_and_dom(browser_context):
     types_code = (FRONTEND_DIR / "src" / "types" / "index.ts").read_text(encoding="utf-8")
     assert "'hd'" not in types_code
     assert '"hd"' not in types_code
+
+
+def test_uniform_cinema_grid_card_sizes(browser_context):
+    page = browser_context.new_page()
+    for viewport in [{"width": 1440, "height": 900}, {"width": 1024, "height": 768}]:
+        page.set_viewport_size(viewport)
+        page.goto(BASE_URL)
+        page.wait_for_selector("#cinema-media-grid .cinema-media-card", timeout=15000)
+        page.wait_for_timeout(200)
+
+        metrics = page.evaluate("""() => {
+            const grid = document.querySelector('#cinema-media-grid');
+            const gridRect = grid.getBoundingClientRect();
+            const cols = Number(grid.getAttribute('data-grid-cols') || '1');
+            const cards = Array.from(grid.querySelectorAll('.cinema-media-card'));
+            const cardWidths = cards.map(c => Math.round(c.getBoundingClientRect().width));
+            const cardHeights = cards.map(c => Math.round(c.getBoundingClientRect().height));
+
+            const rows = Array.from(grid.querySelectorAll('.cinema-date-row')).map(rowEl => {
+                const panels = Array.from(rowEl.querySelectorAll('.cinema-date-panel')).map(p => {
+                    const r = p.getBoundingClientRect();
+                    const header = p.querySelector('.cinema-date-header');
+                    return {
+                        dateKey: p.getAttribute('data-date-key') || '',
+                        count: Number(p.getAttribute('data-date-count') || '0'),
+                        totalCount: Number(p.getAttribute('data-date-total-count') || p.getAttribute('data-date-count') || '0'),
+                        panelCols: Number(p.getAttribute('data-panel-cols') || '0'),
+                        isFull: p.getAttribute('data-panel-full') === 'true',
+                        headerText: header ? header.innerText.trim() : '',
+                        top: Math.round(r.top),
+                        left: Math.round(r.left),
+                        right: Math.round(r.right),
+                    };
+                });
+                return { panels };
+            });
+
+            return {
+                cols,
+                gridLeft: Math.round(gridRect.left),
+                gridRight: Math.round(gridRect.right),
+                cardWidths,
+                cardHeights,
+                rows,
+            };
+        }""")
+
+        if len(metrics["cardWidths"]) > 1:
+            assert max(metrics["cardWidths"]) - min(metrics["cardWidths"]) <= 2, (
+                f"[{viewport}] Card widths differ: {metrics['cardWidths']}"
+            )
+        if len(metrics["cardHeights"]) > 1:
+            assert max(metrics["cardHeights"]) - min(metrics["cardHeights"]) <= 2, (
+                f"[{viewport}] Card heights differ: {metrics['cardHeights']}"
+            )
+
+        rows = metrics["rows"]
+        cols = metrics["cols"]
+        for r_idx, row in enumerate(rows):
+            panels = row["panels"]
+            assert len(panels) >= 1
+            row_top = panels[0]["top"]
+            prev_right = metrics["gridLeft"] - 2
+            used_slots = 0
+            for p in panels:
+                assert abs(p["top"] - row_top) <= 2, f"[{viewport}] Row {r_idx} panel wrapped vertically: {panels}"
+                assert p["left"] >= prev_right, f"[{viewport}] Row {r_idx} panels overlap: {panels}"
+                assert p["right"] <= metrics["gridRight"] + 2, f"[{viewport}] Row {r_idx} overflows right: {panels}"
+                prev_right = p["right"]
+                used_slots += p["panelCols"]
+
+            if len(panels) > 1:
+                assert used_slots <= cols, f"[{viewport}] Row {r_idx} exceeded cols={cols}: {used_slots}"
+
+            # Verify date header shows only the date label without file-count or size badges
+            for p in panels:
+                htxt = p["headerText"].lower()
+                assert "file" not in htxt and "cont." not in htxt and "gb" not in htxt and "mb" not in htxt, (
+                    f"[{viewport}] Unexpected count/size in date header: {p['headerText']!r}"
+                )
+
+            # Consecutive solo rows of the same date must be merged into a single multi-row container
+            if r_idx + 1 < len(rows):
+                next_panels = rows[r_idx + 1]["panels"]
+                if len(panels) == 1 and len(next_panels) == 1:
+                    assert panels[0]["dateKey"] != next_panels[0]["dateKey"], (
+                        f"[{viewport}] Consecutive solo rows share dateKey={panels[0]['dateKey']} instead of merging!"
+                    )
+
+            # Continuous row wrapping invariant: a row only leaves remaining > 0 before the next row
+            # when exactly 1 slot remains and the next container slice needs > 1 card.
+            if r_idx + 1 < len(rows):
+                remaining = cols - used_slots
+                next_first = rows[r_idx + 1]["panels"][0]
+                if remaining > 0:
+                    assert remaining == 1 and next_first["count"] > 1, (
+                        f"[{viewport}] Row {r_idx} left remaining={remaining} slots before "
+                        f"next slice count={next_first['count']}!"
+                    )
+
+    page.close()

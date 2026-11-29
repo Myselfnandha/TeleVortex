@@ -20,6 +20,14 @@ def preserve_client_manager_state():
     orig_sec_client = TelegramClientManager._secondary_client
     orig_sec_ready = TelegramClientManager._is_secondary_ready
     orig_sec_me = TelegramClientManager._cached_secondary_me
+    orig_sec_auth = TelegramClientManager._secondary_auth_client
+    orig_turbo_auth = TelegramClientManager._turbo_auth_client
+    orig_turbo_slot = TelegramClientManager._turbo_auth_slot
+    orig_extra_clients = dict(TelegramClientManager._extra_clients)
+    orig_extra_me = dict(TelegramClientManager._cached_extra_me)
+    orig_qr_status = dict(TelegramClientManager._qr_status)
+    orig_sec_qr_status = dict(TelegramClientManager._secondary_qr_status)
+    orig_turbo_qr_status = dict(TelegramClientManager._turbo_qr_status)
 
     yield
 
@@ -29,6 +37,16 @@ def preserve_client_manager_state():
     TelegramClientManager._secondary_client = orig_sec_client
     TelegramClientManager._is_secondary_ready = orig_sec_ready
     TelegramClientManager._cached_secondary_me = orig_sec_me
+    TelegramClientManager._secondary_auth_client = orig_sec_auth
+    TelegramClientManager._turbo_auth_client = orig_turbo_auth
+    TelegramClientManager._turbo_auth_slot = orig_turbo_slot
+    TelegramClientManager._extra_clients.clear()
+    TelegramClientManager._extra_clients.update(orig_extra_clients)
+    TelegramClientManager._cached_extra_me.clear()
+    TelegramClientManager._cached_extra_me.update(orig_extra_me)
+    TelegramClientManager._qr_status = orig_qr_status
+    TelegramClientManager._secondary_qr_status = orig_sec_qr_status
+    TelegramClientManager._turbo_qr_status = orig_turbo_qr_status
     TelegramClientManager.sync_tier_limits()
 
 
@@ -85,6 +103,11 @@ async def test_get_me_info_populates_premium_reliable_true():
     TelegramClientManager._client = mock_client
     TelegramClientManager._is_ready = True
     TelegramClientManager._cached_me = None
+    TelegramClientManager._secondary_client = None
+    TelegramClientManager._is_secondary_ready = False
+    TelegramClientManager._cached_secondary_me = None
+    TelegramClientManager._extra_clients.clear()
+    TelegramClientManager._cached_extra_me.clear()
 
     info = await TelegramClientManager.get_me_info()
     assert info is not None
@@ -112,6 +135,11 @@ async def test_get_me_info_populates_premium_reliable_false():
     TelegramClientManager._client = mock_client
     TelegramClientManager._is_ready = True
     TelegramClientManager._cached_me = None
+    TelegramClientManager._secondary_client = None
+    TelegramClientManager._is_secondary_ready = False
+    TelegramClientManager._cached_secondary_me = None
+    TelegramClientManager._extra_clients.clear()
+    TelegramClientManager._cached_extra_me.clear()
 
     info = await TelegramClientManager.get_me_info()
     assert info is not None
@@ -137,6 +165,11 @@ async def test_get_me_info_missing_premium_attribute_graceful():
     TelegramClientManager._client = mock_client
     TelegramClientManager._is_ready = True
     TelegramClientManager._cached_me = None
+    TelegramClientManager._secondary_client = None
+    TelegramClientManager._is_secondary_ready = False
+    TelegramClientManager._cached_secondary_me = None
+    TelegramClientManager._extra_clients.clear()
+    TelegramClientManager._cached_extra_me.clear()
 
     info = await TelegramClientManager.get_me_info()
     assert info is not None

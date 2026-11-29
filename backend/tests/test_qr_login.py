@@ -11,6 +11,39 @@ from app.main import app
 from app.telegram_client import TelegramClientManager, generate_qr_data_url
 
 
+@pytest.fixture(autouse=True)
+def preserve_qr_client_manager_state():
+    orig_client = TelegramClientManager._client
+    orig_ready = TelegramClientManager._is_ready
+    orig_me = TelegramClientManager._cached_me
+    orig_sec = TelegramClientManager._secondary_client
+    orig_sec_auth = TelegramClientManager._secondary_auth_client
+    orig_sec_ready = TelegramClientManager._is_secondary_ready
+    orig_sec_me = TelegramClientManager._cached_secondary_me
+    orig_qr_login = TelegramClientManager._qr_login
+    orig_qr_task = TelegramClientManager._qr_wait_task
+    orig_qr_status = dict(TelegramClientManager._qr_status)
+    orig_sec_qr_login = TelegramClientManager._secondary_qr_login
+    orig_sec_qr_task = TelegramClientManager._secondary_qr_wait_task
+    orig_sec_qr_status = dict(TelegramClientManager._secondary_qr_status)
+
+    yield
+
+    TelegramClientManager._client = orig_client
+    TelegramClientManager._is_ready = orig_ready
+    TelegramClientManager._cached_me = orig_me
+    TelegramClientManager._secondary_client = orig_sec
+    TelegramClientManager._secondary_auth_client = orig_sec_auth
+    TelegramClientManager._is_secondary_ready = orig_sec_ready
+    TelegramClientManager._cached_secondary_me = orig_sec_me
+    TelegramClientManager._qr_login = orig_qr_login
+    TelegramClientManager._qr_wait_task = orig_qr_task
+    TelegramClientManager._qr_status = orig_qr_status
+    TelegramClientManager._secondary_qr_login = orig_sec_qr_login
+    TelegramClientManager._secondary_qr_wait_task = orig_sec_qr_task
+    TelegramClientManager._secondary_qr_status = orig_sec_qr_status
+
+
 def test_generate_qr_data_url():
     test_url = "tg://login?token=AQAB_mock_token_12345"
     data_url = generate_qr_data_url(test_url)
@@ -36,6 +69,7 @@ async def test_start_qr_login_waiting_and_poll():
     mock_client = AsyncMock()
     mock_client.is_connected = MagicMock(return_value=True)
     mock_client.is_user_authorized = AsyncMock(return_value=False)
+    mock_client.session = MagicMock()
 
     mock_qr = AsyncMock()
     mock_qr.url = "tg://login?token=token_abc_xyz"
@@ -43,7 +77,12 @@ async def test_start_qr_login_waiting_and_poll():
     mock_qr.wait = AsyncMock()
     mock_client.qr_login = AsyncMock(return_value=mock_qr)
 
-    with patch.object(TelegramClientManager, "get_client", AsyncMock(return_value=mock_client)):
+    TelegramClientManager._is_ready = False
+    TelegramClientManager._cached_me = None
+    mock_client.disconnect = AsyncMock()
+    with patch.object(TelegramClientManager, "is_authorized", AsyncMock(return_value=False)), \
+         patch("app.telegram_client.TelegramClient", return_value=mock_client), \
+         patch("app.telegram_client.delete_session_sqlite_files"):
         res = await TelegramClientManager.start_qr_login()
         assert res["status"] == "waiting"
         assert res["url"] == "tg://login?token=token_abc_xyz"
@@ -54,6 +93,7 @@ async def test_start_qr_login_waiting_and_poll():
 
         if TelegramClientManager._qr_wait_task:
             TelegramClientManager._qr_wait_task.cancel()
+            await asyncio.gather(TelegramClientManager._qr_wait_task, return_exceptions=True)
 
 
 @pytest.mark.asyncio
@@ -83,6 +123,7 @@ async def test_qr_wait_expired():
 async def test_secondary_qr_login_and_status():
     mock_sec_client = AsyncMock()
     mock_sec_client.is_connected = MagicMock(return_value=True)
+    mock_sec_client.session = MagicMock()
     mock_qr = AsyncMock()
     mock_qr.url = "tg://login?token=secondary_token_789"
     mock_qr.expires = 1790000000
@@ -100,6 +141,7 @@ async def test_secondary_qr_login_and_status():
 
         if TelegramClientManager._secondary_qr_wait_task:
             TelegramClientManager._secondary_qr_wait_task.cancel()
+            await asyncio.gather(TelegramClientManager._secondary_qr_wait_task, return_exceptions=True)
 
 
 @pytest.mark.asyncio

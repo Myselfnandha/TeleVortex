@@ -203,28 +203,31 @@ def test_checkbox_click_event_isolation_and_no_play_bubbling(browser_context):
     card.hover()
     page.wait_for_timeout(200)
 
-    checkbox_btn = card.locator("button.backdrop-blur-md").first
-    assert checkbox_btn.is_visible(), "Checkbox button is not visible on hover"
+    assert card.locator("button.backdrop-blur-md").count() == 0, "Standalone hover checkbox should not appear on grid cards"
 
-    initially_selected = "bg-primary" in (checkbox_btn.get_attribute("class") or "")
+    page.locator('button[aria-label="Show checkboxes for grid selection"]').click()
+    page.wait_for_timeout(150)
 
-    checkbox_btn.click()
+    initially_selected = card.get_attribute("aria-checked") == "true"
+
+    card.click()
     page.wait_for_timeout(300)
 
-    after_click_selected = "bg-primary" in (checkbox_btn.get_attribute("class") or "")
-    assert after_click_selected != initially_selected, "Checkbox click failed to toggle selection state"
-    assert len(playback_intercepted) == 0, f"Playback was unexpectedly triggered by checkbox click: {playback_intercepted}"
+    after_click_selected = card.get_attribute("aria-checked") == "true"
+    assert after_click_selected != initially_selected, "Card checkbox click failed to toggle selection state"
+    assert len(playback_intercepted) == 0, f"Playback was unexpectedly triggered by card selection click: {playback_intercepted}"
 
     modal_open = page.locator('[role="dialog"]').count() > 0
-    assert not modal_open, "Modal video player was triggered by checkbox click"
+    assert not modal_open, "Modal video player was triggered by card selection click"
 
-    checkbox_btn.click()
+    card.click()
     page.wait_for_timeout(300)
 
-    reverted_selected = "bg-primary" in (checkbox_btn.get_attribute("class") or "")
-    assert reverted_selected == initially_selected, "Checkbox second click failed to revert selection state"
+    reverted_selected = card.get_attribute("aria-checked") == "true"
+    assert reverted_selected == initially_selected, "Card second click failed to revert selection state"
     assert len(playback_intercepted) == 0, f"Playback was unexpectedly triggered on second click: {playback_intercepted}"
 
+    page.locator('button[aria-label="Hide grid selection checkboxes"]').click()
     page.close()
 
 def test_absence_of_hd_in_types_filters_and_rendering(browser_context):

@@ -1,3 +1,4 @@
+import type { ContextualErrorInfo } from '@/components/ErrorStateBanner';
 import type {
   AuthStatus,
   DeviceAuthStatus,
@@ -14,11 +15,55 @@ import type {
   UploadHistoryItem,
 } from '@/types';
 
+export class ApiRequestError extends Error {
+  status: number;
+  method: string;
+  endpoint: string;
+  detail: string;
+  timestamp: string;
+
+  constructor(message: string, opts: { status: number; method: string; endpoint: string; detail?: string }) {
+    super(message);
+    this.name = 'ApiRequestError';
+    this.status = opts.status;
+    this.method = opts.method;
+    this.endpoint = opts.endpoint;
+    this.detail = opts.detail || message;
+    this.timestamp = new Date().toISOString();
+  }
+}
+
+export function toContextualError(
+  err: unknown,
+  context: string,
+  fallbackMessage = 'Unexpected error while contacting backend.'
+): ContextualErrorInfo {
+  if (err instanceof ApiRequestError) {
+    return {
+      title: err.status === 0 ? 'Network Unreachable' : `Request Failed (${err.status})`,
+      message: err.detail || err.message || fallbackMessage,
+      context,
+      status: err.status || undefined,
+      endpoint: `${err.method} ${err.endpoint}`,
+      timestamp: err.timestamp,
+    };
+  }
+  const anyErr = err as { message?: string; status?: number } | undefined;
+  return {
+    title: anyErr?.status ? `Request Failed (${anyErr.status})` : 'Operation Failed',
+    message: anyErr?.message || fallbackMessage,
+    context,
+    status: anyErr?.status,
+    timestamp: new Date().toISOString(),
+  };
+}
+
 class ApiService {
   private authErrorListeners = new Set<() => void>();
+  private tokenChangeListeners = new Set<(token: string) => void>();
 
   constructor() {
-    this.initUrlToken();
+    this.scrubLegacyInsecureTokens();
   }
 
   public onAuthRequired(fn: () => void) {
@@ -26,64 +71,57 @@ class ApiService {
     return () => this.authErrorListeners.delete(fn);
   }
 
-  public getStoredToken(): string {
-    try {
-      const local = localStorage.getItem('tg_api_auth_token');
-      if (local) return local.trim();
-    } catch {}
+  public onTokenChange(fn: (token: string) => void) {
+    this.tokenChangeListeners.add(fn);
+    return () => this.tokenChangeListeners.delete(fn);
+  }
 
+  private scrubLegacyInsecureTokens() {
+    try {
+      const legacyLocal = localStorage.getItem('tg_api_auth_token');
+      if (legacyLocal) {
+        if (!sessionStorage.getItem('tg_api_auth_token')) {
+          sessionStorage.setItem('tg_api_auth_token', legacyLocal.trim());
+        }
+        localStorage.removeItem('tg_api_auth_token');
+      }
+      if (typeof document !== 'undefined' && /(?:^|;\s*)tg_device_token=/.test(document.cookie)) {
+        document.cookie = 'tg_device_token=; path=/; max-age=0; SameSite=Lax';
+      }
+    } catch (err) {
+      console.debug('Legacy token scrub unavailable:', err);
+    }
+  }
+
+  public getStoredToken(): string {
     try {
       const session = sessionStorage.getItem('tg_api_auth_token');
       if (session) return session.trim();
-    } catch {}
-
-    // Fallback: parse client-accessible cookie if mobile storage partitioned
-    try {
-      if (typeof document !== 'undefined' && document.cookie) {
-        const match = document.cookie.match(/(?:^|;\s*)tg_device_token=([^;]+)/);
-        if (match && match[1]) return decodeURIComponent(match[1]).trim();
-      }
-    } catch {}
-
+    } catch (err) {
+      console.debug('SessionStorage read unavailable:', err);
+    }
     return '';
   }
 
   public setStoredToken(token: string) {
     const clean = token.trim();
+    const prev = this.getStoredToken();
     try {
+      localStorage.removeItem('tg_api_auth_token');
+      if (typeof document !== 'undefined') {
+        document.cookie = 'tg_device_token=; path=/; max-age=0; SameSite=Lax';
+      }
       if (clean) {
-        localStorage.setItem('tg_api_auth_token', clean);
         sessionStorage.setItem('tg_api_auth_token', clean);
-        if (typeof document !== 'undefined') {
-          document.cookie = `tg_device_token=${encodeURIComponent(clean)}; path=/; max-age=31536000; SameSite=Lax`;
-        }
       } else {
-        localStorage.removeItem('tg_api_auth_token');
         sessionStorage.removeItem('tg_api_auth_token');
-        if (typeof document !== 'undefined') {
-          document.cookie = `tg_device_token=; path=/; max-age=0; SameSite=Lax`;
-        }
       }
-    } catch {}
-  }
-
-  public initUrlToken() {
-    if (typeof window === 'undefined') return;
-    try {
-      const urlParams = new URLSearchParams(window.location.search);
-      const urlToken = urlParams.get('token') || urlParams.get('key');
-      if (urlToken) {
-        const cleanToken = urlToken.trim();
-        this.setStoredToken(cleanToken);
-        // Automatically establish authorized session cookie with backend
-        this.deviceLogin(cleanToken).catch(() => {});
-        urlParams.delete('token');
-        urlParams.delete('key');
-        const newSearch = urlParams.toString();
-        const newUrl = window.location.pathname + (newSearch ? `?${newSearch}` : '') + window.location.hash;
-        window.history.replaceState({}, '', newUrl);
-      }
-    } catch {}
+    } catch (err) {
+      console.debug('SessionStorage write unavailable:', err);
+    }
+    if (clean !== prev) {
+      this.tokenChangeListeners.forEach((fn) => fn(clean));
+    }
   }
 
   private async request<T>(endpoint: string, options: RequestInit = {}): Promise<T> {
@@ -94,15 +132,24 @@ class ApiService {
       authHeaders['X-API-Key'] = token;
     }
 
-    const res = await fetch(endpoint, {
-      ...options,
-      credentials: 'include',
-      headers: {
-        'Accept': 'application/json',
-        ...authHeaders,
-        ...(options.headers || {}),
-      },
-    });
+    const method = (options.method || 'GET').toUpperCase();
+    let res: Response;
+    try {
+      res = await fetch(endpoint, {
+        ...options,
+        credentials: 'include',
+        headers: {
+          'Accept': 'application/json',
+          ...authHeaders,
+          ...(options.headers || {}),
+        },
+      });
+    } catch (networkErr: any) {
+      throw new ApiRequestError(
+        networkErr?.message || `Network failure connecting to ${endpoint}`,
+        { status: 0, method, endpoint, detail: networkErr?.message || 'Unable to reach backend server.' }
+      );
+    }
 
     if (res.status === 401 && !endpoint.includes('/api/auth/device/') && !endpoint.startsWith('/api/v3/')) {
       this.authErrorListeners.forEach((fn) => fn());
@@ -125,9 +172,14 @@ class ApiService {
           errorMsg = errorData.message;
         }
       } catch {
-        // Fallback
+        // Fallback to HTTP status
       }
-      throw new Error(errorMsg);
+      throw new ApiRequestError(errorMsg, {
+        status: res.status,
+        method,
+        endpoint,
+        detail: errorMsg,
+      });
     }
 
     return res.json() as Promise<T>;
@@ -192,6 +244,10 @@ class ApiService {
     return this.request<QrStatusResponse>('/api/auth/qr/status');
   }
 
+  async cancelQrLogin(): Promise<{ status: string }> {
+    return this.request('/api/auth/qr/cancel', { method: 'POST' });
+  }
+
   async logout(): Promise<{ success: boolean }> {
     return this.request('/api/auth/logout', { method: 'POST' });
   }
@@ -253,21 +309,236 @@ class ApiService {
     });
   }
 
+  // Multi-Account Turbo Add-Another-Account workflow endpoints
+  async getTurboAccounts(): Promise<{ accounts: import('@/types').TurboLinkedAccount[]; turbo_accounts: import('@/types').TurboLinkedAccount[]; max_accounts: number }> {
+    return this.request('/api/auth/turbo/accounts');
+  }
+
+  async startAddTurboQrLogin(): Promise<QrStartResponse & { slot?: number }> {
+    return this.request('/api/auth/turbo/accounts/add/qr/start', { method: 'POST' });
+  }
+
+  async getAddTurboQrStatus(): Promise<QrStatusResponse & { slot?: number; duplicate_account?: boolean }> {
+    return this.request('/api/auth/turbo/accounts/add/qr/status');
+  }
+
+  async cancelAddTurboAuth(): Promise<{ status: string }> {
+    return this.request('/api/auth/turbo/accounts/add/cancel', { method: 'POST' });
+  }
+
+  async sendAddTurboCode(phone: string): Promise<{ slot?: number; phone_code_hash: string; message?: string }> {
+    return this.request('/api/auth/turbo/accounts/add/send-code', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ phone }),
+    });
+  }
+
+  async signInAddTurbo(phone: string, code: string, phone_code_hash: string): Promise<any> {
+    return this.request('/api/auth/turbo/accounts/add/sign-in', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ phone, code, phone_code_hash }),
+    });
+  }
+
+  async verifyAddTurbo2FA(password: string): Promise<any> {
+    return this.request('/api/auth/turbo/accounts/add/2fa', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ password }),
+    });
+  }
+
+  async importAddTurboSessionString(sessionString: string): Promise<any> {
+    return this.request('/api/auth/turbo/accounts/add/session-string', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ session_string: sessionString }),
+    });
+  }
+
+  async logoutTurboSlot(slot: number): Promise<{ status: string; slot: number }> {
+    return this.request(`/api/auth/turbo/accounts/${slot}/logout`, { method: 'POST' });
+  }
+
   // Chats endpoints
   async getChats(forceRefresh = false): Promise<ChatItem[]> {
     return this.request<ChatItem[]>(`/api/chats${forceRefresh ? '?force_refresh=true' : ''}`);
   }
 
-  async getChatMessages(chatId: string | number, limit = 35, offsetId = 0): Promise<ChatMessagesResponse> {
-    return this.request<ChatMessagesResponse>(`/api/chats/${encodeURIComponent(chatId)}/messages?limit=${limit}&offset_id=${offsetId}`);
+  async getChatMessages(
+    chatId: string | number,
+    limit = 35,
+    offsetId = 0,
+    search?: string,
+    mediaFilter?: string
+  ): Promise<ChatMessagesResponse> {
+    const params = new URLSearchParams({
+      limit: String(limit),
+      offset_id: String(offsetId),
+    });
+    if (search && search.trim()) params.set('search', search.trim());
+    if (mediaFilter && mediaFilter.trim()) params.set('media_filter', mediaFilter.trim());
+    return this.request<ChatMessagesResponse>(
+      `/api/chats/${encodeURIComponent(chatId)}/messages?${params.toString()}`
+    );
   }
 
-  async sendChatMessage(chatId: string | number, text: string): Promise<{ success: boolean; message_id?: number }> {
+  async sendChatMessage(
+    chatId: string | number,
+    text: string,
+    options?: { replyToMsgId?: number; silent?: boolean }
+  ): Promise<{ success: boolean; message_id?: number }> {
+    const body: Record<string, any> = { text };
+    if (options?.replyToMsgId) body.reply_to_msg_id = options.replyToMsgId;
+    if (options?.silent) body.silent = true;
     return this.request(`/api/chats/${encodeURIComponent(chatId)}/send`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+  }
+
+  sendChatFileWithProgress(
+    chatId: string | number,
+    file: File,
+    options: {
+      caption?: string;
+      replyToMsgId?: number;
+      asDocument?: boolean;
+      silent?: boolean;
+      onProgress?: (pct: number) => void;
+    } = {}
+  ): Promise<{ success: boolean; message_id?: number; message?: import('@/types').ChatMessage }> {
+    return new Promise((resolve, reject) => {
+      const formData = new FormData();
+      formData.append('file', file);
+      if (options.caption) formData.append('caption', options.caption);
+      if (options.replyToMsgId) formData.append('reply_to_msg_id', String(options.replyToMsgId));
+      formData.append('as_document', String(Boolean(options.asDocument)));
+      formData.append('silent', String(Boolean(options.silent)));
+
+      const xhr = new XMLHttpRequest();
+      xhr.open('POST', `/api/chats/${encodeURIComponent(chatId)}/send_file`, true);
+      xhr.withCredentials = true;
+      const token = this.getStoredToken();
+      if (token) {
+        xhr.setRequestHeader('Authorization', `Bearer ${token}`);
+      }
+      xhr.upload.onprogress = (ev) => {
+        if (ev.lengthComputable && options.onProgress) {
+          options.onProgress(Math.min(99, Math.round((ev.loaded / ev.total) * 100)));
+        }
+      };
+      xhr.onload = () => {
+        try {
+          const data = JSON.parse(xhr.responseText || '{}');
+          if (xhr.status >= 200 && xhr.status < 300) {
+            options.onProgress?.(100);
+            resolve(data);
+          } else {
+            reject(new Error(data?.detail || `Upload failed (${xhr.status})`));
+          }
+        } catch {
+          reject(new Error(`Upload failed (${xhr.status})`));
+        }
+      };
+      xhr.onerror = () => reject(new Error('Network error while uploading file to chat.'));
+      xhr.send(formData);
+    });
+  }
+
+  async editChatMessage(chatId: string | number, messageId: number, text: string): Promise<{ success: boolean }> {
+    return this.request(`/api/chats/${encodeURIComponent(chatId)}/messages/${messageId}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ text }),
     });
+  }
+
+  async deleteChatMessage(chatId: string | number, messageId: number, revoke = true): Promise<{ success: boolean }> {
+    return this.request(`/api/chats/${encodeURIComponent(chatId)}/messages/${messageId}?revoke=${revoke}`, {
+      method: 'DELETE',
+    });
+  }
+
+  async forwardChatMessage(
+    chatId: string | number,
+    messageId: number,
+    targetChatId: string | number,
+    dropAuthor = false
+  ): Promise<{ success: boolean }> {
+    return this.request(`/api/chats/${encodeURIComponent(chatId)}/messages/${messageId}/forward`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ target_chat_id: targetChatId, drop_author: dropAuthor }),
+    });
+  }
+
+  async reactChatMessage(chatId: string | number, messageId: number, emoji: string | null): Promise<{ success: boolean }> {
+    return this.request(`/api/chats/${encodeURIComponent(chatId)}/messages/${messageId}/react`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ emoji }),
+    });
+  }
+
+  async pinChatMessage(chatId: string | number, messageId: number, unpin = false): Promise<{ success: boolean }> {
+    return this.request(`/api/chats/${encodeURIComponent(chatId)}/messages/${messageId}/pin`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ unpin, notify: false }),
+    });
+  }
+
+  async clickChatButton(
+    chatId: string | number,
+    messageId: number,
+    row: number,
+    col: number
+  ): Promise<{ success: boolean; message?: string | null; updated_message?: import('@/types').ChatMessage | null }> {
+    return this.request(`/api/chats/${encodeURIComponent(chatId)}/messages/${messageId}/button`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ row, col }),
+    });
+  }
+
+  async voteChatPoll(chatId: string | number, messageId: number, options: string[]): Promise<{ success: boolean; message?: import('@/types').ChatMessage }> {
+    return this.request(`/api/chats/${encodeURIComponent(chatId)}/messages/${messageId}/vote`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ options }),
+    });
+  }
+
+  async markChatRead(chatId: string | number, maxId = 0): Promise<{ success: boolean }> {
+    return this.request(`/api/chats/${encodeURIComponent(chatId)}/read`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ max_id: maxId }),
+    });
+  }
+
+  async getChatInfo(chatId: string | number): Promise<import('@/types').ChatInfo> {
+    return this.request(`/api/chats/${encodeURIComponent(chatId)}/info`);
+  }
+
+  async resolveChat(query: string, join = false): Promise<{ success: boolean; chat: ChatItem }> {
+    return this.request('/api/chats/resolve', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ query, join }),
+    });
+  }
+
+  async joinChat(chatId: string | number): Promise<{ success: boolean }> {
+    return this.request(`/api/chats/${encodeURIComponent(chatId)}/join`, { method: 'POST' });
+  }
+
+  async leaveChat(chatId: string | number): Promise<{ success: boolean }> {
+    return this.request(`/api/chats/${encodeURIComponent(chatId)}/leave`, { method: 'POST' });
   }
 
   // Upload endpoints
@@ -460,6 +731,7 @@ class ApiService {
   }
 
   async getMobilePlaybackInfo(chatId: string | number, messageId: number, filename?: string): Promise<{
+    host?: string;
     lan_ip?: string;
     lan_stream_url?: string;
     lan_qrcode_data_url?: string;
@@ -657,6 +929,7 @@ class ApiService {
   async v3SetTurboMode(mode: string): Promise<{ status: string; mode: string }> {
     return this.request<{ status: string; mode: string }>('/api/v3/turbo/mode', {
       method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ mode }),
     });
   }
@@ -664,13 +937,122 @@ class ApiService {
   async v3IssueGrant(chatId: string | number, messageId: number, operation: string = 'stream'): Promise<import('@/types').V3PlaybackGrant> {
     return this.request<import('@/types').V3PlaybackGrant>('/api/v3/media/grants', {
       method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ chat_id: String(chatId), message_id: messageId, operation }),
     });
+  }
+
+  async buildMediaAccessUrl(
+    routePrefix: 'dl' | 'stream',
+    chatId: string | number,
+    messageId: number,
+    filename: string,
+    hasV3User: boolean,
+    operation: 'stream' | 'download' = 'stream'
+  ): Promise<string> {
+    const cleanFilename = filename || `media_${messageId}.mp4`;
+    const basePath = `/${routePrefix}/${encodeURIComponent(String(chatId))}/${messageId}/${encodeURIComponent(cleanFilename)}`;
+    const origin = typeof window !== 'undefined' ? window.location.origin : '';
+    if (hasV3User) {
+      const grant = await this.v3IssueGrant(chatId, messageId, operation);
+      return `${origin}${basePath}?grant=${encodeURIComponent(grant.token)}`;
+    }
+    try {
+      const info = await this.getMobilePlaybackInfo(chatId, messageId, cleanFilename);
+      const chosen = info.stream_url || info.lan_stream_url;
+      if (chosen) {
+        if (routePrefix === 'stream') {
+          return chosen.replace('/dl/', '/stream/');
+        }
+        return chosen;
+      }
+    } catch {
+      // Fallback to base relative/origin path when grant/info endpoint unavailable
+    }
+    return `${origin}${basePath}`;
   }
 
   async v3RevokeGrant(grantId: string): Promise<{ status: string; grant_id: string }> {
     return this.request(`/api/v3/media/grants/${encodeURIComponent(grantId)}`, {
       method: 'DELETE',
+    });
+  }
+
+  // ==================== Upcoming Series Watcher & Quality Picker ====================
+
+  async getSeriesTrackerState(limit = 80): Promise<import('@/types').SeriesTrackerState> {
+    return this.request<import('@/types').SeriesTrackerState>(`/api/series-tracker/state?limit=${limit}`);
+  }
+
+  async upsertSeriesRule(payload: {
+    title: string;
+    aliases?: string[];
+    last_season?: number;
+    last_episode?: number;
+    min_quality?: number;
+    preferred_quality?: number;
+    quality_wait_secs?: number;
+    source_channels?: string[];
+    auto_notify?: boolean;
+    auto_download?: boolean;
+    auto_save_me?: boolean;
+    enabled?: boolean;
+    scan_now?: boolean;
+  }): Promise<{ success: boolean; rule: import('@/types').TrackedSeriesRule; scan?: any }> {
+    return this.request('/api/series-tracker/rules', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+  }
+
+  async updateSeriesRule(
+    ruleId: string,
+    patch: Partial<{
+      title: string;
+      aliases: string[];
+      last_season: number;
+      last_episode: number;
+      min_quality: number;
+      preferred_quality: number;
+      quality_wait_secs: number;
+      source_channels: string[];
+      auto_notify: boolean;
+      auto_download: boolean;
+      auto_save_me: boolean;
+      enabled: boolean;
+    }>
+  ): Promise<{ success: boolean; rule: import('@/types').TrackedSeriesRule }> {
+    return this.request(`/api/series-tracker/rules/${encodeURIComponent(ruleId)}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(patch),
+    });
+  }
+
+  async deleteSeriesRule(ruleId: string): Promise<{ success: boolean; rule_id: string }> {
+    return this.request(`/api/series-tracker/rules/${encodeURIComponent(ruleId)}`, {
+      method: 'DELETE',
+    });
+  }
+
+  async scanSeriesNow(payload?: {
+    rule_id?: string;
+    limit_per_chat?: number;
+  }): Promise<{ success: boolean; scanned_chats: number; matched: number; detections: import('@/types').TrackedEpisodeRelease[]; last_sweep_at: number }> {
+    return this.request('/api/series-tracker/scan', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload || {}),
+    });
+  }
+
+  async triggerSeriesDetectionAction(
+    detectionId: string,
+    action: 'save_me' | 'download' | 'watched'
+  ): Promise<{ success: boolean; detection: import('@/types').TrackedEpisodeRelease }> {
+    return this.request(`/api/series-tracker/detections/${encodeURIComponent(detectionId)}/actions/${action}`, {
+      method: 'POST',
     });
   }
 }

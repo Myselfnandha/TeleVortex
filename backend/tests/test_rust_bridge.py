@@ -145,3 +145,44 @@ async def test_rust_bridge_circuit_breaker():
         assert data == b"RECOVERED"
         assert mock_post.call_count == 1
 
+
+@pytest.mark.asyncio
+async def test_rust_bridge_401_token_mismatch_distinction():
+    bridge = RustBridge()
+    mock_resp = MagicMock()
+    mock_resp.status_code = 401
+    mock_resp.text = "Unauthorized"
+
+    with patch.object(bridge._get_client(), "post", new=AsyncMock(return_value=mock_resp)):
+        data = await bridge.stream_chunk(
+            dc_id=5,
+            doc_id=10,
+            access_hash=20,
+            file_reference=b"\x01",
+            offset=0,
+            limit=512,
+            account_idx=0,
+            tenant_id="tenant_a",
+        )
+        assert data is None
+        assert bridge._token_mismatch is True
+        assert await bridge.is_healthy() is False
+
+
+@pytest.mark.asyncio
+async def test_rust_bridge_400_quarantine_scoped_to_tenant_and_dc():
+    bridge = RustBridge()
+    mock_resp = MagicMock()
+    mock_resp.status_code = 400
+    mock_resp.text = "Unexpected session byte length"
+
+    with patch.object(bridge._get_client(), "post", new=AsyncMock(return_value=mock_resp)), \
+         patch("app.services.connection_recovery.connection_recovery_manager.quarantine_session") as mock_quarantine:
+        ok = await bridge.register_session("bad_session_1", 12345, account_idx=2, tenant_id="tenant_xyz", dc_id=4)
+        assert ok is False
+        mock_quarantine.assert_called_once()
+        scope = mock_quarantine.call_args.args[0]
+        assert scope.tenant_id == "tenant_xyz"
+        assert scope.account_id == "acc_2"
+        assert scope.dc_id == 4
+

@@ -2,7 +2,7 @@ from typing import Dict, Any
 from fastapi import APIRouter, Depends, HTTPException, status
 from pydantic import BaseModel, Field
 
-from app.auth_v3.session_service import get_current_principal, Principal
+from app.auth_v3.session_service import require_verified_device as get_current_principal, Principal
 from app.telegram.turbo_pool import turbo_pool_manager, TurboMode
 
 router = APIRouter(prefix="/api/v3/turbo", tags=["turbo_v3"])

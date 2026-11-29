@@ -7,7 +7,7 @@
  */
 
 import type { CinemaVideo } from '@/types';
-import { cleanFileName, formatBytes, formatDuration } from '@/lib/formatters';
+import { cleanFileName, formatBytes, formatDuration, stripLeadingChannelSpam } from '@/lib/formatters';
 
 /**
  * Format a Unix timestamp (seconds or milliseconds) or ISO string into a human-readable date.
@@ -103,18 +103,101 @@ export interface DraftEngineOptions {
 }
 
 /**
- * Extracts season number, episode number, and canonical show title from a raw media filename.
+ * Cleans raw filename or title text into a canonical web series name without
+ * Telegram channel spam, release tags, years, or trailing volume/season noise.
  */
-function cleanSeriesTitle(raw: string): string {
-  return raw
-    .replace(/\.[a-zA-Z0-9]+$/, '')
-    .replace(/^(?:tamizhan|vip_linkz|vip\s*linkzz|onlyhd4u|team\s*tamillinkzz|mspxmovies|sklink\s*files|cszmovies|team\s*hdt|org|com|net|tamilmv|tamilblasters|flimshdofficial|cinemas\s*trend|trending\s*tamizhaas|praky\s*tv|movieemanhd)\s+/gi, '')
-    .replace(/\b(1080p|720p|480p|4k|2160p|bluray|web-?dl|webrip|remux|x264|x265|hevc|ddp|atmos|5\.1|true|remastered|clean|predvd|combined|org\s*audio|tamil|telugu|hindi|malayalam|kannada|english|audio|sub|esubs?|msubs?)\b/gi, ' ')
-    .replace(/\b(19\d\d|20\d\d)\b/g, ' ')
-    .replace(/[\[\(][^\]\)]*[\]\)]/g, ' ')
-    .replace(/[\._\-]/g, ' ')
+export function cleanSeriesTitle(raw: string): string {
+  const normalized = raw
+    .replace(/\.[a-zA-Z0-9]{2,4}$/, '')
+    .replace(/[([][^)\]]*[)\]]/g, ' ')
+    .replace(/\b(?:19\d\d|20\d\d)\b/g, ' ')
+    .replace(/(\b\d{3,4}p)(?=[a-z]{2,})/gi, '$1 ')
+    .replace(/[._-]+/g, ' ')
     .replace(/\s+/g, ' ')
     .trim();
+
+  const withoutSpam = stripLeadingChannelSpam(normalized);
+
+  const cleaned = withoutSpam
+    .replace(
+      /\b(1080p|720p|480p|4k|2160p|bluray|web-?dl|webrip|remux|hdr\d*|uhd|ds4k|x264|x265|hevc|h\.?26[45]|ddp\d*|atmos|aac\d*|6ch|5\.1|nf|netflix|amzn|dsnp|jhs|max|mx\s*player|true|remastered|clean|predvd|combined|unrated|untouched|single(?:\s+part)?|org\s*audio|tamil|telugu|hindi|malayalam|kannada|english|multi|dual|audio|audios|sub|esubs?|msubs?|mkv|mp4|avi|webm|\d+(?:\.\d+)?\s*(?:gb|mb|kb))\b/gi,
+      ' '
+    )
+    .replace(/\b(?:v|vol|volume)\s*\d+\s*$/i, ' ')
+    .replace(/\b(?:s\d{1,2}|season\s*\d{1,2}|complete|part\s*0*\d+)\s*$/i, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+  return stripLeadingChannelSpam(cleaned).replace(/\s+/g, ' ').trim();
+}
+
+function toDisplayCaseIfAllLower(title: string): string {
+  if (!title || /[A-Z]/.test(title)) return title;
+  return title.replace(/\b[a-z]/g, (ch) => ch.toUpperCase());
+}
+
+/**
+ * Builds a collision-safe grouping key so release variants of the same show merge
+ * cleanly without unanchored substring matching swallowing distinct shows.
+ */
+function normalizeSeriesGroupKey(title: string): string {
+  const tokens = title
+    .toLowerCase()
+    .replace(/&/g, ' and ')
+    .replace(/[^a-z0-9\s]+/g, ' ')
+    .trim()
+    .split(/\s+/)
+    .filter(Boolean);
+
+  if (tokens.length >= 3) {
+    const contentTokens = tokens.filter((t) => t !== 'and');
+    if (contentTokens.length >= 2) {
+      return contentTokens.join('');
+    }
+  }
+  return tokens.join('');
+}
+
+function choosePreferredSeriesTitle(variants: string[]): string {
+  const counts = new Map<string, number>();
+  for (const v of variants) {
+    const t = v.trim();
+    if (t) counts.set(t, (counts.get(t) || 0) + 1);
+  }
+  const unique = Array.from(counts.keys());
+  if (unique.length === 0) return 'Web Series';
+
+  unique.sort((a, b) => {
+    const aMixed = /[a-z]/.test(a) && /[A-Z]/.test(a) ? 1 : 0;
+    const bMixed = /[a-z]/.test(b) && /[A-Z]/.test(b) ? 1 : 0;
+    if (aMixed !== bMixed) return bMixed - aMixed;
+    const freqDiff = (counts.get(b) || 0) - (counts.get(a) || 0);
+    if (freqDiff !== 0) return freqDiff;
+    return a.length - b.length;
+  });
+
+  return unique[0];
+}
+
+/**
+ * Determines whether a cinema item represents a serialized show / episode
+ * using filename patterns, explicit backend metadata, or source chat heuristics.
+ */
+export function isSeriesVideo(v: CinemaVideo, chatTitle?: string): boolean {
+  const meta = extractSeriesMetadata(v.filename, chatTitle);
+  if (meta.isSeries) return true;
+  const fn = (v.filename || '').toLowerCase();
+  if (/\b(s\d{1,2}|season\s*\d{1,2}|ep\s*\d{1,3}|episode\s*\d{1,3}|\d{1,2}x\d{2,3}|complete\s*season)\b/i.test(fn)) {
+    return true;
+  }
+  const looksLikeSplitOrPartMovie = /\b(?:part\s*0*\d+|\d+\s+x2|single\s*part)\b/i.test(fn);
+  if (!looksLikeSplitOrPartMovie && (v.is_series || Boolean(v.series_name || v.season || v.episode))) {
+    return true;
+  }
+  if (chatTitle && /\b(series|episodes?|season|shows?)\b/i.test(chatTitle)) {
+    return true;
+  }
+  return false;
 }
 
 export function extractSeriesMetadata(filename: string, channelName?: string): {
@@ -126,31 +209,41 @@ export function extractSeriesMetadata(filename: string, channelName?: string): {
   episodeLabel: string;
   cleanTitle: string;
 } {
-  const baseName = filename.replace(/\.[a-zA-Z0-9]+$/, '');
+  const baseName = filename.replace(/\.[a-zA-Z0-9]{2,4}$/, '');
+  const normalizedBase = baseName
+    .replace(/\b(v\d{1,2})(s\d{1,2})/gi, '$1 $2')
+    .replace(/\b(s\d{1,2})(ep?\d{1,3})/gi, '$1 $2')
+    .replace(/([a-zA-Z])(\b(?:19|20)\d{2}\b)/g, '$1 $2')
+    .replace(/\b((?:19|20)\d{2}|s\d{1,2})([a-zA-Z]{2,})/g, '$1 $2');
 
-  const seriesRegex = /^(.*?)(?:[\s._\-\(\[]+)(?:(s\d{1,2}|season\s*\d{1,2})[\s._\-\]\)]*)?(?:(e\d{1,3}(?:[\s\-]+\d{1,3})?|ep\s*\d{1,3}(?:[\s\-]+\d{1,3})?|episode\s*\d{1,3}(?:[\s\-]+\d{1,3})?|part\s*\d{1,2}|pt\s*\d{1,2}))(.*)$/i;
-  let match = baseName.match(seriesRegex);
+  const seriesRegex =
+    /^(.*?)(?:[\s._\-([]+)?(?:(s\d{1,2}|season\s*\d{1,2})(?:[\s._\-\])]+(?:combined|complete|full|pack|hdr\d*|uncut|unrated))?[\s._\-\])]*)(?:(e\d{1,3}(?:[\s-]+\d{1,3})?\b|ep\s*\d{1,3}(?:[\s-]+\d{1,3})?\b|episode\s*\d{1,3}(?:[\s-]+\d{1,3})?\b))(.*)$/i;
+  let match = normalizedBase.match(seriesRegex);
 
   if (!match) {
-    const secRegex = /\b[sS](\d{1,2})[\s._\-]*(?:[eE][pP]?|\b)\s*(\d{1,3})\b/i;
-    const sec = baseName.match(secRegex);
+    const secRegex = /\b[sS](\d{1,2})[\s._-]*(?:[eE][pP]?|\b)\s*(\d{1,3})\b(.*)$/i;
+    const sec = normalizedBase.match(secRegex);
     if (sec) {
-      match = [baseName, baseName.substring(0, sec.index), 'S' + sec[1], 'EP' + sec[2], ''];
+      match = [normalizedBase, normalizedBase.substring(0, sec.index), 'S' + sec[1], 'EP' + sec[2], sec[3] || ''];
     }
   }
 
   if (!match) {
-    const completeRegex = /\b(?:(s\d{1,2}|season\s*\d{1,2}))[\s._\-]*(?:complete|full|pack)?\b/i;
-    const cMatch = baseName.match(completeRegex);
+    const completeRegex = /\b(?:(s\d{1,2}|season\s*\d{1,2}))[\s._-]*(?:complete|full|pack)\b(.*)$/i;
+    const cMatch = normalizedBase.match(completeRegex);
     if (cMatch) {
-      match = [baseName, baseName.substring(0, cMatch.index), cMatch[1], 'EP01', ''];
+      match = [normalizedBase, normalizedBase.substring(0, cMatch.index), cMatch[1], 'EP01', cMatch[2] || ''];
     }
   }
 
   if (match) {
-    let rawTitle = (match[1] || '').trim();
+    const rawTitle = (match[1] || '').trim();
+    const trailingTitle = (match[4] || '').trim();
     let canonical = cleanSeriesTitle(rawTitle);
 
+    if (!canonical && trailingTitle) {
+      canonical = toDisplayCaseIfAllLower(cleanSeriesTitle(trailingTitle));
+    }
     if (!canonical) {
       canonical = channelName ? cleanSeriesTitle(channelName.replace(/\b(channel|group|backup|official|index)\b/gi, '')) : 'Web Series';
     }
@@ -217,23 +310,32 @@ export function draftWebSeriesBySeason(
   const episodeSortBy = options?.episodeSortBy || 'episode-asc';
   const filterQuery = (options?.filterQuery || '').trim().toLowerCase();
 
-  const rawShowsMap = new Map<string, { canonicalTitle: string; episodes: WebSeriesEpisode[] }>();
+  const rawShowsMap = new Map<string, { titleVariants: string[]; episodes: WebSeriesEpisode[] }>();
   const standaloneVideos: CinemaVideo[] = [];
 
   videos.forEach((video) => {
     const meta = extractSeriesMetadata(video.filename);
     const dateSec = normalizeDateToSeconds(video.date);
-    const isSeries = meta.isSeries || Boolean(video.is_series || video.series_name || video.season || video.episode);
+    const looksLikeSplitOrPartMovie =
+      !meta.isSeries &&
+      /\b(?:part\s*0*\d+|\d+\s+x2|single\s*part)\b/i.test(video.filename) &&
+      !/\b(?:s\d{1,2}|season\s*\d{1,2}|ep\s*\d{1,3}|episode\s*\d{1,3}|\d{1,2}x\d{2,3})\b/i.test(video.filename);
+    const isSeries = meta.isSeries || (!looksLikeSplitOrPartMovie && Boolean(video.is_series || video.series_name || video.season || video.episode));
 
     if (isSeries) {
-      const canonicalTitle = meta.isSeries ? meta.canonicalTitle : (video.series_name || 'Web Series');
-      const key = canonicalTitle.toLowerCase();
+      const canonicalTitle = meta.isSeries
+        ? meta.canonicalTitle
+        : (cleanSeriesTitle(video.series_name || '') || cleanSeriesTitle(video.filename) || 'Web Series');
+      const key = normalizeSeriesGroupKey(canonicalTitle) || canonicalTitle.toLowerCase();
       if (!rawShowsMap.has(key)) {
         rawShowsMap.set(key, {
-          canonicalTitle,
+          titleVariants: [],
           episodes: [],
         });
       }
+
+      const showEntry = rawShowsMap.get(key)!;
+      showEntry.titleVariants.push(canonicalTitle);
 
       const seasonNum = meta.seasonNumber || video.season || 1;
       const epNum = meta.episodeNumber || video.episode || 1;
@@ -257,39 +359,23 @@ export function draftWebSeriesBySeason(
         sizeFormatted: formatBytes(video.size || video.file_size || 0),
       };
 
-      rawShowsMap.get(key)!.episodes.push(ep);
+      showEntry.episodes.push(ep);
     } else {
       standaloneVideos.push(video);
     }
   });
 
-  // Fuzzy Merge: Combine shows sharing substring titles (e.g. "Game of Thrones" and "Game of Thrones 4k")
   const mergedShowsMap = new Map<string, { canonicalTitle: string; episodes: WebSeriesEpisode[] }>();
-  const rawKeys = Array.from(rawShowsMap.keys()).sort((a, b) => b.length - a.length);
-
-  rawKeys.forEach((key) => {
-    const showData = rawShowsMap.get(key);
-    if (!showData) return;
-
-    let mergedIntoExisting = false;
-    for (const [existingKey, existingData] of mergedShowsMap.entries()) {
-      // If keys are very close or one is a clear substring of another
-      if (existingKey === key || (existingKey.length > 3 && key.length > 3 && (existingKey.includes(key) || key.includes(existingKey)))) {
-        existingData.episodes.push(...showData.episodes);
-        if (showData.canonicalTitle.length > existingData.canonicalTitle.length) {
-          existingData.canonicalTitle = showData.canonicalTitle;
-        }
-        mergedIntoExisting = true;
-        break;
-      }
-    }
-
-    if (!mergedIntoExisting) {
-      mergedShowsMap.set(key, {
-        canonicalTitle: showData.canonicalTitle,
-        episodes: [...showData.episodes],
-      });
-    }
+  rawShowsMap.forEach((showData, showKey) => {
+    const preferredTitle = choosePreferredSeriesTitle(showData.titleVariants);
+    mergedShowsMap.set(showKey, {
+      canonicalTitle: preferredTitle,
+      episodes: showData.episodes.map((ep) => ({
+        ...ep,
+        canonicalTitle: preferredTitle,
+        video: { ...ep.video, series_name: preferredTitle },
+      })),
+    });
   });
 
   // Construct WebSeriesDraft objects

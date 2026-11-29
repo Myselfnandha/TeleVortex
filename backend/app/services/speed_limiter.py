@@ -13,8 +13,17 @@ class SpeedLimiter:
     A speed limit of 0 or None indicates unthrottled maximum network speed (Gigabit / Fiber).
     """
 
-    def __init__(self, limit_mb_s: float = 0.0):
-        self._limit_bytes_per_sec = float(limit_mb_s) * 1024 * 1024
+    def __init__(self, limit_mb_s: float = 0.0, load_persisted: bool = False):
+        effective_mb_s = float(limit_mb_s)
+        if load_persisted:
+            try:
+                from app.services.app_settings_store import get_setting
+                saved = get_setting("upload_speed_limit_mb_s", default=None)
+                if saved is not None:
+                    effective_mb_s = max(0.0, float(saved))
+            except Exception as e:
+                logger.warning(f"Failed to load persisted upload speed limit: {e}")
+        self._limit_bytes_per_sec = effective_mb_s * 1024 * 1024
         self._tokens = float(self._limit_bytes_per_sec) if self._limit_bytes_per_sec > 0 else float("inf")
         self._last_refill = time.monotonic()
         self._lock = asyncio.Lock()
@@ -25,8 +34,8 @@ class SpeedLimiter:
             return 0.0
         return round(self._limit_bytes_per_sec / (1024 * 1024), 2)
 
-    def set_limit(self, limit_mb_s: float):
-        """Dynamically adjusts the speed cap in real-time."""
+    def set_limit(self, limit_mb_s: float, persist: bool = True):
+        """Dynamically adjusts the speed cap in real-time and persists to SQLite DB."""
         val = max(0.0, float(limit_mb_s))
         if val <= 0:
             self._limit_bytes_per_sec = 0.0
@@ -41,6 +50,12 @@ class SpeedLimiter:
                 self._tokens = min(self._tokens, self._limit_bytes_per_sec)
             self._last_refill = time.monotonic()
             logger.info(f"Bandwidth Limiter dynamically updated to {val:.1f} MB/s.")
+        if persist:
+            try:
+                from app.services.app_settings_store import set_setting
+                set_setting("upload_speed_limit_mb_s", round(val, 2) if val > 0 else 0.0)
+            except Exception as e:
+                logger.warning(f"Failed to persist upload speed limit: {e}")
 
     async def acquire(self, num_bytes: int):
         """
@@ -50,7 +65,8 @@ class SpeedLimiter:
         if self._limit_bytes_per_sec <= 0 or num_bytes <= 0:
             return
 
-        while True:
+        remaining = float(num_bytes)
+        while remaining > 0:
             async with self._lock:
                 now = time.monotonic()
                 elapsed = now - self._last_refill
@@ -63,16 +79,16 @@ class SpeedLimiter:
                         self._tokens + (elapsed * self._limit_bytes_per_sec)
                     )
 
-                if self._tokens >= num_bytes:
-                    self._tokens -= num_bytes
+                if self._tokens >= remaining:
+                    self._tokens -= remaining
                     return
-                else:
-                    # Calculate required sleep duration to accumulate the missing tokens
-                    missing = num_bytes - self._tokens
-                    sleep_time = max(0.005, missing / self._limit_bytes_per_sec)
+                if self._tokens > 0:
+                    remaining -= self._tokens
+                    self._tokens = 0.0
+                sleep_time = max(0.005, remaining / self._limit_bytes_per_sec)
 
             await asyncio.sleep(min(1.0, sleep_time))
 
 
 # Global singleton speed limiter
-speed_limiter = SpeedLimiter(limit_mb_s=0.0)
+speed_limiter = SpeedLimiter(limit_mb_s=0.0, load_persisted=True)

@@ -1,6 +1,8 @@
 import React, { useEffect, useState } from 'react';
 import { useApp } from '@/context/AppContext';
-import { api } from '@/services/api';
+import { api, ApiRequestError, toContextualError } from '@/services/api';
+import { ErrorStateBanner, type ContextualErrorInfo } from '@/components/ErrorStateBanner';
+import { readStorage, writeStorage } from '@/lib/clipboard';
 import { Button } from '@/components/ui/button';
 import { Badge } from '@/components/ui/badge';
 import { Slider } from '@/components/ui/slider';
@@ -28,70 +30,108 @@ import { TrustedDevicesCard } from '@/components/v3/TrustedDevicesCard';
 import type { SecondaryAuthStatus } from '@/types';
 
 export const SettingsView: React.FC = () => {
-  const { authStatus, setAuthModalOpen, theme, setTheme, addToast, v3User } = useApp();
+  const { authStatus, setAuthModalOpen, refreshAuth, theme, setTheme, addToast, v3User, isLocalNoAuth } = useApp();
+  const showLegacyGlobalCards = !v3User || v3User.is_admin || isLocalNoAuth;
   const [preferredPlayer, setPreferredPlayer] = useState<'vlc' | 'web'>(() => {
-    const val = localStorage.getItem('tg_player_pref');
+    const val = readStorage('tg_player_pref', 'vlc');
     return val === 'web' ? 'web' : 'vlc';
   });
   const [bufferSizeMb, setBufferSizeMb] = useState<number>(() => {
-    return Number(localStorage.getItem('tg_buffer_mb') || 4);
+    return Number(readStorage('tg_buffer_mb', '4') || 4);
   });
   const [networkCachingMs, setNetworkCachingMs] = useState<number>(() => {
-    return Number(localStorage.getItem('tg_network_caching') || 1000);
+    return Number(readStorage('tg_network_caching', '1000') || 1000);
   });
   const [subLanguage, setSubLanguage] = useState<string>(() => {
-    return localStorage.getItem('tg_sub_lang') || 'eng,tam,hin,all';
+    return readStorage('tg_sub_lang', 'eng,tam,hin,all');
   });
   const [audioLanguage, setAudioLanguage] = useState<string>(() => {
-    return localStorage.getItem('tg_audio_lang') || 'tam,eng,hin,tel,mal,kan,all';
+    return readStorage('tg_audio_lang', 'tam,eng,hin,tel,mal,kan,all');
   });
   const [cacheStatus, setCacheStatus] = useState<{ total_mb?: number; size_mb?: number; file_count?: number } | null>(null);
-  const [networkInfo, setNetworkInfo] = useState<{ local_ip?: string; port?: number; latency_ms?: number } | null>(null);
+  const [networkInfo, setNetworkInfo] = useState<{ local_ip?: string; primary_ip?: string; lan_ip?: string; port?: number; latency_ms?: number } | null>(null);
   const [offlineSaver, setOfflineSaver] = useState<boolean>(false);
+  const [togglingOffline, setTogglingOffline] = useState<boolean>(false);
+  const [togglingTurbo, setTogglingTurbo] = useState<boolean>(false);
   const [secondaryStatus, setSecondaryStatus] = useState<SecondaryAuthStatus | null>(null);
   const [secondaryModalOpen, setSecondaryModalOpen] = useState(false);
+  const [secondaryModalMode, setSecondaryModalMode] = useState<'manage' | 'add'>('manage');
   const [clearingCache, setClearingCache] = useState(false);
   const [showClearCacheConfirm, setShowClearCacheConfirm] = useState(false);
   const [showResetSettingsConfirm, setShowResetSettingsConfirm] = useState(false);
   const [pinging, setPinging] = useState(false);
   const [pingResult, setPingResult] = useState<number | null>(null);
+  const [settingsError, setSettingsError] = useState<ContextualErrorInfo | null>(null);
 
   const loadCacheStatus = async () => {
     try {
       const res = await api.getMediaCacheStatus();
       setCacheStatus(res);
-    } catch {}
+    } catch (err) {
+      if (!(err instanceof ApiRequestError && (err.status === 401 || err.status === 403))) {
+        setSettingsError(toContextualError(err, 'Media Cache Status', 'Unable to fetch disk cache status.'));
+      }
+    }
   };
 
   const loadNetworkInfo = async () => {
     try {
       const res = await api.getSystemNetwork();
       setNetworkInfo(res);
-    } catch {}
+    } catch (err) {
+      if (!(err instanceof ApiRequestError && (err.status === 401 || err.status === 403))) {
+        setSettingsError(toContextualError(err, 'Network & LAN Status', 'Unable to fetch backend network status.'));
+      }
+    }
   };
 
   const loadOfflineSaver = async () => {
     try {
       const res = await api.getOfflineSaverStatus();
       setOfflineSaver(Boolean(res?.enabled));
-    } catch {}
+    } catch (err) {
+      if (!(err instanceof ApiRequestError && (err.status === 401 || err.status === 403))) {
+        setSettingsError(toContextualError(err, 'Offline Cinema Setting', 'Unable to query Offline Saver status.'));
+      }
+    }
   };
 
   const loadSecondaryAuth = async () => {
     try {
       const res = await api.getSecondaryAuthStatus();
       setSecondaryStatus(res);
-    } catch {}
+    } catch (err) {
+      if (!(err instanceof ApiRequestError && (err.status === 401 || err.status === 403))) {
+        setSettingsError(toContextualError(err, 'Multi-Account Turbo Status', 'Unable to query Multi-Account Turbo status.'));
+      }
+    }
+  };
+
+  const handleTurboAuthSuccess = async () => {
+    await Promise.all([loadSecondaryAuth(), refreshAuth()]);
   };
 
   useEffect(() => {
-    loadCacheStatus();
-    loadNetworkInfo();
-    loadOfflineSaver();
-    loadSecondaryAuth();
+    const timer = setTimeout(() => {
+      void loadCacheStatus();
+      void loadNetworkInfo();
+      void loadOfflineSaver();
+    }, 0);
+    return () => clearTimeout(timer);
   }, []);
 
+  useEffect(() => {
+    if (!showLegacyGlobalCards) return;
+    const timer = setTimeout(() => {
+      void loadSecondaryAuth();
+    }, 0);
+    return () => clearTimeout(timer);
+  }, [authStatus?.authenticated, showLegacyGlobalCards]);
+
   const handleToggleOfflineSaver = async (enabled: boolean) => {
+    if (togglingOffline) return;
+    const prev = offlineSaver;
+    setTogglingOffline(true);
     setOfflineSaver(enabled);
     try {
       await api.toggleOfflineSaver(enabled);
@@ -103,11 +143,16 @@ export const SettingsView: React.FC = () => {
           : 'Offline stream saving disabled.',
       });
     } catch (err: any) {
+      setOfflineSaver(prev);
       addToast({ type: 'error', title: 'Error', message: err.message });
+    } finally {
+      setTogglingOffline(false);
     }
   };
 
   const handleToggleTurbo = async (enabled: boolean) => {
+    if (togglingTurbo) return;
+    setTogglingTurbo(true);
     try {
       await api.toggleSecondaryTurbo(enabled);
       setSecondaryStatus((prev) => (prev ? { ...prev, enabled } : { enabled, authenticated: false }));
@@ -120,12 +165,14 @@ export const SettingsView: React.FC = () => {
       });
     } catch (err: any) {
       addToast({ type: 'error', title: 'Error', message: err.message });
+    } finally {
+      setTogglingTurbo(false);
     }
   };
 
   const handlePlayerChange = (player: 'vlc' | 'web') => {
     setPreferredPlayer(player);
-    localStorage.setItem('tg_player_pref', player);
+    writeStorage('tg_player_pref', player);
     addToast({
       type: 'info',
       title: 'Player Saved',
@@ -136,24 +183,24 @@ export const SettingsView: React.FC = () => {
   const handleBufferChange = (val: number[]) => {
     const size = val[0] || 4;
     setBufferSizeMb(size);
-    localStorage.setItem('tg_buffer_mb', String(size));
+    writeStorage('tg_buffer_mb', String(size));
   };
 
   const handleNetworkCachingChange = (val: number[]) => {
     const ms = val[0] || 300;
     setNetworkCachingMs(ms);
-    localStorage.setItem('tg_network_caching', String(ms));
+    writeStorage('tg_network_caching', String(ms));
   };
 
   const handleSubLanguageChange = (lang: string) => {
     setSubLanguage(lang);
-    localStorage.setItem('tg_sub_lang', lang);
+    writeStorage('tg_sub_lang', lang);
     addToast({ type: 'info', title: 'Preferences', message: 'Subtitle language preferences saved.' });
   };
 
   const handleAudioLanguageChange = (lang: string) => {
     setAudioLanguage(lang);
-    localStorage.setItem('tg_audio_lang', lang);
+    writeStorage('tg_audio_lang', lang);
     addToast({ type: 'info', title: 'Preferences', message: 'Audio language preferences saved.' });
   };
 
@@ -177,15 +224,15 @@ export const SettingsView: React.FC = () => {
   const handleResetSettings = () => {
     setShowResetSettingsConfirm(false);
     setPreferredPlayer('vlc');
-    localStorage.setItem('tg_player_pref', 'vlc');
+    writeStorage('tg_player_pref', 'vlc');
     setBufferSizeMb(4);
-    localStorage.setItem('tg_buffer_mb', '4');
+    writeStorage('tg_buffer_mb', '4');
     setNetworkCachingMs(1000);
-    localStorage.setItem('tg_network_caching', '1000');
+    writeStorage('tg_network_caching', '1000');
     setSubLanguage('eng,tam,hin,all');
-    localStorage.setItem('tg_sub_lang', 'eng,tam,hin,all');
+    writeStorage('tg_sub_lang', 'eng,tam,hin,all');
     setAudioLanguage('tam,eng,hin,tel,mal,kan,all');
-    localStorage.setItem('tg_audio_lang', 'tam,eng,hin,tel,mal,kan,all');
+    writeStorage('tg_audio_lang', 'tam,eng,hin,tel,mal,kan,all');
     setTheme('cyber-emerald');
     addToast({
       type: 'success',
@@ -195,10 +242,11 @@ export const SettingsView: React.FC = () => {
   };
 
   const handleTestPing = async () => {
+    if (pinging) return;
     setPinging(true);
     const start = performance.now();
     try {
-      await fetch('/api/auth/status', { method: 'GET' });
+      await api.getAuthStatus();
       const elapsed = Math.round(performance.now() - start);
       setPingResult(elapsed);
       addToast({
@@ -206,15 +254,20 @@ export const SettingsView: React.FC = () => {
         title: 'Latency Test',
         message: `Round-trip response: ${elapsed}ms`,
       });
-    } catch {
+    } catch (err: any) {
       setPingResult(null);
+      addToast({
+        type: 'error',
+        title: 'Latency Test Failed',
+        message: err?.message || 'Unable to reach backend endpoint.',
+      });
     } finally {
       setPinging(false);
     }
   };
 
   return (
-    <div className="w-full max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 xl:px-10 py-6 space-y-6 animate-in fade-in duration-300">
+    <div className="w-full max-w-[1920px] mx-auto px-4 sm:px-6 lg:px-8 py-5 space-y-5 animate-in fade-in duration-300">
       {/* Header */}
       <div className="flex items-center gap-3">
         <div className="w-10 h-10 rounded-xl bg-primary/10 text-primary flex items-center justify-center shrink-0 shadow-inner">
@@ -228,21 +281,31 @@ export const SettingsView: React.FC = () => {
         </div>
       </div>
 
-      <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
+      {settingsError && (
+        <ErrorStateBanner
+          error={settingsError}
+          onRetry={() => {
+            setSettingsError(null);
+            void Promise.all([loadCacheStatus(), loadNetworkInfo(), loadOfflineSaver(), loadSecondaryAuth()]);
+          }}
+        />
+      )}
+
+      <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 2xl:grid-cols-4 gap-4 items-stretch">
         {/* Theme & Display Mode Card */}
-        <div className="p-5 rounded-2xl border border-border/70 bg-card/85 backdrop-blur-md shadow-sm space-y-4">
+        <div className="p-5 rounded-2xl border border-border/70 bg-card/85 backdrop-blur-md shadow-sm space-y-4 h-full flex flex-col">
           <div className="flex items-center justify-between">
             <div className="flex items-center gap-2">
-              <Sparkles className="w-4 h-4 text-emerald-400" />
+              <Sparkles className="w-4 h-4 text-emerald-600 dark:text-emerald-400" />
               <h2 className="text-sm font-semibold text-foreground">Theme & Interface Style</h2>
             </div>
             <Badge
               variant="outline"
               className={
                 theme === 'cyber-emerald'
-                  ? 'border-emerald-500/40 text-emerald-400 bg-emerald-500/10 text-[10px]'
+                  ? 'border-emerald-500/40 text-emerald-700 dark:text-emerald-400 bg-emerald-500/15 text-[10px]'
                   : theme === 'crimson-neon'
-                  ? 'border-rose-500/40 text-rose-400 bg-rose-500/10 text-[10px]'
+                  ? 'border-rose-500/40 text-rose-700 dark:text-rose-400 bg-rose-500/15 text-[10px]'
                   : 'text-[10px]'
               }
             >
@@ -256,7 +319,7 @@ export const SettingsView: React.FC = () => {
             </Badge>
           </div>
 
-          <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 pt-1">
+          <div className="grid grid-cols-2 gap-2.5 pt-1">
             <button
               onClick={() => setTheme('cyber-emerald')}
               className={`p-3 rounded-xl border text-left flex flex-col justify-between gap-2 transition-all cursor-pointer ${
@@ -331,19 +394,21 @@ export const SettingsView: React.FC = () => {
           </div>
         </div>
 
+        {showLegacyGlobalCards && (
+          <>
         {/* Telegram Account Card */}
-        <div className="p-5 rounded-2xl border border-border/70 bg-card/85 backdrop-blur-md shadow-sm space-y-4">
-          <div className="flex items-center justify-between">
-            <div className="flex items-center gap-2">
-              <ShieldCheck className="w-4 h-4 text-primary" />
-              <h2 className="text-sm font-semibold text-foreground">Telegram MTProto Session</h2>
+        <div className="p-5 rounded-2xl border border-border/70 bg-card/85 backdrop-blur-md shadow-sm space-y-4 h-full flex flex-col">
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2 min-w-0">
+              <ShieldCheck className="w-4 h-4 text-primary shrink-0" />
+              <h2 className="text-sm font-semibold text-foreground truncate">Telegram MTProto Session</h2>
             </div>
             <Badge
               variant="outline"
               className={
                 authStatus?.authenticated
-                  ? 'bg-emerald-500/10 text-emerald-400 border-emerald-500/20 text-[10px]'
-                  : 'bg-muted text-muted-foreground text-[10px]'
+                  ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-400 border-emerald-500/30 text-[10px] shrink-0'
+                  : 'bg-muted text-muted-foreground text-[10px] shrink-0'
               }
             >
               {authStatus?.authenticated ? 'Authorized' : 'Disconnected'}
@@ -354,11 +419,12 @@ export const SettingsView: React.FC = () => {
             <div className="space-y-3 pt-1">
               <div className="p-3.5 rounded-xl bg-accent/40 border border-border flex items-center gap-3">
                 <div className="w-11 h-11 rounded-full bg-primary/20 flex items-center justify-center font-bold text-primary text-base shrink-0">
-                  {authStatus.first_name ? authStatus.first_name.charAt(0).toUpperCase() : 'U'}
+                  {(authStatus.first_name && authStatus.first_name !== '.' ? authStatus.first_name : authStatus.username || 'U').charAt(0).toUpperCase()}
                 </div>
                 <div className="min-w-0">
                   <div className="text-xs font-semibold text-foreground truncate">
-                    {authStatus.first_name || 'Telegram User'}
+                    {(authStatus.first_name && authStatus.first_name.trim() !== '.' ? authStatus.first_name : null) ||
+                      (authStatus.username ? `@${authStatus.username}` : authStatus.phone || 'Telegram User')}
                   </div>
                   {authStatus.username && (
                     <div className="text-[11px] text-muted-foreground">@{authStatus.username}</div>
@@ -395,106 +461,163 @@ export const SettingsView: React.FC = () => {
           )}
         </div>
 
-        {/* Multi-Account Turbo (2x Speed) Card */}
-        <div className="p-5 rounded-2xl border border-border/70 bg-card/85 backdrop-blur-md shadow-sm space-y-4">
-          <div className="flex items-center justify-between">
-            <div className="flex items-center gap-2">
-              <div className="p-1.5 rounded-lg bg-amber-500/10 text-amber-500">
-                <Zap className="w-4 h-4 fill-amber-500/20" />
+        {/* Multi-Account Turbo Card */}
+        {(() => {
+          const turboAccounts =
+            secondaryStatus?.accounts && secondaryStatus.accounts.length > 0
+              ? secondaryStatus.accounts
+              : secondaryStatus?.authenticated && secondaryStatus.user
+              ? [{ ...secondaryStatus.user, slot: secondaryStatus.user.slot ?? 2 }]
+              : [];
+          const maxExtra = secondaryStatus?.max_extra_accounts ?? 2;
+          const primaryAuthed = secondaryStatus?.primary_authenticated ?? authStatus?.authenticated;
+          const canAddAnother = !primaryAuthed || turboAccounts.length < maxExtra;
+          const poolMultiplier = secondaryStatus?.total_logged_in ?? turboAccounts.length + (primaryAuthed ? 1 : 0);
+          const turboEnabled = secondaryStatus?.enabled ?? true;
+
+          return (
+            <div className="p-5 rounded-2xl border border-border/70 bg-card/85 backdrop-blur-md shadow-sm space-y-4 h-full flex flex-col">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2 min-w-0">
+                  <div className="p-1.5 rounded-lg bg-amber-500/10 text-amber-600 dark:text-amber-400 shrink-0">
+                    <Zap className="w-4 h-4 fill-amber-500/20" />
+                  </div>
+                  <div className="min-w-0">
+                    <h2 className="text-sm font-semibold text-foreground">
+                      Multi-Account Turbo
+                    </h2>
+                    <span className="text-[11px] text-muted-foreground leading-snug block">
+                      {Math.max(2, poolMultiplier)}x Aggregate MTProto Pool
+                    </span>
+                  </div>
+                </div>
+                <div className="flex items-center gap-2 shrink-0">
+                  <Badge
+                    variant="outline"
+                    className={
+                      turboEnabled
+                        ? 'bg-amber-500/15 text-amber-700 dark:text-amber-400 border-amber-500/30 text-[10px]'
+                        : 'bg-muted text-muted-foreground text-[10px]'
+                    }
+                  >
+                    {turboAccounts.length > 0 && turboEnabled
+                      ? `⚡ ${Math.max(2, poolMultiplier)}x Active`
+                      : turboEnabled
+                      ? '⚡ ON (Default)'
+                      : 'Paused'}
+                  </Badge>
+                  <Switch
+                    aria-label="Toggle Multi-Account Turbo Pooling"
+                    checked={turboEnabled}
+                    disabled={togglingTurbo}
+                    onCheckedChange={handleToggleTurbo}
+                    className="scale-90 cursor-pointer"
+                  />
+                </div>
               </div>
-              <div>
-                <h2 className="text-sm font-semibold text-foreground flex items-center gap-2">
-                  Multi-Account Turbo
-                </h2>
-                <span className="text-[11px] text-muted-foreground">Speed Doubler (2x Aggregate MTProto)</span>
-              </div>
-            </div>
-            <div className="flex items-center gap-2">
-              <Badge
-                variant="outline"
-                className={
-                  secondaryStatus?.authenticated && secondaryStatus?.enabled
-                    ? 'bg-amber-500/10 text-amber-400 border-amber-500/20 text-[10px]'
-                    : secondaryStatus?.authenticated
-                    ? 'bg-muted text-muted-foreground text-[10px]'
-                    : 'bg-muted text-muted-foreground text-[10px]'
-                }
-              >
-                {secondaryStatus?.authenticated && secondaryStatus?.enabled
-                  ? '⚡ 2x Active'
-                  : secondaryStatus?.authenticated
-                  ? 'Paused'
-                  : 'Ready to Connect'}
-              </Badge>
-              {secondaryStatus?.authenticated && (
-                <Switch
-                  checked={secondaryStatus.enabled}
-                  onCheckedChange={handleToggleTurbo}
-                  className="scale-90 cursor-pointer"
-                />
+
+              <p className="text-xs text-muted-foreground leading-relaxed">
+                Distribute media chunk downloads across distinct Telegram MTProto sessions to avoid single-connection bandwidth throttling.
+              </p>
+
+              {turboAccounts.length > 0 ? (
+                <div className="space-y-2.5 pt-1 flex-1 flex flex-col justify-between">
+                  <div className="space-y-2 max-h-48 overflow-y-auto pr-0.5 scrollbar-thin">
+                    {turboAccounts.map((acc) => {
+                      const cleanName =
+                        (acc.name && acc.name.trim() !== '.' ? acc.name.trim() : null) ||
+                        (acc.first_name && acc.first_name.trim() !== '.' ? acc.first_name.trim() : null) ||
+                        (acc.username ? `@${acc.username}` : null) ||
+                        acc.phone ||
+                        `Account #${acc.slot}`;
+                      const showUsername = Boolean(acc.username && cleanName !== `@${acc.username}`);
+                      const showPhone = Boolean(acc.phone && cleanName !== acc.phone);
+                      return (
+                        <div key={acc.slot} className="p-3 rounded-xl bg-accent/40 border border-border flex items-center gap-3">
+                          <div className="w-9 h-9 rounded-full bg-amber-500/20 flex items-center justify-center font-bold text-amber-600 dark:text-amber-400 text-sm shrink-0">
+                            {cleanName.replace(/^@/, '').charAt(0).toUpperCase() || acc.slot}
+                          </div>
+                          <div className="min-w-0 flex-1">
+                            <div className="flex items-center gap-1.5 flex-wrap">
+                              <span className="text-xs font-semibold text-foreground truncate">
+                                {cleanName}
+                              </span>
+                              <Badge variant="outline" className="text-[9px] bg-amber-500/15 text-amber-700 dark:text-amber-400 border-amber-500/30 py-0 px-1">
+                                #{acc.slot}
+                              </Badge>
+                              {acc.is_premium && (
+                                <Badge variant="outline" className="text-[9px] bg-primary/10 text-primary border-primary/20 py-0 px-1">
+                                  Premium
+                                </Badge>
+                              )}
+                            </div>
+                            {(showUsername || showPhone) && (
+                              <div className="flex items-center gap-2 text-[11px] text-muted-foreground">
+                                {showUsername && <span>@{acc.username}</span>}
+                                {showPhone && <span className="font-mono">{acc.phone}</span>}
+                              </div>
+                            )}
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+
+                  <div className="flex items-center gap-2 pt-1">
+                    {canAddAnother && (
+                      <Button
+                        variant="default"
+                        size="sm"
+                        onClick={() => {
+                          setSecondaryModalMode('add');
+                          setSecondaryModalOpen(true);
+                        }}
+                        className="flex-1 text-xs cursor-pointer bg-amber-600 hover:bg-amber-700 text-white border-0 shadow-sm"
+                      >
+                        <Zap className="w-3.5 h-3.5 mr-1 fill-white" />
+                        Add Another Account
+                      </Button>
+                    )}
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      onClick={() => {
+                        setSecondaryModalMode('manage');
+                        setSecondaryModalOpen(true);
+                      }}
+                      className={`${canAddAnother ? '' : 'w-full'} text-xs cursor-pointer`}
+                    >
+                      Manage ({turboAccounts.length})
+                    </Button>
+                  </div>
+                </div>
+              ) : (
+                <div className="space-y-3 pt-1">
+                  <div className="text-xs text-muted-foreground bg-accent/30 p-3 rounded-lg border border-border leading-relaxed">
+                    ⚡ Connect distinct Telegram accounts to pool chunk downloads across multiple MTProto sessions. Duplicate logins are automatically blocked.
+                  </div>
+                  <Button
+                    variant="default"
+                    size="sm"
+                    onClick={() => {
+                      setSecondaryModalMode('add');
+                      setSecondaryModalOpen(true);
+                    }}
+                    className="w-full text-xs cursor-pointer bg-amber-600 hover:bg-amber-700 text-white border-0 shadow-sm"
+                  >
+                    <Zap className="w-3.5 h-3.5 mr-1.5 fill-white" />
+                    Add Another Account (Throughput Pooling)
+                  </Button>
+                </div>
               )}
             </div>
-          </div>
-
-          <p className="text-xs text-muted-foreground leading-relaxed">
-            Distribute media chunk downloads across two independent MTProto sessions to avoid single-connection bandwidth throttling.
-          </p>
-
-          {secondaryStatus?.authenticated && secondaryStatus.user ? (
-            <div className="space-y-3 pt-1">
-              <div className="p-3.5 rounded-xl bg-accent/40 border border-border flex items-center gap-3">
-                <div className="w-11 h-11 rounded-full bg-amber-500/20 flex items-center justify-center font-bold text-amber-500 text-base shrink-0">
-                  {secondaryStatus.user.first_name ? secondaryStatus.user.first_name.charAt(0).toUpperCase() : '2'}
-                </div>
-                <div className="min-w-0 flex-1">
-                  <div className="flex items-center gap-1.5">
-                    <span className="text-xs font-semibold text-foreground truncate">
-                      {secondaryStatus.user.name || secondaryStatus.user.first_name || 'Secondary User'}
-                    </span>
-                    {secondaryStatus.user.is_premium && (
-                      <Badge variant="outline" className="text-[9px] bg-primary/10 text-primary border-primary/20 py-0 px-1">
-                        Premium
-                      </Badge>
-                    )}
-                  </div>
-                  {secondaryStatus.user.username && (
-                    <div className="text-[11px] text-muted-foreground">@{secondaryStatus.user.username}</div>
-                  )}
-                  {secondaryStatus.user.phone && (
-                    <div className="text-[11px] text-muted-foreground font-mono">{secondaryStatus.user.phone}</div>
-                  )}
-                </div>
-              </div>
-
-              <Button
-                variant="outline"
-                size="sm"
-                onClick={() => setSecondaryModalOpen(true)}
-                className="w-full text-xs cursor-pointer"
-              >
-                Manage Secondary Account
-              </Button>
-            </div>
-          ) : (
-            <div className="space-y-3 pt-1">
-              <div className="text-xs text-muted-foreground bg-accent/30 p-3 rounded-lg border border-border leading-relaxed">
-                ⚡ Connect a second Telegram account to pool chunk downloads across two MTProto sessions. Measured throughput varies by Telegram DC proximity, server allocation, and local network conditions.
-              </div>
-              <Button
-                variant="default"
-                size="sm"
-                onClick={() => setSecondaryModalOpen(true)}
-                className="w-full text-xs cursor-pointer bg-gradient-to-r from-amber-500 to-amber-600 hover:from-amber-600 hover:to-amber-700 text-white border-0 shadow-sm"
-              >
-                <Zap className="w-3.5 h-3.5 mr-1.5 fill-white" />
-                Connect Secondary Account (Throughput Pooling)
-              </Button>
-            </div>
-          )}
-        </div>
+          );
+        })()}
+          </>
+        )}
 
         {/* Media Player Engine & Buffering */}
-        <div className="p-5 rounded-2xl border border-border/70 bg-card/85 backdrop-blur-md shadow-sm space-y-4">
+        <div className="p-5 rounded-2xl border border-border/70 bg-card/85 backdrop-blur-md shadow-sm space-y-4 h-full flex flex-col">
           <div className="flex items-center gap-2">
             <Tv className="w-4 h-4 text-primary" />
             <h2 className="text-sm font-semibold text-foreground">Media Player Engine</h2>
@@ -502,8 +625,14 @@ export const SettingsView: React.FC = () => {
 
           <div className="space-y-3.5 pt-1">
             <div className="space-y-1.5">
-              <label className="text-xs text-muted-foreground">Default Playback Launcher</label>
-              <div className="grid grid-cols-2 gap-2">
+              <span id="default-playback-launcher-label" className="block text-xs text-muted-foreground">
+                Default Playback Launcher
+              </span>
+              <div
+                role="radiogroup"
+                aria-labelledby="default-playback-launcher-label"
+                className="grid grid-cols-2 gap-2"
+              >
                 {(
                   [
                     { id: 'vlc', label: 'VLC Media' },
@@ -512,6 +641,9 @@ export const SettingsView: React.FC = () => {
                 ).map((p) => (
                   <button
                     key={p.id}
+                    type="button"
+                    role="radio"
+                    aria-checked={preferredPlayer === p.id}
                     onClick={() => handlePlayerChange(p.id)}
                     className={`p-2 rounded-xl border text-xs font-medium text-center transition-all cursor-pointer ${
                       preferredPlayer === p.id
@@ -532,6 +664,7 @@ export const SettingsView: React.FC = () => {
                 <span className="font-mono font-semibold text-foreground">{bufferSizeMb} MB</span>
               </div>
               <Slider
+                aria-label="Stream buffer size in megabytes"
                 value={[bufferSizeMb]}
                 min={1}
                 max={16}
@@ -548,6 +681,7 @@ export const SettingsView: React.FC = () => {
                 <span className="font-mono font-semibold text-foreground">{networkCachingMs} ms</span>
               </div>
               <Slider
+                aria-label="Network caching latency in milliseconds"
                 value={[networkCachingMs]}
                 min={100}
                 max={2000}
@@ -560,7 +694,7 @@ export const SettingsView: React.FC = () => {
         </div>
 
         {/* Audio & Subtitle Language Preferences */}
-        <div className="p-5 rounded-2xl border border-border/70 bg-card/85 backdrop-blur-md shadow-sm space-y-4">
+        <div className="p-5 rounded-2xl border border-border/70 bg-card/85 backdrop-blur-md shadow-sm space-y-4 h-full flex flex-col">
           <div className="flex items-center gap-2">
             <Languages className="w-4 h-4 text-primary" />
             <h2 className="text-sm font-semibold text-foreground">Audio & Subtitle Tracks</h2>
@@ -568,42 +702,44 @@ export const SettingsView: React.FC = () => {
 
           <div className="space-y-3.5 pt-1">
             <div className="space-y-1.5">
-              <label className="text-xs text-muted-foreground">Preferred Subtitle Language</label>
+              <label htmlFor="settings-sub-lang" className="text-xs text-muted-foreground">Preferred Subtitle Language</label>
               <select
+                id="settings-sub-lang"
                 value={subLanguage}
                 onChange={(e) => handleSubLanguageChange(e.target.value)}
-                className="w-full h-9 rounded-lg border border-border bg-background px-3 text-xs focus:outline-none cursor-pointer font-medium"
+                className="w-full h-9 rounded-lg border border-input bg-background text-foreground px-3 text-xs focus:outline-none focus:ring-1 focus:ring-primary cursor-pointer font-medium"
               >
-                <option value="eng,tam,hin,all">English + Regional (Default)</option>
-                <option value="eng">English Only</option>
-                <option value="tam">Tamil</option>
-                <option value="hin">Hindi</option>
-                <option value="all">Auto All Tracks</option>
-                <option value="none">Disabled</option>
+                <option value="eng,tam,hin,all" className="bg-card text-foreground">English + Regional (Default)</option>
+                <option value="eng" className="bg-card text-foreground">English Only</option>
+                <option value="tam" className="bg-card text-foreground">Tamil</option>
+                <option value="hin" className="bg-card text-foreground">Hindi</option>
+                <option value="all" className="bg-card text-foreground">Auto All Tracks</option>
+                <option value="none" className="bg-card text-foreground">Disabled</option>
               </select>
             </div>
 
             <div className="space-y-1.5">
-              <label className="text-xs text-muted-foreground">Preferred Audio Language</label>
+              <label htmlFor="settings-audio-lang" className="text-xs text-muted-foreground">Preferred Audio Language</label>
               <select
+                id="settings-audio-lang"
                 value={audioLanguage}
                 onChange={(e) => handleAudioLanguageChange(e.target.value)}
-                className="w-full h-9 rounded-lg border border-border bg-background px-3 text-xs focus:outline-none cursor-pointer font-medium"
+                className="w-full h-9 rounded-lg border border-input bg-background text-foreground px-3 text-xs focus:outline-none focus:ring-1 focus:ring-primary cursor-pointer font-medium"
               >
-                <option value="tam,eng,hin,tel,mal,kan,all">Regional + English (Default)</option>
-                <option value="eng">English</option>
-                <option value="tam">Tamil</option>
-                <option value="hin">Hindi</option>
-                <option value="tel">Telugu</option>
-                <option value="mal">Malayalam</option>
-                <option value="all">Original Track</option>
+                <option value="tam,eng,hin,tel,mal,kan,all" className="bg-card text-foreground">Regional + English (Default)</option>
+                <option value="eng" className="bg-card text-foreground">English</option>
+                <option value="tam" className="bg-card text-foreground">Tamil</option>
+                <option value="hin" className="bg-card text-foreground">Hindi</option>
+                <option value="tel" className="bg-card text-foreground">Telugu</option>
+                <option value="mal" className="bg-card text-foreground">Malayalam</option>
+                <option value="all" className="bg-card text-foreground">Original Track</option>
               </select>
             </div>
           </div>
         </div>
 
         {/* Storage, Cache & Network Diagnostics */}
-        <div className="p-5 rounded-2xl border border-border/70 bg-card/85 backdrop-blur-md shadow-sm space-y-4">
+        <div className="p-5 rounded-2xl border border-border/70 bg-card/85 backdrop-blur-md shadow-sm space-y-4 h-full flex flex-col">
           <div className="flex items-center justify-between">
             <div className="flex items-center gap-2">
               <HardDrive className="w-4 h-4 text-primary" />
@@ -619,11 +755,11 @@ export const SettingsView: React.FC = () => {
           <div className="space-y-2 text-xs font-mono">
             <div className="flex items-center justify-between p-2 rounded-lg bg-accent/30">
               <span className="text-muted-foreground">Server Endpoint:</span>
-              <span className="text-foreground">{networkInfo?.local_ip || '127.0.0.1'}:{networkInfo?.port || 8088}</span>
+              <span className="text-foreground">{networkInfo?.primary_ip || networkInfo?.lan_ip || networkInfo?.local_ip || '127.0.0.1'}:{networkInfo?.port || 8088}</span>
             </div>
             <div className="flex items-center justify-between p-2 rounded-lg bg-accent/30">
               <span className="text-muted-foreground">Round-Trip Latency:</span>
-              <span className="text-emerald-400 font-semibold">
+              <span className="text-emerald-600 dark:text-emerald-400 font-semibold">
                 {pingResult !== null ? `${pingResult} ms` : pinging ? 'Measuring...' : 'Ready'}
               </span>
             </div>
@@ -652,7 +788,7 @@ export const SettingsView: React.FC = () => {
                 <span>{clearingCache ? 'Clearing...' : 'Flush Cache'}</span>
               </Button>
             ) : (
-              <div className="flex items-center gap-1 col-span-2 sm:col-span-1">
+              <div className="flex items-center gap-1.5 col-span-2">
                 <Button
                   variant="destructive"
                   size="sm"
@@ -666,7 +802,7 @@ export const SettingsView: React.FC = () => {
                   Confirm Flush
                 </Button>
                 <Button
-                  variant="ghost"
+                  variant="outline"
                   size="sm"
                   onClick={() => setShowClearCacheConfirm(false)}
                   disabled={clearingCache}
@@ -680,14 +816,16 @@ export const SettingsView: React.FC = () => {
         </div>
 
         {/* Offline Cinema Library Organizer Card */}
-        <div className="p-5 rounded-2xl border border-border/70 bg-card/85 backdrop-blur-md shadow-sm space-y-4">
+        <div className="p-5 rounded-2xl border border-border/70 bg-card/85 backdrop-blur-md shadow-sm space-y-4 h-full flex flex-col">
           <div className="flex items-center justify-between">
             <div className="flex items-center gap-2">
               <FolderDown className="w-4 h-4 text-primary" />
               <h2 className="text-sm font-semibold text-foreground">Offline Cinema Organizer</h2>
             </div>
             <Switch
+              aria-label="Toggle Offline Cinema Organizer"
               checked={offlineSaver}
+              disabled={togglingOffline}
               onCheckedChange={handleToggleOfflineSaver}
               className="cursor-pointer"
             />
@@ -700,15 +838,15 @@ export const SettingsView: React.FC = () => {
             </p>
             <div className="p-2.5 rounded-lg bg-accent/30 space-y-1 font-mono text-[11px] text-muted-foreground">
               <div className="text-foreground font-semibold">Automatic Structure:</div>
-              <div>• Movies: <span className="text-emerald-400">Movies/Title (Year)/Title.mp4</span></div>
-              <div>• TV Series: <span className="text-emerald-400">TV_Shows/Title/Season XX/Episode.mp4</span></div>
-              <div>• Subtitles: <span className="text-emerald-400">Auto-synced .srt tracks side-by-side</span></div>
+              <div>• Movies: <span className="text-emerald-700 dark:text-emerald-400">Movies/Title (Year)/Title.mp4</span></div>
+              <div>• TV Series: <span className="text-emerald-700 dark:text-emerald-400">TV_Shows/Title/Season XX/Episode.mp4</span></div>
+              <div>• Subtitles: <span className="text-emerald-700 dark:text-emerald-400">Auto-synced .srt tracks side-by-side</span></div>
             </div>
           </div>
         </div>
 
         {/* Reset All Settings to Defaults Card */}
-        <div className="p-5 rounded-2xl border border-border/70 bg-card/85 backdrop-blur-md shadow-sm space-y-4">
+        <div className="p-5 rounded-2xl border border-border/70 bg-card/85 backdrop-blur-md shadow-sm space-y-4 h-full flex flex-col">
           <div className="flex items-center gap-2">
             <RotateCcw className="w-4 h-4 text-destructive" />
             <h2 className="text-sm font-semibold text-foreground">Reset Application Settings</h2>
@@ -752,31 +890,27 @@ export const SettingsView: React.FC = () => {
             </div>
           )}
         </div>
-        {v3User && (
-          <>
-            {/* v3 Multi-Tenant Linked Accounts */}
-            <div className="md:col-span-2">
-              <AccountManagerCard />
-            </div>
-
-            {/* v3 Multi-Turbo Acceleration */}
-            <div className="md:col-span-2">
-              <MultiTurboCard />
-            </div>
-
-            {/* v3 Trusted Devices */}
-            <div className="md:col-span-2">
-              <TrustedDevicesCard />
-            </div>
-          </>
-        )}
       </div>
+
+      {v3User && (
+        <div className="grid grid-cols-1 xl:grid-cols-3 gap-4 items-stretch">
+          {/* v3 Multi-Tenant Linked Accounts */}
+          <AccountManagerCard />
+
+          {/* v3 Multi-Turbo Acceleration */}
+          <MultiTurboCard />
+
+          {/* v3 Trusted Devices */}
+          <TrustedDevicesCard />
+        </div>
+      )}
 
       <SecondaryAuthModal
         open={secondaryModalOpen}
         onOpenChange={setSecondaryModalOpen}
         status={secondaryStatus}
-        onSuccess={loadSecondaryAuth}
+        initialMode={secondaryModalMode}
+        onSuccess={handleTurboAuthSuccess}
         addToast={addToast}
       />
     </div>

@@ -24,11 +24,27 @@ sio = socketio.AsyncServer(
 
 def is_loopback_socket_environ(environ: dict) -> bool:
     """Checks if the WebSocket connection originates strictly from local loopback."""
-    for h in ("HTTP_CF_CONNECTING_IP", "HTTP_X_FORWARDED_FOR", "HTTP_X_REAL_IP"):
+    import os
+    from app.config import ENABLE_LEGACY_LOOPBACK, MULTI_TENANT_STREAMING_ENABLED
+    if not ENABLE_LEGACY_LOOPBACK or MULTI_TENANT_STREAMING_ENABLED:
+        return False
+
+    for h in (
+        "HTTP_CF_CONNECTING_IP",
+        "HTTP_X_FORWARDED_FOR",
+        "HTTP_X_REAL_IP",
+        "HTTP_FORWARDED",
+        "HTTP_VIA",
+        "HTTP_TRUE_CLIENT_IP",
+        "HTTP_X_CLIENT_IP",
+        "HTTP_X_FORWARDED_HOST",
+    ):
         if environ.get(h):
             return False
     remote_addr = environ.get("REMOTE_ADDR", "")
-    return remote_addr in ("127.0.0.1", "::1", "localhost", "testserver", "testclient")
+    is_test_env = bool(os.getenv("PYTEST_CURRENT_TEST")) or os.getenv("TG_TEST_MODE", "").lower() in ("1", "true", "yes")
+    allowed_hosts = ("127.0.0.1", "::1", "localhost", "testserver", "testclient") if is_test_env else ("127.0.0.1", "::1", "localhost")
+    return remote_addr in allowed_hosts
 
 
 async def resolve_socket_principal(environ: dict, auth: Any = None) -> Optional[Principal]:
@@ -75,9 +91,13 @@ async def resolve_socket_principal(environ: dict, auth: Any = None) -> Optional[
         return None
 
     try:
+        import app.config as cfg
         session_maker = get_sessionmaker()
         async with session_maker() as db_session:
             principal = await SessionService.validate_session(db_session, raw_token)
+            await db_session.commit()
+            if principal and cfg.DEVICE_VERIFICATION_REQUIRED and not principal.is_device_verified:
+                return None
             return principal
     except Exception as e:
         logger.debug(f"Failed to validate socket session token: {e}")
@@ -133,8 +153,6 @@ def verify_socket_auth(environ: dict, auth: Any = None) -> bool:
                 return True
             if "tg_device_token" in cookie and hmac.compare_digest(cookie["tg_device_token"].value, API_AUTH_TOKEN):
                 return True
-            if "tg_session" in cookie and len(cookie["tg_session"].value.strip()) >= 32:
-                return True
         except Exception:
             pass
 
@@ -147,7 +165,7 @@ async def connect(sid, environ, auth=None):
     # Validate origin if Origin header is present and not wildcard
     origin = environ.get("HTTP_ORIGIN")
     if origin and "*" not in CORS_ORIGINS:
-        if origin not in CORS_ORIGINS and not is_loopback_socket_environ(environ):
+        if origin not in CORS_ORIGINS:
             logger.warning(f"Rejecting socket connection from unauthorized origin: {origin}")
             raise socketio.exceptions.ConnectionRefusedError("Unauthorized origin")
 
@@ -163,33 +181,58 @@ async def connect(sid, environ, auth=None):
     if principal:
         user_room = f"user_{principal.user_id}"
         await sio.enter_room(sid, user_room)
+        if principal.is_admin:
+            await sio.enter_room(sid, "telemetry_admins")
         if principal.device_id:
             await sio.enter_room(sid, f"device_{principal.device_id}")
         await sio.save_session(sid, {
             "user_id": str(principal.user_id),
             "device_id": str(principal.device_id) if principal.device_id else None,
             "role": principal.role,
+            "is_admin": principal.is_admin,
             "display_name": principal.display_name
         })
         logger.info(f"Socket {sid} authenticated as user {principal.user_id} and joined room {user_room}")
     else:
         await sio.enter_room(sid, "legacy_admin")
-        await sio.save_session(sid, {"role": "legacy_admin"})
+        await sio.enter_room(sid, "telemetry_admins")
+        await sio.save_session(sid, {"role": "legacy_admin", "is_admin": True})
         logger.info(f"Socket {sid} joined legacy_admin room")
 
-    # Send initial snapshots
-    tasks = queue_manager.get_all_tasks()
+    is_admin_or_legacy = (principal is None) or principal.is_admin
+    scope_uid = None if is_admin_or_legacy else str(principal.user_id)
+
+    # Send initial snapshots strictly scoped to caller's tenant (admins/legacy see all)
+    tasks = queue_manager.get_all_tasks(user_id=scope_uid)
     task_snapshots = [_item_to_state_dict(t) for t in tasks]
     await sio.emit("queue:snapshot", task_snapshots, room=sid)
 
     # Send current download snapshot
     from app.services.download_manager import download_manager
-    await sio.emit("download:snapshot", download_manager.get_all_tasks(), room=sid)
+    await sio.emit("download:snapshot", download_manager.get_all_tasks(user_id=scope_uid), room=sid)
 
-    # Send sniffer snapshot
-    from app.services.sniffer_service import sniffer_service
-    await sio.emit("sniffer:status", sniffer_service.get_status(), room=sid)
-    await sio.emit("sniffer:feed_snapshot", sniffer_service.recent_feed, room=sid)
+    # Global sniffer feed/status is admin-only
+    if is_admin_or_legacy:
+        from app.services.sniffer_service import sniffer_service
+        await sio.emit("sniffer:status", sniffer_service.get_status(), room=sid)
+        await sio.emit("sniffer:feed_snapshot", sniffer_service.recent_feed, room=sid)
+
+
+async def _get_authorized_socket_session(sid: str) -> Optional[Dict[str, Any]]:
+    try:
+        sess = await sio.get_session(sid)
+        if isinstance(sess, dict) and sess.get("role"):
+            return sess
+    except Exception:
+        pass
+    return None
+
+
+def _can_access_task(sess: Dict[str, Any], task_user_id: Any) -> bool:
+    if sess.get("is_admin") or sess.get("role") in ("admin", "legacy_admin"):
+        return True
+    caller_uid = sess.get("user_id")
+    return bool(caller_uid and task_user_id and str(task_user_id) == str(caller_uid))
 
 @sio.event
 async def disconnect(sid):
@@ -197,47 +240,79 @@ async def disconnect(sid):
 
 @sio.event
 async def upload_pause(sid, data: Dict[str, Any]):
-    task_id = data.get("id")
-    if task_id:
+    sess = await _get_authorized_socket_session(sid)
+    if not sess:
+        return
+    task_id = data.get("id") if isinstance(data, dict) else None
+    item = queue_manager.tasks.get(task_id) if task_id else None
+    if item and _can_access_task(sess, getattr(item, "user_id", None)):
         queue_manager.pause_task(task_id)
 
 @sio.event
 async def upload_resume(sid, data: Dict[str, Any]):
-    task_id = data.get("id")
-    if task_id:
+    sess = await _get_authorized_socket_session(sid)
+    if not sess:
+        return
+    task_id = data.get("id") if isinstance(data, dict) else None
+    item = queue_manager.tasks.get(task_id) if task_id else None
+    if item and _can_access_task(sess, getattr(item, "user_id", None)):
         queue_manager.resume_task(task_id)
 
 @sio.event
 async def upload_cancel(sid, data: Dict[str, Any]):
-    task_id = data.get("id")
-    if task_id:
+    sess = await _get_authorized_socket_session(sid)
+    if not sess:
+        return
+    task_id = data.get("id") if isinstance(data, dict) else None
+    item = queue_manager.tasks.get(task_id) if task_id else None
+    if item and _can_access_task(sess, getattr(item, "user_id", None)):
         queue_manager.cancel_task(task_id)
 
 @sio.event
 async def download_pause(sid, data: Dict[str, Any]):
-    task_id = data.get("id")
+    sess = await _get_authorized_socket_session(sid)
+    if not sess:
+        return
+    task_id = data.get("id") if isinstance(data, dict) else None
     if task_id:
         from app.services.download_manager import download_manager
-        download_manager.pause_task(task_id)
+        task = download_manager.tasks.get(task_id)
+        if task and _can_access_task(sess, getattr(task, "user_id", None)):
+            download_manager.pause_task(task_id)
 
 @sio.event
 async def download_resume(sid, data: Dict[str, Any]):
-    task_id = data.get("id")
+    sess = await _get_authorized_socket_session(sid)
+    if not sess:
+        return
+    task_id = data.get("id") if isinstance(data, dict) else None
     if task_id:
         from app.services.download_manager import download_manager
-        download_manager.resume_task(task_id)
+        task = download_manager.tasks.get(task_id)
+        if task and _can_access_task(sess, getattr(task, "user_id", None)):
+            download_manager.resume_task(task_id)
 
 @sio.event
 async def download_cancel(sid, data: Dict[str, Any]):
-    task_id = data.get("id")
+    sess = await _get_authorized_socket_session(sid)
+    if not sess:
+        return
+    task_id = data.get("id") if isinstance(data, dict) else None
     if task_id:
         from app.services.download_manager import download_manager
-        download_manager.cancel_task(task_id)
+        task = download_manager.tasks.get(task_id)
+        if task and _can_access_task(sess, getattr(task, "user_id", None)):
+            download_manager.cancel_task(task_id)
 
 @sio.event
 @sio.on("queue:get")
 async def queue_get(sid):
-    tasks = queue_manager.get_all_tasks()
+    sess = await _get_authorized_socket_session(sid)
+    if not sess:
+        return
+    is_admin_or_legacy = bool(sess.get("is_admin") or sess.get("role") in ("admin", "legacy_admin"))
+    scope_uid = None if is_admin_or_legacy else str(sess.get("user_id"))
+    tasks = queue_manager.get_all_tasks(user_id=scope_uid)
     task_snapshots = [_item_to_state_dict(t) for t in tasks]
     await sio.emit("queue:snapshot", task_snapshots, room=sid)
 
@@ -245,6 +320,7 @@ async def queue_get(sid):
 def _item_to_state_dict(item: UploadItem) -> Dict[str, Any]:
     return {
         "id": item.id,
+        "user_id": getattr(item, "user_id", None),
         "filename": item.display_filename,
         "file_size": item.file_size,
         "mime_type": item.mime_type,
@@ -263,30 +339,52 @@ def _item_to_state_dict(item: UploadItem) -> Dict[str, Any]:
     }
 
 
-async def broadcast_task_progress(item: UploadItem):
-    """Broadcasts upload task status and progress to all connected clients."""
+async def broadcast_task_progress(item: UploadItem, user_id: Any = None):
+    """Broadcasts upload task status and progress scoped to tenant or legacy admin room."""
+    target_uid = user_id if user_id is not None else getattr(item, "user_id", None)
     payload = _item_to_state_dict(item)
-    await sio.emit("upload:progress", payload)
+    await emit_scoped_event("upload:progress", payload, user_id=target_uid)
 
 
-def broadcast_download_progress(data: dict):
-    """Broadcasts download progress synchronously or into running async loop."""
+_SOCKET_BG_TASKS: set = set()
+
+
+def _schedule_socket_emit(coro) -> None:
     import asyncio
     try:
         loop = asyncio.get_running_loop()
-        loop.create_task(sio.emit("download:progress", data))
+        task = loop.create_task(coro)
+        _SOCKET_BG_TASKS.add(task)
+
+        def _done(t):
+            _SOCKET_BG_TASKS.discard(t)
+            if not t.cancelled():
+                exc = t.exception()
+                if exc is not None:
+                    logger.debug(f"Socket emit notice: {exc}")
+
+        task.add_done_callback(_done)
     except RuntimeError:
         pass
 
 
-def broadcast_sniffer_event(event_name: str, data: Any):
-    """Broadcasts sniffer feed/status events to connected clients."""
-    import asyncio
-    try:
-        loop = asyncio.get_running_loop()
-        loop.create_task(sio.emit(f"sniffer:{event_name}", data))
-    except RuntimeError:
-        pass
+def broadcast_download_progress(data: dict, user_id: Any = None):
+    """Broadcasts download progress scoped to tenant or legacy admin room."""
+    target_uid = user_id if user_id is not None else (data.get("user_id") if isinstance(data, dict) else None)
+    room = f"user_{target_uid}" if (target_uid and str(target_uid) != "default") else "legacy_admin"
+    _schedule_socket_emit(sio.emit("download:progress", data, room=room))
+
+
+def broadcast_sniffer_event(event_name: str, data: Any, user_id: Any = None):
+    """Broadcasts sniffer feed/status events scoped to tenant or legacy admin room."""
+    room = f"user_{user_id}" if (user_id and str(user_id) != "default") else "legacy_admin"
+    _schedule_socket_emit(sio.emit(f"sniffer:{event_name}", data, room=room))
+
+
+async def emit_scoped_event(event: str, data: Any, user_id: Any = None):
+    """Emits an event to a specific tenant room, or to legacy_admin when single-tenant."""
+    room = f"user_{user_id}" if (user_id and str(user_id) != "default") else "legacy_admin"
+    await sio.emit(event, data, room=room)
 
 
 async def emit_to_user(user_id: Any, event: str, data: Any):

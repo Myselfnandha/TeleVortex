@@ -68,7 +68,10 @@ async def upload_file_turbo(
 
     total_parts = math.ceil(effective_size / part_size) if effective_size > 0 else 1
 
-    session_key = f"{file_path.resolve()}:{byte_offset}:{effective_size}"
+    client_scope = getattr(client, "_tenant_user_id", None) or getattr(client, "_turbo_slot", None) or id(client)
+    session_key = f"{client_scope}:{file_path.resolve()}:{byte_offset}:{effective_size}"
+    while len(_active_sessions) > 100:
+        _active_sessions.pop(next(iter(_active_sessions)), None)
     if session_key in _active_sessions and _active_sessions[session_key]["total_parts"] == total_parts:
         session = _active_sessions[session_key]
         file_id = session["file_id"]
@@ -112,12 +115,12 @@ async def upload_file_turbo(
                 except asyncio.QueueEmpty:
                     break
 
-                # Atomic zero-seek read at exact slice offset using Linux page cache
+                # Atomic zero-seek read offloaded off event loop
                 slice_offset = byte_offset + (part_index * part_size)
                 bytes_remaining = effective_size - (part_index * part_size)
                 read_amount = min(part_size, bytes_remaining)
 
-                chunk = os.pread(fd, read_amount, slice_offset)
+                chunk = await asyncio.to_thread(os.pread, fd, read_amount, slice_offset)
 
                 if is_big:
                     req = functions.upload.SaveBigFilePartRequest(
@@ -133,48 +136,79 @@ async def upload_file_turbo(
                         bytes=chunk
                     )
 
-                # Retry chunk if temporary network blip occurs
+                # Retry chunk if temporary network blip occurs without exhausting network retry budget on FloodWait
                 part_uploaded = False
-                for attempt in range(6):
+                net_attempt = 0
+                flood_waits = 0
+                while net_attempt < 6:
                     if cancel_event and cancel_event.is_set():
                         break
                     if pause_event:
                         await pause_event.wait()
 
-                    await rate_governor.acquire_chunk_slot(len(chunk))
+                    rust_ready = False
+                    if is_big:
+                        try:
+                            from app.services.rust_bridge import rust_bridge
+                            rust_ready = await rust_bridge.is_healthy()
+                        except Exception:
+                            rust_ready = False
+
+                    if rust_ready:
+                        await rate_governor.wait_if_cooling_down(client=client)
+                    else:
+                        await rate_governor.acquire_chunk_slot(len(chunk), client=client)
                     await speed_limiter.acquire(len(chunk))
 
                     try:
                         uploaded_via_rust = False
-                        if is_big:
+                        if rust_ready:
                             try:
+                                import uuid as _uuid_mod
                                 from app.services.rust_bridge import rust_bridge
-                                if await rust_bridge.is_healthy():
-                                    acc_idx = 1 if getattr(client, "_is_secondary_client", False) else 0
-                                    uploaded_via_rust = await rust_bridge.upload_part(
-                                        file_id=file_id,
-                                        file_part=part_index,
-                                        file_total_parts=total_parts,
-                                        chunk=chunk,
-                                        account_idx=acc_idx
-                                    )
+                                slot = getattr(client, "_turbo_slot", None)
+                                acc_idx = (slot - 1) if (isinstance(slot, int) and slot >= 1) else (1 if getattr(client, "_is_secondary_client", False) else 0)
+                                raw_t_uid = getattr(client, "_tenant_user_id", None)
+                                t_uid = (
+                                    str(raw_t_uid).strip()
+                                    if isinstance(raw_t_uid, (str, _uuid_mod.UUID)) and str(raw_t_uid).strip() not in ("", "default", "None")
+                                    else None
+                                )
+                                uploaded_via_rust = await rust_bridge.upload_part(
+                                    file_id=file_id,
+                                    file_part=part_index,
+                                    file_total_parts=total_parts,
+                                    chunk=chunk,
+                                    account_idx=acc_idx,
+                                    tenant_id=t_uid,
+                                )
                             except Exception as r_up_err:
                                 logger.debug(f"Rust upload fallback notice: {r_up_err}")
 
                         if not uploaded_via_rust:
+                            if rust_ready:
+                                await rate_governor.acquire_chunk_slot(len(chunk), client=client)
                             await client(req)
                         part_uploaded = True
                         break
                     except errors.FloodWaitError as fwe:
-                        rate_governor.report_flood_wait(fwe.seconds, reason=f"Upload FloodWait on part {part_index}")
-                        await rate_governor.wait_if_cooling_down()
-                    except Exception as err:
-                        logger.warning(
-                            f"[Turbo Worker {worker_id}] Part {part_index} network retry (attempt {attempt+1}/6): {err}"
+                        flood_waits += 1
+                        rate_governor.report_flood_wait(
+                            fwe.seconds,
+                            reason=f"Upload FloodWait on part {part_index}",
+                            client=client,
                         )
-                        if attempt >= 5:
+                        await rate_governor.wait_if_cooling_down(client=client)
+                        if flood_waits >= 8:
                             raise
-                        backoff = min(5.0, 0.4 * (1.8 ** attempt))
+                    except Exception as err:
+                        net_attempt += 1
+                        logger.warning(
+                            f"[Turbo Worker {worker_id}] Part {part_index} network retry (attempt {net_attempt}/6): {err}"
+                        )
+                        if net_attempt >= 6:
+                            raise
+                        backoff = min(5.0, 0.4 * (1.8 ** (net_attempt - 1)))
                         await asyncio.sleep(backoff)
 
                 if cancel_event and cancel_event.is_set():
@@ -190,8 +224,9 @@ async def upload_file_turbo(
                 if progress_callback:
                     try:
                         progress_callback(current_total, effective_size)
-                    except Exception:
-                        pass
+                    except Exception as prog_err:
+                        if type(prog_err).__name__ == "UploadCancelledError":
+                            raise
 
                 part_queue.task_done()
 
@@ -201,9 +236,10 @@ async def upload_file_turbo(
 
         try:
             await asyncio.gather(*tasks)
-        except Exception as e:
+        except Exception:
             for t in tasks:
                 t.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
             raise
     finally:
         os.close(fd)

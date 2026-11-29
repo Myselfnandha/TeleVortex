@@ -10,7 +10,7 @@ import urllib.request
 from pathlib import Path
 from typing import Optional, Dict, Any, Tuple, List
 
-from app.config import DATA_DIR, DEFAULT_SUBTITLE_LANG
+from app.config import DATA_DIR, DOWNLOADS_DIR, TEMP_UPLOAD_DIR, DEFAULT_SUBTITLE_LANG
 
 logger = logging.getLogger("subtitle_service")
 
@@ -23,6 +23,44 @@ class SubtitleService:
         SUBTITLES_DIR.mkdir(parents=True, exist_ok=True)
         self._active_prefetches: Dict[str, asyncio.Task] = {}
 
+    _CHANNEL_SPAM_RE = re.compile(
+        r"^(?:@[a-z0-9_]+\s*[-:|]?\s*|"
+        r"(?:vip\s*linkz+z?|sk\s*linkz*(?:\s+(?:files?|office))?|praky\s*tv|moviee?\s*man(?:\s*hd)?|"
+        r"only\s*hd\s*4\s*u?|tamilhq|sony\s*tamizh|movies?\s*tamizhaa?|trending\s*tamizhaa?s?|"
+        r"trendy\s*movies(?:\s*hub)?|gang\s*tamil(?:\s*hd)?|smile\s*upload|friday\s*universe|"
+        r"tamil\s*mob(?:\s*linkz+)?|pocket\s*tv|moviess?\s*bucket|csz\s*movies|adl\s*drama|gd\s*cs?|rg\s*movies(?:\s*links?)?|"
+        r"(?:team\s+)?tamil\s*linkz+|team\s*hdt|(?:movie|film)\s*box(?:\s*studios?)?|aha\s*linkz?|"
+        r"hotp(?:\s*-\s*files?)?|gmn(?:\s*links?)?|mc\s*series|tamizhan|1?tamilmv|tamilblasters|secl4u|"
+        r"linkz+z?|link|official)(?:\b|(?=[A-Z]))[\s:-]*|"
+        r"(?:files?|org)\b[\s:-]+)",
+        re.IGNORECASE,
+    )
+
+    def _clean_media_text(self, raw_text: str) -> str:
+        clean_t = raw_text.strip()
+        clean_t = re.sub(r"\b(19\d{2}|20\d{2})\b", " ", clean_t)
+        clean_t = re.sub(r"[\(\)\[\]\{\}]", " ", clean_t)
+        while True:
+            stripped = self._CHANNEL_SPAM_RE.sub("", clean_t).lstrip(" -:|")
+            if stripped == clean_t:
+                break
+            clean_t = stripped
+        clean_t = re.sub(
+            r"\b(720p|1080p|2160p|4k|bluray|web-?dl|webrip|x264|x265|hevc|aac\d*|dts|ddp\d*|atmos|hdrip|hdr\d*|uhd|ds4k|nf|netflix|amzn|dsnp|jhs|true|untouched|combined|remastered|clean|predvd|audios?|mkv|mp4|avi|webm|tamil|telugu|hindi|malayalam|kannada|english|org\s*audio|\d+(?:\.\d+)?\s*(?:gb|mb|kb))\b.*",
+            "",
+            clean_t,
+            flags=re.IGNORECASE,
+        ).strip()
+        clean_t = re.sub(r"\b(?:v|vol|volume)\s*\d+\s*$", "", clean_t, flags=re.IGNORECASE).strip()
+        clean_t = re.sub(r"\b(?:s\d{1,2}|season\s*\d{1,2}|complete|combined)\s*$", "", clean_t, flags=re.IGNORECASE).strip()
+        clean_t = re.sub(r"\s+", " ", clean_t).strip()
+        while True:
+            stripped = self._CHANNEL_SPAM_RE.sub("", clean_t).lstrip(" -:|")
+            if stripped == clean_t:
+                break
+            clean_t = stripped
+        return clean_t
+
     def parse_media_title(self, filename: str) -> Dict[str, Any]:
         """
         Extracts cleaned title, year, season, and episode from raw media filename.
@@ -32,32 +70,40 @@ class SubtitleService:
         clean = filename
         clean = os.path.splitext(clean)[0]
         clean = re.sub(r"[._]", " ", clean)
-        # Separate attached numbers and letters (e.g. EP08Tamil -> EP08 Tamil), except 01x02 notation
-        clean = re.sub(r"([0-9]+)(?![xX]\d+)([a-zA-Z]+)", r"\1 \2", clean).strip()
+        clean = re.sub(r"\b(v\d{1,2})(s\d{1,2})", r"\1 \2", clean, flags=re.IGNORECASE)
+        clean = re.sub(r"\b(s\d{1,2})(ep?\d{1,3})", r"\1 \2", clean, flags=re.IGNORECASE)
+        # Separate glued numbers before language tags or year/season tokens (preserve ONLYHD4U, DS4K, H264)
+        clean = re.sub(
+            r"\b((?:19|20)\d{2}|(?:s\d{1,2}\s*)?ep?\d{1,3}|\d{3,4}p)(?=[a-z]{2,})",
+            r"\1 ",
+            clean,
+            flags=re.IGNORECASE,
+        ).strip()
 
         # Check for Series Season / Episode conventions (highest precedence)
-        # 1) S01E02, S01 EP02, S01 EP 01 07, S01-EP02, S01.E02, S01E01-E04, S01 EP33 36
+        # 1) S01E02, S01 EP02, S01 EP 01 07, S01-EP02, S01.E02, S01E01-E04, S04 COMBINED EP 01 09
         # 2) Season 1 Episode 2, Season 1 Ep 2
-        # 3) 01x02, 1x02
+        # 3) 01x02, 1x02 (tight notation without spaces so "1 x2" truncated x264 never false-matches)
         # 4) Season pack: S01 Complete, Season 1 Complete
-        # 5) Standalone Episode / Part: EP01, Episode 01, Part 1, Pt 01
+        # 5) Standalone Episode: EP01, Episode 01 (exclude standalone movie "Part 1" / "part001")
         patterns = [
-            # Pattern 1: S01E02, S01 EP02, S01 EP 01 07, S01 EP33 36
-            r"(.*?)\b(?:[sS](\d{1,2}))\s*(?:[-._])?\s*(?:[eE][pP]?\s*(\d{1,3})(?:\s*[-–_]\s*(\d{1,3})|\s+(\d{1,3}))?)\b(.*)",
+            # Pattern 1: S01E02, S01 EP02, S01 EP 01 07, S04 COMBINED EP 01 09
+            r"(.*?)\b(?:[sS](\d{1,2}))\s*(?:[-._])?\s*(?:(?:combined|complete|full|pack|hdr\d*|uncut|unrated)\s+)?(?:[eE][pP]?\s*(\d{1,3})(?:\s*[-–_]\s*(\d{1,3})|\s+(\d{1,3}))?)\b(.*)",
             # Pattern 2: Season 1 Episode 2, Season 1 Ep 2
             r"(.*?)\b[sS]eason\s*(\d{1,2})\s*(?:[-._])?\s*(?:[eE]p(?:isode)?\s*(\d{1,3})(?:\s*[-–_]\s*(\d{1,3})|\s+(\d{1,3}))?)\b(.*)",
-            # Pattern 3: 01x02, 1x02, 01 x 02
-            r"(.*?)\b(\d{1,2})\s*[xX]\s*(\d{1,3})\b(.*)",
+            # Pattern 3: 01x02, 1x02
+            r"(.*?)\b(\d{1,2})[xX](\d{2,3})\b(.*)",
             # Pattern 4: Season Pack: S01 Complete, Season 1 Complete
             r"(.*?)\b(?:[sS](\d{1,2})|[sS]eason\s*(\d{1,2}))\s*(?:complete|full|pack)\b(.*)",
-            # Pattern 5: Standalone Episode: EP01, EP 01, Episode 01, Part 1, Pt 01
-            r"(.*?)\b(?:[eE][pP]?|episode|part|pt)\s*[:.\-_]?\s*(\d{1,3})(?:\s*[-–_]\s*(\d{1,3})|\s+(\d{1,3}))?\b(.*)",
+            # Pattern 5: Standalone Episode: EP01, EP 01, Episode 01
+            r"(.*?)\b(?:ep|episode)\s*[:.\-_]?\s*(\d{1,3})(?:\s*[-–_]\s*(\d{1,3})|\s+(\d{1,3}))?\b(.*)",
         ]
 
         for idx, pattern in enumerate(patterns):
             series_match = re.search(pattern, clean, re.IGNORECASE)
             if series_match:
                 raw_title = series_match.group(1).strip()
+                trailing_text = series_match.group(series_match.lastindex).strip() if series_match.lastindex else ""
                 s_num = 1
                 e_num = 1
 
@@ -73,17 +119,15 @@ class SubtitleService:
                 elif idx == 3:  # Season pack
                     s_num = int(series_match.group(2) or series_match.group(3) or 1)
                     e_num = 1
-                elif idx == 4:  # Standalone EP / Part
+                elif idx == 4:  # Standalone EP / Episode
                     s_num = 1
                     e_num = int(series_match.group(2) or 1)
 
-                # Clean release channel clutter and release tags from series title
-                clean_t = raw_title
-                clean_t = re.sub(r"^(?:vip\s*linkzz?|sklink|praky\s*tv|movieman\s*hd|onlyhd4u|tamilhq|sonytamizh|movies\s*tamizhaa|team\s*hdt|moviebox\s*studios|org|com|net|tv|hd|link|linkzz|official|tamilmv|tamilblasters)\b\s*", "", clean_t, flags=re.IGNORECASE)
-                clean_t = re.sub(r"\b(19\d{2}|20\d{2})\b", " ", clean_t)
-                clean_t = re.sub(r"[\(\)\[\]\{\}]", " ", clean_t)
-                clean_t = re.sub(r"\b(720p|1080p|2160p|4k|bluray|web-dl|webrip|x264|x265|hevc|aac|dts|hdrip|true|untouched)\b.*", "", clean_t, flags=re.IGNORECASE).strip()
-                clean_t = re.sub(r"\s+", " ", clean_t).strip()
+                clean_t = self._clean_media_text(raw_title)
+                if not clean_t and trailing_text:
+                    clean_t = self._clean_media_text(trailing_text)
+                    if clean_t and clean_t.islower():
+                        clean_t = clean_t.title()
                 title = clean_t or raw_title
 
                 return {
@@ -152,12 +196,55 @@ class SubtitleService:
         vtt_body = re.sub(r"(\d{2}:\d{2}:\d{2}),(\d{3})", r"\1.\2", srt_content)
         return f"WEBVTT\n\n{vtt_body.strip()}\n"
 
+    def _resolve_safe_ffmpeg_input(self, raw_path: str) -> Optional[str]:
+        """
+        Validates media input passed to ffprobe/ffmpeg: accepts either local proxy
+        /dl/ or /stream/ loopback HTTP URLs or local files confined under allowed dirs.
+        """
+        raw = str(raw_path or "").strip()
+        if not raw or "\x00" in raw or raw.startswith("-"):
+            return None
+        lowered = raw.lower()
+        if lowered.startswith(("http://", "https://")):
+            parsed = urllib.parse.urlparse(raw)
+            host = (parsed.hostname or "").strip().lower()
+            if (
+                host in ("127.0.0.1", "localhost", "::1")
+                and parsed.path.startswith(("/dl/", "/stream/"))
+                and not (parsed.username or parsed.password)
+            ):
+                return raw
+            logger.warning(f"Rejected non-local subtitle probe URL: {raw}")
+            return None
+        if "://" in lowered or re.match(r"^[a-z][a-z0-9+.-]*:", lowered):
+            return None
+        try:
+            candidate = Path(raw).resolve()
+            if not candidate.is_file():
+                return None
+            from app.services.stream_cache import CACHE_DIR
+            allowed_roots = (
+                CACHE_DIR.resolve(),
+                DOWNLOADS_DIR.resolve(),
+                TEMP_UPLOAD_DIR.resolve(),
+                DATA_DIR.resolve(),
+            )
+            if not any(candidate.is_relative_to(root) for root in allowed_roots):
+                logger.warning(f"Rejected out-of-bounds local subtitle probe path: {raw}")
+                return None
+            return str(candidate)
+        except Exception:
+            return None
+
     async def extract_embedded_subtitles(self, stream_url: str, filename: str) -> Dict[str, Path]:
         """
         Uses ffprobe to detect embedded subtitle tracks (SSA/ASS/SRT/VTT) and extracts them via ffmpeg.
         Returns a dictionary of language -> extracted subtitle Path.
         """
         extracted = {}
+        media_input = self._resolve_safe_ffmpeg_input(stream_url)
+        if not media_input:
+            return extracted
         clean_base = re.sub(r"[^\w\-]", "_", Path(filename).stem)
         probe_cmd = [
             "ffprobe",
@@ -165,7 +252,7 @@ class SubtitleService:
             "-select_streams", "s",
             "-show_entries", "stream=index,codec_name:stream_tags=language,title",
             "-of", "json",
-            stream_url
+            media_input
         ]
 
         try:
@@ -203,7 +290,7 @@ class SubtitleService:
                     "-hide_banner",
                     "-loglevel", "error",
                     "-vn", "-an",
-                    "-i", stream_url,
+                    "-i", media_input,
                     "-map", f"0:s:{s_idx}",
                     "-c:s", "subrip",
                     str(out_path)
@@ -262,7 +349,7 @@ class SubtitleService:
         for l in search_langs:
             target_sub = self.get_cached_subtitle_path(filename, l)
             try:
-                sub_path = await asyncio.to_thread(self._fetch_subtitle_sync, query, target_sub, l)
+                sub_path = await self._fetch_subtitle_async(query, target_sub, l)
                 if sub_path and sub_path.exists():
                     logger.info(f"✅ Auto-fetched '{l}' subtitle successfully: {sub_path.name}")
                     return sub_path
@@ -271,41 +358,45 @@ class SubtitleService:
 
         return None
 
-    def _fetch_subtitle_sync(self, query: str, target_file: Path, lang: str = "eng") -> Optional[Path]:
-        """Synchronously queries OpenSubtitles / Subtitle search endpoint."""
+    async def _fetch_subtitle_async(self, query: str, target_file: Path, lang: str = "eng") -> Optional[Path]:
+        """Asynchronously queries OpenSubtitles and downloads validated public subtitle files."""
+        import httpx
+        from app.security_utils import validate_public_http_url
+
         clean_query = urllib.parse.quote(query)
         url = f"https://rest.opensubtitles.org/search/query-{clean_query}/sublanguageid-{lang}"
-        req = urllib.request.Request(
-            url,
-            headers={
-                "User-Agent": "TGPowerSuite v3.4.0 (Mozilla/5.0)",
-                "Accept": "application/json"
-            }
-        )
+        headers = {
+            "User-Agent": "TGPowerSuite v3.4.0 (Mozilla/5.0)",
+            "Accept": "application/json",
+        }
 
         try:
-            with urllib.request.urlopen(req, timeout=5) as response:
-                if response.status == 200:
-                    data = json.loads(response.read().decode("utf-8"))
-                    if isinstance(data, list) and len(data) > 0:
-                        best = data[0]
-                        download_url = best.get("SubDownloadLink")
-                        if download_url:
-                            sub_req = urllib.request.Request(
-                                download_url,
-                                headers={"User-Agent": "TGPowerSuite v3.4.0"}
-                            )
-                            with urllib.request.urlopen(sub_req, timeout=8) as sub_res:
-                                raw_bytes = sub_res.read(2 * 1024 * 1024)
-                                try:
-                                    srt_content = gzip.decompress(raw_bytes)
-                                except Exception:
-                                    srt_content = raw_bytes
+            async with httpx.AsyncClient(timeout=6.0, follow_redirects=False) as http_client:
+                resp = await http_client.get(url, headers=headers)
+                if resp.status_code != 200:
+                    return None
+                data = resp.json()
+                if not isinstance(data, list) or not data:
+                    return None
+                download_url = str(data[0].get("SubDownloadLink") or "").strip()
+                if not download_url:
+                    return None
+                safe_dl_url = await validate_public_http_url(download_url)
+                sub_res = await http_client.get(
+                    safe_dl_url,
+                    headers={"User-Agent": "TGPowerSuite v3.4.0"},
+                )
+                if sub_res.status_code != 200:
+                    return None
+                raw_bytes = sub_res.content[: 2 * 1024 * 1024]
+                try:
+                    srt_content = gzip.decompress(raw_bytes)
+                except Exception:
+                    srt_content = raw_bytes
 
-                                if srt_content and len(srt_content) > 50:
-                                    with open(target_file, "wb") as f:
-                                        f.write(srt_content)
-                                    return target_file
+                if srt_content and len(srt_content) > 50:
+                    await asyncio.to_thread(target_file.write_bytes, srt_content)
+                    return target_file
         except Exception as e:
             logger.debug(f"OpenSubtitles API lookup skipped: {e}")
 
@@ -313,14 +404,21 @@ class SubtitleService:
 
     def trigger_prefetch(self, filename: str, stream_url: Optional[str] = None):
         """Non-blocking background prefetcher."""
+        from app.task_utils import spawn_background_task
+
         done_keys = [k for k, t in self._active_prefetches.items() if t.done()]
         for k in done_keys:
             self._active_prefetches.pop(k, None)
 
         if filename in self._active_prefetches and not self._active_prefetches[filename].done():
             return
-        task = asyncio.create_task(self.get_or_download_subtitle(filename, stream_url=stream_url))
-        self._active_prefetches[filename] = task
+        task = spawn_background_task(
+            self.get_or_download_subtitle(filename, stream_url=stream_url),
+            name=f"subtitle_prefetch_{filename[:32]}",
+            task_logger=logger,
+        )
+        if task is not None:
+            self._active_prefetches[filename] = task
 
 
 # Global singleton subtitle service

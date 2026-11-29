@@ -12,7 +12,7 @@ from telethon.errors import (
     UserIsBlockedError
 )
 from app.services.file_detector import detect_mime, categorize_file
-from app.services.thumbnail import generate_video_thumbnail
+from app.services.thumbnail import generate_video_thumbnail, probe_video_metadata_async
 from app.services.fast_uploader import upload_file_turbo
 
 logger = logging.getLogger("uploader")
@@ -72,13 +72,31 @@ async def send_file_to_telegram(
             force_document = True
             supports_streaming = False
 
-    # Thumbnail generation for videos
+    # Thumbnail & video metadata extraction so Telegram stores real duration/resolution
     thumb_path: Optional[Path] = None
-    if category == "video" and not force_document:
+    video_attributes = None
+    if category == "video":
         try:
-            thumb_path = await generate_video_thumbnail(file_path)
+            dur, w, h = await probe_video_metadata_async(file_path=file_path)
+            if dur > 0 or w > 0 or h > 0:
+                from telethon.tl.types import DocumentAttributeFilename, DocumentAttributeVideo
+                video_attributes = [
+                    DocumentAttributeVideo(
+                        duration=dur,
+                        w=w,
+                        h=h,
+                        supports_streaming=bool(supports_streaming),
+                    ),
+                    DocumentAttributeFilename(file_name=filename_to_use),
+                ]
         except Exception as e:
-            logger.warning(f"Failed to generate thumbnail: {e}")
+            logger.debug(f"Could not probe video metadata before upload: {e}")
+
+        if not force_document:
+            try:
+                thumb_path = await generate_video_thumbnail(file_path)
+            except Exception as e:
+                logger.warning(f"Failed to generate thumbnail: {e}")
 
     # Wrapped progress callback that checks cancellation
     def _safe_progress(current: int, total: int):
@@ -113,97 +131,107 @@ async def send_file_to_telegram(
         logger.error(f"Could not resolve Telegram entity for '{target_chat}': {e}")
         raise UploadFailedError(f"Could not resolve destination chat '{target_chat}': {e}")
 
-    # Retry loop for resilience
+    # Retry loop for resilience (clean temporary thumbnail only once after all retries conclude)
     attempt = 1
-    while attempt <= max_retries:
-        if cancel_event and cancel_event.is_set():
-            raise UploadCancelledError("Upload cancelled before attempt.")
+    uploaded_input_file = None
+    try:
+        while attempt <= max_retries:
+            if cancel_event and cancel_event.is_set():
+                raise UploadCancelledError("Upload cancelled before attempt.")
 
-        # Check pause event
-        if pause_event:
-            await pause_event.wait()
-
-        try:
-            logger.info(
-                f"Sending '{filename_to_use}' (slice offset={byte_offset}, len={byte_length}) to chat {target_chat} "
-                f"[Attempt {attempt}/{max_retries}] [force_doc={force_document}, mime={mime}]"
-            )
-
-            # 1. Turbo multi-connection parallel upload chunks to Telegram servers (with zero-copy slice support)
-            input_file = await upload_file_turbo(
-                client=client,
-                file_path=file_path,
-                filename=filename_to_use,
-                progress_callback=_safe_progress,
-                pause_event=pause_event,
-                cancel_event=cancel_event,
-                byte_offset=byte_offset,
-                byte_length=byte_length
-            )
-
-            # 2. Dispatch the Telegram message instantly with the uploaded file handle
-            message = await client.send_file(
-                entity=entity,
-                file=input_file,
-                caption=caption,
-                force_document=force_document,
-                supports_streaming=supports_streaming,
-                thumb=thumb_path if thumb_path and thumb_path.exists() else None,
-                file_name=filename_to_use
-            )
-
-            logger.info(f"Successfully uploaded {filename_to_use} (Message ID: {message.id})")
-            return message
-
-        except UploadPausedError:
-            logger.info(f"Upload paused for {filename_to_use}. Awaiting resume signal...")
+            # Check pause event
             if pause_event:
                 await pause_event.wait()
-            logger.info(f"Upload resumed for {filename_to_use}. Resuming upload stream...")
-            # Do not increment attempt count when paused
-            continue
 
-        except FloodWaitError as e:
-            wait_time = e.seconds + 2
-            logger.warning(f"Telegram FloodWaitError: waiting {wait_time}s before retry...")
-            if progress_callback:
-                try:
-                    progress_callback(0, file_path.stat().st_size)
-                except Exception:
-                    pass
-            await asyncio.sleep(wait_time)
-            attempt += 1
+            try:
+                logger.info(
+                    f"Sending '{filename_to_use}' (slice offset={byte_offset}, len={byte_length}) to chat {target_chat} "
+                    f"[Attempt {attempt}/{max_retries}] [force_doc={force_document}, mime={mime}]"
+                )
 
-        except FilePartsInvalidError as e:
-            logger.warning(f"FilePartsInvalidError on attempt {attempt}: {e}. Retrying in {attempt * 3}s...")
-            if attempt >= max_retries:
-                raise UploadFailedError(f"Upload failed after {max_retries} attempts: {e}") from e
-            await asyncio.sleep(attempt * 3)
-            attempt += 1
+                # 1. Turbo multi-connection parallel upload chunks to Telegram servers (with zero-copy slice support)
+                if uploaded_input_file is None:
+                    uploaded_input_file = await upload_file_turbo(
+                        client=client,
+                        file_path=file_path,
+                        filename=filename_to_use,
+                        progress_callback=_safe_progress,
+                        pause_event=pause_event,
+                        cancel_event=cancel_event,
+                        byte_offset=byte_offset,
+                        byte_length=byte_length
+                    )
 
-        except UploadCancelledError:
-            logger.info(f"Upload cancelled by user: {filename_to_use}")
-            raise
+                # 2. Dispatch the Telegram message instantly with the uploaded file handle
+                send_kwargs = {
+                    "entity": entity,
+                    "file": uploaded_input_file,
+                    "caption": caption,
+                    "force_document": force_document,
+                    "supports_streaming": supports_streaming,
+                    "thumb": thumb_path if thumb_path and thumb_path.exists() else None,
+                    "file_name": filename_to_use,
+                }
+                if video_attributes:
+                    send_kwargs["attributes"] = video_attributes
+                message = await client.send_file(**send_kwargs)
 
-        except (ChatAdminRequiredError, UserIsBlockedError) as e:
-            logger.error(f"Permission error sending to chat {target_chat}: {e}")
-            raise UploadFailedError(f"Permission denied: {e}") from e
+                logger.info(f"Successfully uploaded {filename_to_use} (Message ID: {message.id})")
+                return message
 
-        except RPCError as e:
-            logger.error(f"Telegram RPC error on attempt {attempt}: {e}")
-            if attempt >= max_retries:
-                raise UploadFailedError(f"Telegram RPC Error: {e.message if hasattr(e, 'message') else str(e)}") from e
-            await asyncio.sleep(attempt * 2)
-            attempt += 1
+            except UploadPausedError:
+                logger.info(f"Upload paused for {filename_to_use}. Awaiting resume signal...")
+                if pause_event:
+                    await pause_event.wait()
+                logger.info(f"Upload resumed for {filename_to_use}. Resuming upload stream...")
+                # Do not increment attempt count when paused
+                continue
 
-        except Exception as e:
-            logger.error(f"Unexpected upload exception on attempt {attempt}: {e}", exc_info=True)
-            if attempt >= max_retries:
-                raise UploadFailedError(f"Upload failed: {str(e)}") from e
-            await asyncio.sleep(attempt * 2)
-            attempt += 1
+            except FloodWaitError as e:
+                from app.services.rate_governor import rate_governor
+                wait_time = e.seconds + 2
+                rate_governor.report_flood_wait(e.seconds, reason=f"send_file FloodWait ({filename_to_use})", client=client)
+                logger.warning(f"Telegram FloodWaitError: waiting {wait_time}s before retry...")
+                if attempt >= max_retries:
+                    raise UploadFailedError(f"Upload blocked by Telegram FloodWait ({e.seconds}s) after {max_retries} attempts") from e
+                await asyncio.sleep(wait_time)
+                attempt += 1
 
-        finally:
-            # Clean up thumbnail if created
-            if thumb_path and thumb_path.exists():
-                thumb_path.unlink(missing_ok=True)
+            except FilePartsInvalidError as e:
+                uploaded_input_file = None
+                logger.warning(f"FilePartsInvalidError on attempt {attempt}: {e}. Retrying in {attempt * 3}s...")
+                if attempt >= max_retries:
+                    raise UploadFailedError(f"Upload failed after {max_retries} attempts: {e}") from e
+                await asyncio.sleep(attempt * 3)
+                attempt += 1
+
+            except UploadCancelledError:
+                logger.info(f"Upload cancelled by user: {filename_to_use}")
+                raise
+
+            except asyncio.CancelledError as ce:
+                if cancel_event and cancel_event.is_set():
+                    logger.info(f"Upload cancelled by user: {filename_to_use}")
+                    raise UploadCancelledError("Upload cancelled by user.") from ce
+                raise
+
+            except (ChatAdminRequiredError, UserIsBlockedError) as e:
+                logger.error(f"Permission error sending to chat {target_chat}: {e}")
+                raise UploadFailedError(f"Permission denied: {e}") from e
+
+            except RPCError as e:
+                logger.error(f"Telegram RPC error on attempt {attempt}: {e}")
+                if attempt >= max_retries:
+                    raise UploadFailedError(f"Telegram RPC Error: {e.message if hasattr(e, 'message') else str(e)}") from e
+                await asyncio.sleep(attempt * 2)
+                attempt += 1
+
+            except Exception as e:
+                logger.error(f"Unexpected upload exception on attempt {attempt}: {e}", exc_info=True)
+                if attempt >= max_retries:
+                    raise UploadFailedError(f"Upload failed: {str(e)}") from e
+                await asyncio.sleep(attempt * 2)
+                attempt += 1
+    finally:
+        if thumb_path and thumb_path.exists():
+            thumb_path.unlink(missing_ok=True)

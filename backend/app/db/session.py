@@ -95,6 +95,8 @@ def get_engine() -> AsyncEngine:
                 cursor = dbapi_connection.cursor()
                 cursor.execute("PRAGMA foreign_keys=ON;")
                 cursor.execute("PRAGMA journal_mode=WAL;")
+                cursor.execute("PRAGMA synchronous=NORMAL;")
+                cursor.execute("PRAGMA busy_timeout=10000;")
                 cursor.close()
 
     return _engine
@@ -148,6 +150,12 @@ async def init_db() -> None:
     engine = get_engine()
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
+        try:
+            await conn.execute(
+                text("CREATE UNIQUE INDEX IF NOT EXISTS ix_app_users_display_name ON app_users (display_name)")
+            )
+        except Exception as idx_err:
+            logger.debug(f"Display name unique index setup notice: {idx_err}")
     logger.info("Database schema initialized successfully.")
 
 

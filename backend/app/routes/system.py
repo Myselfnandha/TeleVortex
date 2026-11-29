@@ -1,10 +1,11 @@
+import asyncio
 import time
 import os
 import psutil
 import logging
 from typing import Dict, Any, Optional
-from fastapi import APIRouter, Depends, HTTPException, Request
-from app.auth import verify_auth
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from app.auth import verify_auth, verify_admin_auth
 import app.auth as auth_service
 from app.services.queue_manager import queue_manager
 from app.services.sniffer_service import sniffer_service
@@ -79,9 +80,25 @@ async def health_check():
 
 
 @router.get("/stats", dependencies=[Depends(verify_auth)])
-async def get_stats():
-    """Returns real-time system and throughput telemetry metrics."""
-    return get_system_telemetry()
+async def get_stats(request: Request):
+    """Returns system telemetry metrics scoped cleanly for non-admin v3 tenants."""
+    from app.auth import _get_verified_principal
+    stats = await asyncio.to_thread(get_system_telemetry)
+    principal = _get_verified_principal(request)
+    if principal is not None and not principal.is_admin:
+        uid = str(principal.user_id)
+        all_tasks = queue_manager.get_all_tasks()
+        my_tasks = [t for t in all_tasks if str(getattr(t, "user_id", "") or "") == uid]
+        my_active = [t for t in my_tasks if getattr(t, "status", None) and t.status.value == "uploading"]
+        stats["active_uploads_count"] = len(my_active)
+        stats["total_tasks_count"] = len(my_tasks)
+        stats["upload_speed_bps"] = round(sum(getattr(t, "speed", 0.0) for t in my_active), 1)
+        stats["active_proxy_streams"] = 0
+        stats["total_streamed_bytes"] = 0
+        stats["is_authenticated"] = False
+        stats["user_name"] = ""
+        stats["user_id"] = None
+    return stats
 
 
 @router.get("/network", dependencies=[Depends(verify_auth)])
@@ -93,11 +110,11 @@ async def get_network_info():
 
 
 @router.get("/qrcode", dependencies=[Depends(verify_auth)])
-async def get_qrcode(text: str):
+async def get_qrcode(text: str = Query(..., min_length=1, max_length=2048)):
     """Generates a PNG QR code for mobile scanning."""
     from app.services.network_service import network_service
     from fastapi import Response
-    png_bytes = network_service.generate_qr(text)
+    png_bytes = await asyncio.to_thread(network_service.generate_qr, text)
     return Response(
         content=png_bytes,
         media_type="image/png",
@@ -106,7 +123,7 @@ async def get_qrcode(text: str):
 
 
 @router.post("/tunnel/start")
-async def start_tunnel(request: Request, _auth = Depends(verify_auth)):
+async def start_tunnel(request: Request, _auth = Depends(verify_admin_auth)):
     """Starts Cloudflare Quick Tunnel for 1-click remote cellular streaming."""
     from app.services.network_service import network_service
     from app.config import PORT
@@ -122,13 +139,13 @@ async def start_tunnel(request: Request, _auth = Depends(verify_auth)):
 
 
 @router.post("/tunnel/stop")
-async def stop_tunnel(_auth = Depends(verify_auth)):
+async def stop_tunnel(_auth = Depends(verify_admin_auth)):
     """Stops active Cloudflare Quick Tunnel."""
     from app.services.network_service import network_service
     return await network_service.stop_cloudflare_tunnel()
 
 
-@router.get("/tunnel/status")
+@router.get("/tunnel/status", dependencies=[Depends(verify_auth)])
 async def get_tunnel_status():
     """Checks Cloudflare Quick Tunnel state."""
     from app.services.network_service import network_service

@@ -14,9 +14,9 @@ from app.services.vlc_playback import _get_signing_secret
 
 logger = logging.getLogger("playback_grants")
 
-# Use dedicated playback signing secret or session vault master key
-_RAW_KEY = os.getenv("PLAYBACK_SIGNING_SECRET", "") or os.getenv("SESSION_MASTER_KEY_B64", "") or os.getenv("SESSION_VAULT_MASTER_KEY", "")
-SIGNING_KEY = hashlib.sha256(_RAW_KEY.encode("utf-8")).digest() if _RAW_KEY else _get_signing_secret()
+# Use dedicated playback signing secret (never share VAULT/SESSION encryption keys)
+_RAW_KEY = os.getenv("PLAYBACK_SIGNING_SECRET", "").strip()
+SIGNING_KEY = hashlib.sha256(_RAW_KEY.encode("utf-8")).digest() if _RAW_KEY else hashlib.sha256(_get_signing_secret()).digest()
 
 
 @dataclass
@@ -64,7 +64,8 @@ class PlaybackGrantService:
         self.default_ttl = default_ttl_seconds
         self.max_grants = max_grants
         self._grants: Dict[str, TenantPlaybackGrant] = {}
-        self._revoked_grants: Set[str] = set()
+        # Maps revoked grant_id -> (owner_user_id, expires_at) to prevent cross-tenant DoS & bound growth
+        self._revoked_grants: Dict[str, tuple[uuid.UUID, float]] = {}
         self._lock = threading.Lock()
 
     def _sign(self, data: bytes) -> str:
@@ -132,7 +133,7 @@ class PlaybackGrantService:
         Validates token signature, expiration, non-revocation, and media scope.
         Returns TenantPlaybackGrant if valid, None otherwise.
         """
-        if not token or "." not in token:
+        if not token or token.count(".") != 1:
             return None
 
         parts = token.split(".", 1)
@@ -167,13 +168,21 @@ class PlaybackGrantService:
             logger.info(f"Playback grant {grant_id} has expired")
             return None
 
+        try:
+            user_uuid = uuid.UUID(user_id_str)
+            acc_uuid = uuid.UUID(aid_str) if aid_str else None
+        except Exception:
+            return None
+
         with self._lock:
-            if grant_id in self._revoked_grants:
+            self._prune(now)
+            rev_entry = self._revoked_grants.get(grant_id)
+            if rev_entry is not None and rev_entry[0] == user_uuid and rev_entry[1] > now:
                 logger.warning(f"Playback grant {grant_id} has been revoked")
                 return None
 
             stored_grant = self._grants.get(grant_id)
-            if stored_grant and stored_grant.revoked:
+            if stored_grant and stored_grant.revoked and stored_grant.user_id == user_uuid:
                 return None
 
         # Verify media scope
@@ -189,12 +198,6 @@ class PlaybackGrantService:
             logger.warning(f"Playback grant operation mismatch: grant={op} vs req={operation}")
             return None
 
-        try:
-            user_uuid = uuid.UUID(user_id_str)
-            acc_uuid = uuid.UUID(aid_str) if aid_str else None
-        except Exception:
-            return None
-
         return TenantPlaybackGrant(
             grant_id=grant_id,
             user_id=user_uuid,
@@ -208,27 +211,34 @@ class PlaybackGrantService:
         )
 
     def revoke_grant(self, user_id: uuid.UUID, grant_id: str) -> bool:
-        """Revokes an active grant by ID for the authorized owner."""
+        """Revokes an active grant by ID strictly for the authorized owner."""
+        now = time.time()
         with self._lock:
-            self._revoked_grants.add(grant_id)
+            self._prune(now)
             if grant_id in self._grants:
                 grant = self._grants[grant_id]
-                if grant.user_id == user_id:
-                    grant.revoked = True
-                    return True
-                else:
+                if grant.user_id != user_id:
                     return False
-            # Even if not in local memory, record in revoked set
+                grant.revoked = True
+                self._revoked_grants[grant_id] = (user_id, grant.expires_at)
+                return True
+            # For post-restart grants not in memory, scope revocation strictly to caller's user_id
+            if len(self._revoked_grants) >= self.max_grants:
+                oldest_rev = min(self._revoked_grants, key=lambda k: self._revoked_grants[k][1])
+                self._revoked_grants.pop(oldest_rev, None)
+            self._revoked_grants[grant_id] = (user_id, now + max(self.default_ttl, 86400 * 7))
             return True
 
     def revoke_all_user_grants(self, user_id: uuid.UUID) -> int:
         """Revokes all active grants belonging to a user."""
         count = 0
+        now = time.time()
         with self._lock:
+            self._prune(now)
             for gid, grant in list(self._grants.items()):
                 if grant.user_id == user_id:
                     grant.revoked = True
-                    self._revoked_grants.add(gid)
+                    self._revoked_grants[gid] = (user_id, grant.expires_at)
                     count += 1
         return count
 
@@ -244,10 +254,13 @@ class PlaybackGrantService:
         return active
 
     def _prune(self, now: float) -> None:
-        """Prunes expired grants to bound memory usage."""
+        """Prunes expired grants and expired revocation tombstones to bound memory usage."""
         expired = [gid for gid, g in self._grants.items() if g.expires_at <= now]
         for gid in expired:
             self._grants.pop(gid, None)
+        expired_rev = [gid for gid, (_, exp) in self._revoked_grants.items() if exp <= now]
+        for gid in expired_rev:
+            self._revoked_grants.pop(gid, None)
 
 
 playback_grant_service = PlaybackGrantService()

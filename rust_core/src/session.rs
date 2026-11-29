@@ -6,13 +6,16 @@ use grammers_mtsender::SenderPool;
 use grammers_session::storages::SqliteSession;
 use grammers_session::types::DcOption;
 use grammers_session::Session;
-use std::net::{Ipv4Addr, SocketAddrV4, SocketAddrV6};
+use std::collections::HashMap;
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddrV4, SocketAddrV6};
 use std::sync::Arc;
+use tokio::task::AbortHandle;
 
 #[derive(Clone, Debug)]
 pub struct TelethonSessionInfo {
     pub dc_id: i32,
     pub ipv4: SocketAddrV4,
+    pub ipv6: Option<SocketAddrV6>,
     pub auth_key: [u8; 256],
 }
 
@@ -40,10 +43,14 @@ pub fn decode_telethon_string_session(raw: &str) -> Result<TelethonSessionInfo, 
         Ok(TelethonSessionInfo {
             dc_id,
             ipv4: SocketAddrV4::new(ip, port),
+            ipv6: None,
             auth_key,
         })
     } else if bytes.len() == 275 {
         let dc_id = bytes[0] as i32;
+        let mut ip6_bytes = [0u8; 16];
+        ip6_bytes.copy_from_slice(&bytes[1..17]);
+        let ip6 = Ipv6Addr::from(ip6_bytes);
         let port = u16::from_be_bytes([bytes[17], bytes[18]]);
         let mut auth_key = [0u8; 256];
         auth_key.copy_from_slice(&bytes[19..275]);
@@ -59,6 +66,7 @@ pub fn decode_telethon_string_session(raw: &str) -> Result<TelethonSessionInfo, 
         Ok(TelethonSessionInfo {
             dc_id,
             ipv4: SocketAddrV4::new(fallback_ip, port),
+            ipv6: Some(SocketAddrV6::new(ip6, port, 0, 0)),
             auth_key,
         })
     } else {
@@ -66,14 +74,74 @@ pub fn decode_telethon_string_session(raw: &str) -> Result<TelethonSessionInfo, 
     }
 }
 
+fn fnv1a_32(input: &str) -> u32 {
+    let mut hash: u32 = 0x811c_9dc5;
+    for b in input.as_bytes() {
+        hash ^= u32::from(*b);
+        hash = hash.wrapping_mul(0x0100_0193);
+    }
+    hash
+}
+
+pub fn sanitize_tenant_component(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed == "default" || trimmed == "None" {
+        return "default".to_string();
+    }
+    let is_pure_safe = trimmed
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-');
+    if is_pure_safe {
+        return trimmed.to_string();
+    }
+    let prefix: String = trimmed
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' })
+        .take(32)
+        .collect();
+    let digest = fnv1a_32(trimmed);
+    if prefix.is_empty() {
+        format!("t_{digest:08x}")
+    } else {
+        format!("{prefix}_{digest:08x}")
+    }
+}
+
+#[allow(dead_code)]
 pub async fn create_client_from_string(
     session_str: &str,
     api_id: i32,
     account_idx: usize,
 ) -> Result<Client, String> {
+    create_client_from_string_scoped(session_str, api_id, account_idx, "default").await
+}
+
+pub async fn create_client_from_string_scoped(
+    session_str: &str,
+    api_id: i32,
+    account_idx: usize,
+    tenant_id: &str,
+) -> Result<Client, String> {
+    let (client, _handle) =
+        create_client_with_runner_scoped(session_str, api_id, account_idx, tenant_id).await?;
+    Ok(client)
+}
+
+async fn open_seeded_scoped_session(
+    session_str: &str,
+    account_idx: usize,
+    tenant_id: &str,
+) -> Result<(Arc<SqliteSession>, i32), String> {
     let info = decode_telethon_string_session(session_str)?;
-    let db_dir = std::env::var("TG_DATA_DIR")
-        .or_else(|_| std::env::var("DATA_DIR"))
+    let safe_tenant = sanitize_tenant_component(tenant_id);
+    let db_filename = if safe_tenant == "default" {
+        format!("rust_session_{account_idx}.db")
+    } else {
+        format!("rust_session_{safe_tenant}_{account_idx}.db")
+    };
+    let env_data_dir = std::env::var("TG_DATA_DIR").or_else(|_| std::env::var("DATA_DIR"));
+    let db_dir = env_data_dir
+        .as_ref()
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|_| {
             let p = std::path::Path::new("backend/data");
@@ -84,12 +152,17 @@ pub async fn create_client_from_string(
             }
         });
     if let Err(e) = std::fs::create_dir_all(&db_dir) {
-        eprintln!("Warning: could not create db_dir {db_dir:?}: {e}");
+        let is_test = cfg!(test) || std::env::var("TG_TEST_MODE").is_ok();
+        if !is_test {
+            return Err(format!("Failed to create Rust session directory {db_dir:?}: {e}"));
+        }
     }
     let db_path = if db_dir.exists() {
-        db_dir.join(format!("rust_session_{account_idx}.db"))
+        db_dir.join(&db_filename)
+    } else if cfg!(test) || std::env::var("TG_TEST_MODE").is_ok() {
+        std::env::temp_dir().join(&db_filename)
     } else {
-        std::env::temp_dir().join(format!("rust_session_{account_idx}.db"))
+        return Err(format!("Rust session directory {db_dir:?} is unavailable; set TG_DATA_DIR"));
     };
     let session = Arc::new(
         SqliteSession::open(&db_path)
@@ -130,69 +203,286 @@ pub async fn create_client_from_string(
         } else {
             SocketAddrV4::new(ip, port)
         };
+        let ipv6 = if id == info.dc_id {
+            info.ipv6
+                .unwrap_or_else(|| SocketAddrV6::new(Ipv6Addr::UNSPECIFIED, port, 0, 0))
+        } else {
+            SocketAddrV6::new(Ipv6Addr::UNSPECIFIED, port, 0, 0)
+        };
         let dc_opt = DcOption {
             id,
             ipv4,
-            ipv6: SocketAddrV6::new(std::net::Ipv6Addr::UNSPECIFIED, port, 0, 0),
+            ipv6,
             auth_key,
         };
         let _ = session.set_dc_option(&dc_opt).await;
     }
 
+    Ok((session, info.dc_id))
+}
+
+#[allow(dead_code)]
+pub async fn create_client_with_runner_scoped(
+    session_str: &str,
+    api_id: i32,
+    account_idx: usize,
+    tenant_id: &str,
+) -> Result<(Client, AbortHandle), String> {
+    let (session, _) = open_seeded_scoped_session(session_str, account_idx, tenant_id).await?;
     let pool = SenderPool::new(session, api_id);
     let handle = pool.handle;
-    tokio::spawn(pool.runner.run());
-    Ok(Client::new(handle))
+    let join_handle = tokio::spawn(pool.runner.run());
+    Ok((Client::new(handle), join_handle.abort_handle()))
+}
+
+/// Spawns isolated Bulk and Express SenderPools sharing the same SqliteSession auth keys
+/// so cancelled/abandoned bulk lookahead frames never HoL-block urgent Express seek RPCs.
+pub async fn create_dual_lane_clients_with_runner_scoped(
+    session_str: &str,
+    api_id: i32,
+    account_idx: usize,
+    tenant_id: &str,
+) -> Result<(Client, AbortHandle, Client, AbortHandle), String> {
+    let (session, _) = open_seeded_scoped_session(session_str, account_idx, tenant_id).await?;
+    let bulk_pool = SenderPool::new(Arc::clone(&session), api_id);
+    let bulk_handle = bulk_pool.handle;
+    let bulk_join = tokio::spawn(bulk_pool.runner.run());
+
+    let express_pool = SenderPool::new(session, api_id);
+    let express_handle = express_pool.handle;
+    let express_join = tokio::spawn(express_pool.runner.run());
+
+    Ok((
+        Client::new(bulk_handle),
+        bulk_join.abort_handle(),
+        Client::new(express_handle),
+        express_join.abort_handle(),
+    ))
+}
+
+struct ScopedClientEntry {
+    client: Client,
+    runner_abort: Option<AbortHandle>,
+    express_client: Option<Client>,
+    express_runner_abort: Option<AbortHandle>,
 }
 
 #[derive(Default, Clone)]
 pub struct MultiAccountSessionPool {
-    clients: Arc<tokio::sync::RwLock<Vec<Client>>>,
+    clients: Arc<tokio::sync::RwLock<HashMap<(String, usize), ScopedClientEntry>>>,
 }
 
 impl MultiAccountSessionPool {
     pub fn new() -> Self {
         Self {
-            clients: Arc::new(tokio::sync::RwLock::new(Vec::new())),
+            clients: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
         }
     }
 
-    pub async fn add_client(&self, client: Client) -> usize {
-        let mut list = self.clients.write().await;
-        list.push(client);
-        list.len()
+    pub async fn next_available_index(&self, tenant_id: &str) -> usize {
+        let map = self.clients.read().await;
+        let t = sanitize_tenant_component(tenant_id);
+        let mut next_idx = 0usize;
+        while map.contains_key(&(t.clone(), next_idx)) {
+            next_idx += 1;
+        }
+        next_idx
     }
 
-    pub async fn set_client(&self, index: usize, client: Client) -> usize {
-        let mut list = self.clients.write().await;
-        if index < list.len() {
-            list[index] = client;
-        } else {
-            while list.len() < index {
-                list.push(client.clone());
+    #[allow(dead_code)]
+    pub async fn set_scoped_client_with_runner(
+        &self,
+        tenant_id: &str,
+        index: usize,
+        client: Client,
+        runner_abort: AbortHandle,
+    ) -> usize {
+        let mut map = self.clients.write().await;
+        let t = sanitize_tenant_component(tenant_id);
+        if let Some(old) = map.insert(
+            (t.clone(), index),
+            ScopedClientEntry {
+                client,
+                runner_abort: Some(runner_abort),
+                express_client: None,
+                express_runner_abort: None,
+            },
+        ) {
+            if let Some(abort_h) = old.runner_abort {
+                abort_h.abort();
             }
-            list.push(client);
+            if let Some(abort_h) = old.express_runner_abort {
+                abort_h.abort();
+            }
         }
-        list.len()
+        map.keys().filter(|(k, _)| k == &t).count()
     }
 
+    pub async fn set_scoped_dual_clients_with_runner(
+        &self,
+        tenant_id: &str,
+        index: usize,
+        bulk_client: Client,
+        bulk_abort: AbortHandle,
+        express_client: Client,
+        express_abort: AbortHandle,
+    ) -> usize {
+        let mut map = self.clients.write().await;
+        let t = sanitize_tenant_component(tenant_id);
+        if let Some(old) = map.insert(
+            (t.clone(), index),
+            ScopedClientEntry {
+                client: bulk_client,
+                runner_abort: Some(bulk_abort),
+                express_client: Some(express_client),
+                express_runner_abort: Some(express_abort),
+            },
+        ) {
+            if let Some(abort_h) = old.runner_abort {
+                abort_h.abort();
+            }
+            if let Some(abort_h) = old.express_runner_abort {
+                abort_h.abort();
+            }
+        }
+        map.keys().filter(|(k, _)| k == &t).count()
+    }
+
+    pub async fn remove_scoped_client(
+        &self,
+        tenant_id: &str,
+        account_idx: Option<usize>,
+    ) -> usize {
+        let mut map = self.clients.write().await;
+        let t = sanitize_tenant_component(tenant_id);
+        let removed_keys: Vec<(String, usize)> = map
+            .keys()
+            .filter(|(k, idx)| k == &t && account_idx.map(|a| a == *idx).unwrap_or(true))
+            .cloned()
+            .collect();
+        let count = removed_keys.len();
+        for key in removed_keys {
+            if let Some(entry) = map.remove(&key) {
+                if let Some(abort_h) = entry.runner_abort {
+                    abort_h.abort();
+                }
+                if let Some(abort_h) = entry.express_runner_abort {
+                    abort_h.abort();
+                }
+            }
+        }
+        count
+    }
+
+    pub async fn add_scoped_client(&self, tenant_id: &str, client: Client) -> usize {
+        let mut map = self.clients.write().await;
+        let t = sanitize_tenant_component(tenant_id);
+        let mut next_idx = 0usize;
+        while map.contains_key(&(t.clone(), next_idx)) {
+            next_idx += 1;
+        }
+        map.insert(
+            (t.clone(), next_idx),
+            ScopedClientEntry {
+                client,
+                runner_abort: None,
+                express_client: None,
+                express_runner_abort: None,
+            },
+        );
+        map.keys().filter(|(k, _)| k == &t).count()
+    }
+
+    pub async fn set_scoped_client(&self, tenant_id: &str, index: usize, client: Client) -> usize {
+        let mut map = self.clients.write().await;
+        let t = sanitize_tenant_component(tenant_id);
+        if let Some(old) = map.insert(
+            (t.clone(), index),
+            ScopedClientEntry {
+                client,
+                runner_abort: None,
+                express_client: None,
+                express_runner_abort: None,
+            },
+        ) {
+            if let Some(abort_h) = old.runner_abort {
+                abort_h.abort();
+            }
+            if let Some(abort_h) = old.express_runner_abort {
+                abort_h.abort();
+            }
+        }
+        map.keys().filter(|(k, _)| k == &t).count()
+    }
+
+    pub async fn get_scoped_client(&self, tenant_id: &str, index: usize) -> Option<Client> {
+        let map = self.clients.read().await;
+        let t = sanitize_tenant_component(tenant_id);
+        map.get(&(t, index)).map(|e| e.client.clone())
+    }
+
+    pub async fn get_scoped_lane_client(
+        &self,
+        tenant_id: &str,
+        index: usize,
+        is_express: bool,
+    ) -> Option<Client> {
+        let map = self.clients.read().await;
+        let t = sanitize_tenant_component(tenant_id);
+        map.get(&(t, index)).map(|e| {
+            if is_express {
+                e.express_client.clone().unwrap_or_else(|| e.client.clone())
+            } else {
+                e.client.clone()
+            }
+        })
+    }
+
+    pub async fn scoped_count(&self, tenant_id: &str) -> usize {
+        let map = self.clients.read().await;
+        let t = sanitize_tenant_component(tenant_id);
+        map.keys().filter(|(k, _)| k == &t).count()
+    }
+
+    pub async fn scoped_indices(&self, tenant_id: &str) -> Vec<usize> {
+        let map = self.clients.read().await;
+        let t = sanitize_tenant_component(tenant_id);
+        let mut indices: Vec<usize> = map
+            .keys()
+            .filter_map(|(k, idx)| if k == &t { Some(*idx) } else { None })
+            .collect();
+        indices.sort_unstable();
+        indices
+    }
+
+    #[allow(dead_code)]
+    pub async fn add_client(&self, client: Client) -> usize {
+        self.add_scoped_client("default", client).await
+    }
+
+    #[allow(dead_code)]
+    pub async fn set_client(&self, index: usize, client: Client) -> usize {
+        self.set_scoped_client("default", index, client).await
+    }
+
+    #[allow(dead_code)]
     pub async fn get_client(&self, index: usize) -> Option<Client> {
-        let list = self.clients.read().await;
-        list.get(index).cloned()
+        self.get_scoped_client("default", index).await
     }
 
     pub async fn count(&self) -> usize {
-        let list = self.clients.read().await;
-        list.len()
+        let map = self.clients.read().await;
+        map.len()
     }
 
+    #[allow(dead_code)]
     pub async fn get_round_robin(&self, counter: usize) -> Option<Client> {
-        let list = self.clients.read().await;
-        if list.is_empty() {
-            None
-        } else {
-            Some(list[counter % list.len()].clone())
+        let indices = self.scoped_indices("default").await;
+        if indices.is_empty() {
+            return None;
         }
+        let target_idx = indices[counter % indices.len()];
+        self.get_scoped_client("default", target_idx).await
     }
 }
 
@@ -217,5 +507,21 @@ mod tests {
         assert_eq!(info.ipv4.port(), 443);
         assert_eq!(info.auth_key[0], 7);
         assert_eq!(info.auth_key[255], 7);
+    }
+
+    #[tokio::test]
+    async fn test_scoped_pool_and_tenant_component_sanitization() {
+        let bad_sanitized = sanitize_tenant_component("../bad/tenant");
+        assert!(bad_sanitized.starts_with("___bad_tenant_"));
+        assert_ne!(
+            sanitize_tenant_component("user.a"),
+            sanitize_tenant_component("user@a")
+        );
+        assert_eq!(sanitize_tenant_component("tenant_a"), "tenant_a");
+        assert_eq!(sanitize_tenant_component("   "), "default");
+
+        let pool = MultiAccountSessionPool::new();
+        assert!(pool.get_scoped_client("tenant_a", 0).await.is_none());
+        assert_eq!(pool.scoped_count("tenant_a").await, 0);
     }
 }

@@ -56,24 +56,47 @@ async def test_adversarial_lifespan_repeated_cycles_under_queued_tasks(tmp_path)
 
     from app.services.queue_manager import queue_manager
     from app.services.download_manager import download_manager
+    from app.telegram_client import TelegramClientManager
 
-    for cycle in range(5):
-        async with app.router.lifespan_context(app):
-            assert queue_manager._is_running is True
-            assert download_manager._worker_task is not None
-            for i in range(3):
-                item = UploadItem(
-                    task_id=f"adv_{cycle}_{i}",
-                    original_filename=f"adv_{i}.bin",
-                    file_path=dummy_file,
-                    chat_id="12345"
-                )
-                await queue_manager.add_task(item)
-        assert queue_manager._is_running is False
-        assert download_manager._worker_task is None
+    orig_client = TelegramClientManager._client
+    orig_ready = TelegramClientManager._is_ready
+    orig_me = TelegramClientManager._cached_me
+    orig_sec = TelegramClientManager._secondary_client
+    orig_sec_ready = TelegramClientManager._is_secondary_ready
+    orig_sec_me = TelegramClientManager._cached_secondary_me
+    orig_extra = dict(TelegramClientManager._extra_clients)
+    orig_extra_me = dict(TelegramClientManager._cached_extra_me)
 
-    current_tasks = [t for t in asyncio.all_tasks() if not t.done()]
-    assert len(current_tasks) <= 2
+    try:
+        for cycle in range(5):
+            async with app.router.lifespan_context(app):
+                assert queue_manager._is_running is True
+                assert download_manager._worker_task is not None
+                for i in range(3):
+                    item = UploadItem(
+                        task_id=f"adv_{cycle}_{i}",
+                        original_filename=f"adv_{i}.bin",
+                        file_path=dummy_file,
+                        chat_id="12345"
+                    )
+                    await queue_manager.add_task(item)
+            assert queue_manager._is_running is False
+            assert download_manager._worker_task is None
+
+        current_tasks = [t for t in asyncio.all_tasks() if not t.done()]
+        assert len(current_tasks) <= 2
+    finally:
+        TelegramClientManager._client = orig_client
+        TelegramClientManager._is_ready = orig_ready
+        TelegramClientManager._cached_me = orig_me
+        TelegramClientManager._secondary_client = orig_sec
+        TelegramClientManager._is_secondary_ready = orig_sec_ready
+        TelegramClientManager._cached_secondary_me = orig_sec_me
+        TelegramClientManager._extra_clients.clear()
+        TelegramClientManager._extra_clients.update(orig_extra)
+        TelegramClientManager._cached_extra_me.clear()
+        TelegramClientManager._cached_extra_me.update(orig_extra_me)
+        TelegramClientManager.sync_tier_limits()
 
 
 @pytest.mark.asyncio
@@ -123,6 +146,7 @@ def test_adversarial_pid_lock_isolation_and_edge_cases(tmp_path):
 
     orig_data_dir = run_module.DATA_DIR
     orig_pid_file = run_module.PID_FILE
+    orig_port = run_module.PORT
     orig_subproc = subprocess.run
 
     def mock_subprocess_run(cmd, *args, **kwargs):
@@ -142,14 +166,21 @@ def test_adversarial_pid_lock_isolation_and_edge_cases(tmp_path):
         run_module.release_pid_lock()
         assert not test_pid.exists()
 
+        import socket as _socket
         child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(10)"])
+        collision_sock = _socket.socket(_socket.AF_INET, _socket.SOCK_STREAM)
         try:
+            collision_sock.bind(("127.0.0.1", 0))
+            collision_sock.listen(1)
+            run_module.PORT = collision_sock.getsockname()[1]
             test_data.mkdir(parents=True, exist_ok=True)
             test_pid.write_text(str(child.pid))
             collision_ok, active_pid = run_module.acquire_pid_lock()
             assert collision_ok is False
             assert active_pid == child.pid
         finally:
+            collision_sock.close()
+            run_module.PORT = orig_port
             child.kill()
             child.wait()
 
@@ -173,6 +204,7 @@ def test_adversarial_pid_lock_isolation_and_edge_cases(tmp_path):
     finally:
         run_module.DATA_DIR = orig_data_dir
         run_module.PID_FILE = orig_pid_file
+        run_module.PORT = orig_port
         subprocess.run = orig_subproc
 
 

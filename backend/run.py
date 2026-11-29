@@ -183,8 +183,68 @@ def cli_status():
                 return
         print("\n  ⭕ TG Power Suite is NOT running.\n")
 
+def _terminate_matching_repo_processes():
+    """Stop orphaned server/rust sidecar processes owned by this workspace without matching wrapper shells."""
+    if sys.platform == "win32":
+        subprocess.run(["taskkill", "/F", "/IM", "tg-rust-core.exe"], capture_output=True)
+        return
+
+    my_pid = os.getpid()
+    parent_pid = os.getppid()
+    this_script = Path(__file__).resolve()
+    root_str = str(ROOT_DIR.resolve())
+    proc_root = Path("/proc")
+    if not proc_root.exists():
+        return
+
+    for entry in proc_root.iterdir():
+        if not entry.name.isdigit():
+            continue
+        pid = int(entry.name)
+        if pid in (my_pid, parent_pid):
+            continue
+        try:
+            raw_cmd = (entry / "cmdline").read_bytes()
+        except OSError:
+            continue
+        if not raw_cmd:
+            continue
+        args = [part.decode("utf-8", errors="ignore") for part in raw_cmd.split(b"\x00") if part]
+        if not args:
+            continue
+
+        exe_name = Path(args[0]).name
+        is_rust_sidecar = exe_name == "tg-rust-core" and (
+            root_str in args[0] or args[0] == "/usr/local/bin/tg-rust-core"
+        )
+        is_server_worker = False
+        if exe_name.startswith("python") and len(args) >= 2:
+            try:
+                arg_script = Path(args[1]).resolve()
+            except OSError:
+                arg_script = None
+            if arg_script == this_script and not any(
+                sub in args[2:] for sub in ("stop", "status", "logs")
+            ):
+                is_server_worker = True
+
+        if not (is_rust_sidecar or is_server_worker):
+            continue
+
+        try:
+            os.kill(pid, signal.SIGTERM)
+            for _ in range(10):
+                time.sleep(0.1)
+                if not is_pid_alive(pid):
+                    break
+            if is_pid_alive(pid):
+                os.kill(pid, signal.SIGKILL)
+        except Exception:
+            pass
+
+
 def cli_stop():
-    if sys.platform != "win32":
+    if sys.platform != "win32" and os.environ.get("TG_TEST_MODE") != "1":
         subprocess.run(["systemctl", "--user", "stop", "tg-power-suite.service", "tg-rust-core.service"], capture_output=True)
 
     pid = get_running_pid()
@@ -209,23 +269,7 @@ def cli_stop():
         except Exception as e:
             print(f"  ❌ Error stopping process: {e}\n")
 
-    if sys.platform != "win32":
-        subprocess.run(["pkill", "-f", "tg-rust-core"], capture_output=True)
-        my_pid = os.getpid()
-        try:
-            res = subprocess.run(["pgrep", "-f", "backend/run.py"], capture_output=True, text=True)
-            for p_str in res.stdout.strip().split():
-                if p_str.isdigit():
-                    p = int(p_str)
-                    if p != my_pid:
-                        try:
-                            os.kill(p, signal.SIGKILL)
-                        except Exception:
-                            pass
-        except Exception:
-            pass
-    else:
-        subprocess.run(["taskkill", "/F", "/IM", "tg-rust-core.exe"], capture_output=True)
+    _terminate_matching_repo_processes()
 
     try:
         PID_FILE.unlink(missing_ok=True)

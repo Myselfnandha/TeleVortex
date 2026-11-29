@@ -15,29 +15,33 @@ echo -e "\n${BLUE}======================================================${NC}"
 echo -e "${BLUE}  🗑️  Uninstalling TG Power Suite${NC}"
 echo -e "${BLUE}======================================================${NC}\n"
 
-# Stop and disable systemd service
-if systemctl --user is-active --quiet tg-power-suite.service 2>/dev/null; then
-    echo -e "${YELLOW}[+] Stopping systemd user service...${NC}"
-    systemctl --user stop tg-power-suite.service 2>/dev/null || true
-fi
+# Stop and disable systemd services (main + tray + rust sidecar)
+for UNIT in tg-power-suite-tray.service tg-power-suite.service tg-rust-core.service; do
+    if systemctl --user is-active --quiet "$UNIT" 2>/dev/null; then
+        echo -e "${YELLOW}[+] Stopping $UNIT...${NC}"
+        systemctl --user stop "$UNIT" 2>/dev/null || true
+    fi
+    if systemctl --user is-enabled --quiet "$UNIT" 2>/dev/null; then
+        echo -e "${YELLOW}[+] Disabling $UNIT...${NC}"
+        systemctl --user disable "$UNIT" 2>/dev/null || true
+    fi
+    if [ -f "$HOME/.config/systemd/user/$UNIT" ]; then
+        rm -f "$HOME/.config/systemd/user/$UNIT"
+        echo -e "${GREEN}[OK] Removed systemd user unit ($UNIT)${NC}"
+    fi
+done
+systemctl --user daemon-reload 2>/dev/null || true
 
-if systemctl --user is-enabled --quiet tg-power-suite.service 2>/dev/null; then
-    echo -e "${YELLOW}[+] Disabling systemd user service...${NC}"
-    systemctl --user disable tg-power-suite.service 2>/dev/null || true
-fi
-
-# Remove systemd unit
-if [ -f "$HOME/.config/systemd/user/tg-power-suite.service" ]; then
-    rm -f "$HOME/.config/systemd/user/tg-power-suite.service"
-    systemctl --user daemon-reload 2>/dev/null || true
-    echo -e "${GREEN}[OK] Removed systemd user unit${NC}"
-fi
-
-# Remove desktop launcher
-if [ -f "$HOME/.local/share/applications/tg-power-suite.desktop" ]; then
-    rm -f "$HOME/.local/share/applications/tg-power-suite.desktop"
-    echo -e "${GREEN}[OK] Removed desktop launcher${NC}"
-fi
+# Remove desktop & autostart launchers
+for DESKTOP_FILE in \
+    "$HOME/.local/share/applications/tg-power-suite.desktop" \
+    "$HOME/.local/share/applications/tg-power-suite-tray.desktop" \
+    "$HOME/.config/autostart/tg-power-suite-tray.desktop"; do
+    if [ -f "$DESKTOP_FILE" ]; then
+        rm -f "$DESKTOP_FILE"
+        echo -e "${GREEN}[OK] Removed launcher ($DESKTOP_FILE)${NC}"
+    fi
+done
 
 # Remove icon
 if [ -f "$HOME/.local/share/icons/hicolor/256x256/apps/tg-power-suite.png" ]; then

@@ -1,4 +1,4 @@
-import React, { useEffect, useState, useRef, useLayoutEffect } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useApp } from '@/context/AppContext';
 import type { TabType } from '@/types';
 import { api } from '@/services/api';
@@ -63,32 +63,35 @@ export const Header: React.FC = () => {
       ? 'dashboard'
       : activeTab;
 
-  const tabs: { id: TabType; label: string; icon: React.ReactNode; shortcut: string; badge?: React.ReactNode }[] = [
-    {
-      id: 'cinema',
-      label: 'Cinema',
-      icon: <Clapperboard className="w-4 h-4" />,
-      shortcut: '1',
-    },
-    {
-      id: 'dashboard',
-      label: 'Dashboard',
-      icon: <Radio className="w-4 h-4" />,
-      shortcut: '2',
-      badge:
-        activeUploadsCount > 0 ? (
-          <span className="w-5 h-5 rounded-full bg-primary text-primary-foreground text-[10px] font-bold flex items-center justify-center animate-in zoom-in">
-            {activeUploadsCount}
-          </span>
-        ) : null,
-    },
-    {
-      id: 'settings',
-      label: 'Settings',
-      icon: <Settings className="w-4 h-4" />,
-      shortcut: '3',
-    },
-  ];
+  const tabs: { id: TabType; label: string; icon: React.ReactNode; shortcut: string; badge?: React.ReactNode }[] = useMemo(
+    () => [
+      {
+        id: 'cinema',
+        label: 'Cinema',
+        icon: <Clapperboard className="w-4 h-4" />,
+        shortcut: '1',
+      },
+      {
+        id: 'dashboard',
+        label: 'Dashboard',
+        icon: <Radio className="w-4 h-4" />,
+        shortcut: '2',
+        badge:
+          activeUploadsCount > 0 ? (
+            <span className="w-5 h-5 rounded-full bg-primary text-primary-foreground text-[10px] font-bold flex items-center justify-center animate-in zoom-in">
+              {activeUploadsCount}
+            </span>
+          ) : null,
+      },
+      {
+        id: 'settings',
+        label: 'Settings',
+        icon: <Settings className="w-4 h-4" />,
+        shortcut: '3',
+      },
+    ],
+    [activeUploadsCount]
+  );
 
   const navRef = useRef<HTMLElement | null>(null);
   const tabRefs = useRef<Record<string, HTMLButtonElement | null>>({});
@@ -98,7 +101,7 @@ export const Header: React.FC = () => {
     ready: false,
   });
 
-  const updateIndicator = () => {
+  const updateIndicator = useCallback(() => {
     const activeEl = tabRefs.current[normalizedTab];
     if (activeEl && navRef.current) {
       setIndicator({
@@ -108,7 +111,7 @@ export const Header: React.FC = () => {
       });
       activeEl.scrollIntoView({ behavior: 'smooth', inline: 'nearest', block: 'nearest' });
     }
-  };
+  }, [normalizedTab]);
 
   useLayoutEffect(() => {
     updateIndicator();
@@ -118,7 +121,7 @@ export const Header: React.FC = () => {
       clearTimeout(timer);
       window.removeEventListener('resize', updateIndicator);
     };
-  }, [normalizedTab]);
+  }, [updateIndicator]);
 
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
@@ -127,7 +130,10 @@ export const Header: React.FC = () => {
         !target ||
         target.tagName === 'INPUT' ||
         target.tagName === 'TEXTAREA' ||
+        target.tagName === 'SELECT' ||
         target.isContentEditable ||
+        Boolean(target.closest('[role="dialog"]')) ||
+        Boolean(document.querySelector('[role="dialog"]')) ||
         e.metaKey ||
         e.ctrlKey
       ) {
@@ -156,23 +162,28 @@ export const Header: React.FC = () => {
 
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [normalizedTab, setActiveTab]);
+  }, [normalizedTab, setActiveTab, tabs]);
 
   return (
     <header className="sticky top-0 z-40 w-full border-b border-border/60 bg-card/85 backdrop-blur-xl transition-all shrink-0">
-      <div className="w-full px-3 sm:px-6 lg:px-8 h-13 sm:h-14 flex items-center justify-between gap-3">
+      <div className="w-full px-3 sm:px-6 lg:px-8 h-13 sm:h-14 flex items-center justify-between gap-2 sm:gap-3">
         {/* Brand Section */}
-        <div className="flex items-center gap-2.5 shrink-0">
-          <div className="w-8 h-8 rounded-xl bg-gradient-to-tr from-sky-500 to-emerald-500 flex items-center justify-center shadow-md shadow-sky-500/20 text-white transition-transform hover:scale-105 cursor-pointer">
+        <button
+          type="button"
+          onClick={() => setActiveTab('cinema')}
+          className="flex items-center gap-2 sm:gap-2.5 min-w-0 shrink cursor-pointer text-left rounded-lg focus-visible:ring-2 focus-visible:ring-primary focus-visible:outline-none"
+          title="Go to Cinema"
+        >
+          <div className="w-8 h-8 rounded-xl bg-gradient-to-tr from-sky-500 to-emerald-500 flex items-center justify-center shadow-md shadow-sky-500/20 text-white transition-transform hover:scale-105 shrink-0">
             <Send className="w-4 h-4 -rotate-12 translate-x-px" />
           </div>
-          <div className="flex items-center gap-2">
-            <span className="font-bold text-sm tracking-tight text-foreground">TG Power Suite</span>
-            <Badge variant="outline" className="text-[10px] px-1.5 py-0 h-4 border-sky-500/30 text-sky-400 bg-sky-500/10">
+          <div className="flex items-center gap-1.5 sm:gap-2 min-w-0">
+            <span className="font-bold text-xs sm:text-sm tracking-tight text-foreground truncate">TG Power Suite</span>
+            <Badge variant="outline" className="text-[10px] px-1.5 py-0 h-4 border-primary/35 text-primary bg-primary/10 shrink-0">
               PRO
             </Badge>
           </div>
-        </div>
+        </button>
 
         {/* Slidable ReUI Navigation Quick Access */}
         <div className="hidden md:flex items-center max-w-full overflow-hidden">
@@ -233,7 +244,7 @@ export const Header: React.FC = () => {
         </div>
 
         {/* Right Action Items */}
-        <div className="flex items-center gap-2">
+        <div className="flex items-center gap-1.5 sm:gap-2 shrink-0 min-w-0">
           {/* PWA Install Button */}
           {installPrompt && (
             <Button
@@ -329,23 +340,33 @@ export const Header: React.FC = () => {
           {/* Telegram MTProto Auth Status Button (Visible when logged into v3 or local loopback mode) */}
           {(v3User || isLocalNoAuth) && (
             <button
-              onClick={() => setAuthModalOpen(true)}
+              onClick={() => {
+                if (v3User && !v3User.is_admin && !isLocalNoAuth) {
+                  setActiveTab('settings');
+                } else {
+                  setAuthModalOpen(true);
+                }
+              }}
               aria-label={
-                authStatus?.authenticated
-                  ? `Telegram account connected as ${authStatus.first_name || authStatus.username || 'user'}. Click to manage session`
-                  : 'Connect Telegram account via QR or phone'
+                v3User && !v3User.is_admin && !isLocalNoAuth
+                  ? 'Manage linked Telegram accounts in Settings'
+                  : authStatus?.authenticated
+                    ? `Telegram account connected as ${authStatus.first_name || authStatus.username || 'user'}. Click to manage session`
+                    : 'Connect Telegram account via QR or phone'
               }
               className={`flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl border text-xs font-medium transition-all duration-200 cursor-pointer focus-visible:ring-2 focus-visible:ring-primary focus-visible:outline-none ${
-                authStatus?.authenticated
-                  ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-400 hover:bg-emerald-500/20 shadow-xs'
+                authStatus?.authenticated || v3User
+                  ? 'bg-emerald-500/10 border-emerald-500/35 text-emerald-700 dark:text-emerald-400 hover:bg-emerald-500/20 shadow-xs'
                   : 'bg-primary text-primary-foreground hover:opacity-90 shadow-sm'
               }`}
             >
               <ShieldCheck className="w-3.5 h-3.5 shrink-0" />
               <span className="truncate max-w-[130px]">
-                {authStatus?.authenticated
-                  ? authStatus.first_name || authStatus.username || 'Authorized'
-                  : 'Connect Telegram'}
+                {v3User && !v3User.is_admin && !isLocalNoAuth
+                  ? 'Linked Accounts'
+                  : authStatus?.authenticated
+                    ? authStatus.first_name || authStatus.username || 'Authorized'
+                    : 'Connect Telegram'}
               </span>
             </button>
           )}

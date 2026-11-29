@@ -58,6 +58,7 @@
 }
 
 :root {
+    color-scheme: light;
     --background: oklch(1 0 0);
     --foreground: oklch(0.145 0 0);
     --card: oklch(1 0 0);
@@ -102,6 +103,7 @@
 }
 
 .dark {
+    color-scheme: dark;
     --background: oklch(0.145 0 0);
     --foreground: oklch(0.985 0 0);
     --card: oklch(0.205 0 0);
@@ -145,6 +147,7 @@
 }
 
 .cyber-emerald {
+    color-scheme: dark;
     --background: oklch(0.12 0.025 240);
     --foreground: oklch(0.97 0.01 160);
     --card: oklch(0.155 0.03 235 / 85%);
@@ -176,9 +179,19 @@
     --sidebar-accent-foreground: oklch(0.95 0.04 160);
     --sidebar-border: oklch(0.38 0.07 175 / 30%);
     --sidebar-ring: oklch(0.75 0.20 160);
+    --destructive-foreground: var(--color-red-400);
+    --success: var(--color-emerald-500);
+    --success-foreground: var(--color-emerald-400);
+    --info: var(--color-cyan-500);
+    --info-foreground: var(--color-cyan-400);
+    --warning: var(--color-amber-500);
+    --warning-foreground: var(--color-amber-400);
+    --invert: var(--color-zinc-800);
+    --invert-foreground: var(--color-zinc-50);
 }
 
 .crimson-neon {
+    color-scheme: dark;
     --background: oklch(0.12 0.03 340);
     --foreground: oklch(0.98 0.01 350);
     --card: oklch(0.155 0.035 345 / 85%);
@@ -210,6 +223,15 @@
     --sidebar-accent-foreground: oklch(0.98 0.03 350);
     --sidebar-border: oklch(0.42 0.09 18 / 32%);
     --sidebar-ring: oklch(0.68 0.24 18);
+    --destructive-foreground: var(--color-red-400);
+    --success: var(--color-emerald-500);
+    --success-foreground: var(--color-emerald-400);
+    --info: var(--color-sky-500);
+    --info-foreground: var(--color-sky-400);
+    --warning: var(--color-amber-500);
+    --warning-foreground: var(--color-amber-400);
+    --invert: var(--color-zinc-800);
+    --invert-foreground: var(--color-zinc-50);
 }
 
 .crimson-grid {
@@ -257,34 +279,50 @@
   contain: layout style paint;
 }
 
+/* Smooth GPU-composited scroll container & zero nested card blur readbacks */
+.cinema-scroll-smooth {
+  scroll-behavior: smooth;
+  overscroll-behavior-y: contain;
+  -webkit-overflow-scrolling: touch;
+  will-change: scroll-position;
+}
+
+.cinema-date-panel,
+.cinema-date-panel .cinema-media-card,
+.cinema-media-card .backdrop-blur-md {
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+}
+
 /* Continuous Row-Major Cross-Date Panels Flow */
 .cinema-date-panels-flow {
   display: flex;
-  flex-wrap: wrap;
+  flex-direction: column;
   gap: 16px;
+  width: 100%;
+}
+
+.cinema-date-row {
+  display: flex;
+  flex-wrap: nowrap;
   align-items: stretch;
   width: 100%;
 }
 
 .cinema-date-panel {
+  min-width: 0;
   display: flex;
   flex-direction: column;
   transition: transform 0.15s ease, opacity 0.15s ease;
 }
 
-@media (max-width: 640px) {
-  .cinema-date-panel {
-    max-width: 100% !important;
-    flex: 1 1 100% !important;
-  }
-}
-
-/* Single Continuous Row-Major Cross-Date Media Grid */
+/* Single Continuous Uniform Media Grid */
 .cinema-cross-date-grid {
   display: grid;
   width: 100%;
-  grid-template-columns: repeat(auto-fill, minmax(min(100%, 220px), 1fr));
-  gap: 16px;
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 225px), 1fr));
+  grid-auto-rows: 1fr;
+  gap: 14px;
   align-items: stretch;
 }
 
@@ -294,22 +332,26 @@
 }
 
 .cinema-cross-date-grid-fit {
-  grid-template-columns: repeat(auto-fill, minmax(min(100%, 180px), 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 190px), 1fr));
+  grid-auto-rows: 1fr;
   gap: 12px;
 }
 
 .cinema-cross-date-grid-dense {
-  grid-template-columns: repeat(auto-fill, minmax(min(100%, 220px), 1fr));
-  gap: 16px;
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 225px), 1fr));
+  grid-auto-rows: 1fr;
+  gap: 14px;
 }
 
 .cinema-cross-date-grid-large {
   grid-template-columns: repeat(auto-fill, minmax(min(100%, 280px), 1fr));
+  grid-auto-rows: 1fr;
   gap: 16px;
 }
 
 .cinema-media-card {
   width: 100%;
+  height: 100%;
   min-width: 0;
   display: flex;
   flex-direction: column;
@@ -343,6 +385,17 @@
 * {
   scrollbar-width: thin;
   scrollbar-color: color-mix(in srgb, var(--foreground) 20%, transparent) transparent;
+}
+
+.scrollbar-none {
+  scrollbar-width: none !important;
+  -ms-overflow-style: none !important;
+}
+
+.scrollbar-none::-webkit-scrollbar {
+  display: none !important;
+  width: 0 !important;
+  height: 0 !important;
 }
 
 /* Mobile & Low-Power Performance Optimizations */
@@ -380,4 +433,26 @@
     transition-duration: 0.01ms !important;
     scroll-behavior: auto !important;
   }
+}
+
+/* Disable mismatched component transitions during atomic theme switching */
+.theme-switching,
+.theme-switching *,
+.theme-switching *::before,
+.theme-switching *::after {
+  transition: none !important;
+}
+
+@keyframes tg-progress-slide {
+  0% {
+    transform: translateX(-110%);
+  }
+  100% {
+    transform: translateX(280%);
+  }
+}
+
+.tg-progress-indeterminate {
+  width: 38%;
+  animation: tg-progress-slide 1.3s cubic-bezier(0.4, 0, 0.2, 1) infinite;
 }

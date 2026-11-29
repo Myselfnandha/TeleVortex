@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect, useRef, useCallback } from 'react';
 import { useApp } from '@/context/AppContext';
 import { api } from '@/services/api';
 import {
@@ -14,6 +14,7 @@ import { Badge } from '@/components/ui/badge';
 import {
   AlertTriangle,
   KeyRound,
+  Loader2,
   Lock,
   LogOut,
   Phone,
@@ -22,6 +23,12 @@ import {
   ShieldCheck,
   Smartphone,
 } from 'lucide-react';
+import {
+  QrExpiryBar,
+  QrScannedOverlay,
+  TwoFactorStatusBanner,
+} from '@/components/QrStatusIndicator';
+import { useQrCountdown } from '@/hooks/useQrCountdown';
 
 export const AuthModal: React.FC = () => {
   const { isAuthModalOpen, setAuthModalOpen, authStatus, refreshAuth, addToast } = useApp();
@@ -41,16 +48,46 @@ export const AuthModal: React.FC = () => {
   const [qrLoading, setQrLoading] = useState(false);
   const [qrExpired, setQrExpired] = useState(false);
   const [qrError, setQrError] = useState<string | null>(null);
+  const [qrExpiresAt, setQrExpiresAt] = useState<number | null>(null);
+  const [qrExpiresIn, setQrExpiresIn] = useState<number | null>(null);
+  const [qrScanned, setQrScanned] = useState<boolean>(false);
   const [isApproving, setIsApproving] = useState<boolean>(false);
+  const [twoFactorOrigin, setTwoFactorOrigin] = useState<'qr' | 'code'>('code');
+  const [twoFactorHint, setTwoFactorHint] = useState<string | null>(null);
   const pollTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
-
+  const approveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const qrStartInFlightRef = useRef(false);
+  const modalOpenRef = useRef(isAuthModalOpen);
   useEffect(() => {
+    modalOpenRef.current = isAuthModalOpen;
+  }, [isAuthModalOpen]);
+
+  const isQrTimerActive =
+    isAuthModalOpen &&
+    !authStatus?.authenticated &&
+    loginMethod === 'qr' &&
+    step !== '2fa' &&
+    Boolean(qrImage) &&
+    !qrExpired &&
+    !qrError &&
+    !qrScanned &&
+    !isApproving;
+
+  const { remainingSecs, totalSecs, progressPct } = useQrCountdown({
+    active: isQrTimerActive,
+    expiresAt: qrExpiresAt,
+    expiresIn: qrExpiresIn,
+  });
+
+  const [prevAuthPhone, setPrevAuthPhone] = useState(authStatus?.phone);
+  if (authStatus?.phone !== prevAuthPhone) {
+    setPrevAuthPhone(authStatus?.phone);
     if (!phone && authStatus?.phone) {
       setPhone(authStatus.phone);
     }
-  }, [authStatus?.phone]);
+  }
 
-  const resetForm = () => {
+  const resetForm = useCallback(() => {
     setLoginMethod('qr');
     setStep('phone');
     setPhone('');
@@ -60,29 +97,47 @@ export const AuthModal: React.FC = () => {
     setError(null);
     setShowLogoutConfirm(false);
     setQrImage(null);
+    setQrLoading(false);
     setQrExpired(false);
     setQrError(null);
-  };
+    setQrExpiresAt(null);
+    setQrExpiresIn(null);
+    setQrScanned(false);
+    setIsApproving(false);
+    setTwoFactorOrigin('code');
+    setTwoFactorHint(null);
+    qrStartInFlightRef.current = false;
+  }, []);
 
-  const clearQrTimer = () => {
+  const clearQrTimer = useCallback(() => {
     if (pollTimerRef.current) {
       clearInterval(pollTimerRef.current);
       pollTimerRef.current = null;
     }
-  };
+    if (approveTimerRef.current) {
+      clearTimeout(approveTimerRef.current);
+      approveTimerRef.current = null;
+    }
+  }, []);
 
   // Start QR Code generation
-  const handleStartQr = async () => {
+  const handleStartQr = useCallback(async () => {
+    if (qrStartInFlightRef.current) return;
+    qrStartInFlightRef.current = true;
     clearQrTimer();
     setQrLoading(true);
     setQrExpired(false);
     setQrError(null);
+    setQrScanned(false);
 
     try {
       const res = await api.startQrLogin();
+      if (!modalOpenRef.current) return;
       if (res.qr_image) {
         setQrImage(res.qr_image);
       }
+      setQrExpiresAt(typeof res.expires_at === 'number' ? res.expires_at : null);
+      setQrExpiresIn(typeof res.expires_in === 'number' ? res.expires_in : 30);
       if (res.status === 'success' || res.status === 'authorized') {
         addToast({
           type: 'success',
@@ -94,31 +149,40 @@ export const AuthModal: React.FC = () => {
         resetForm();
       }
     } catch (err: any) {
-      setQrError(err.message || 'Failed to generate QR code');
+      if (modalOpenRef.current) {
+        setQrError(err.message || 'Failed to generate QR code');
+      }
     } finally {
+      qrStartInFlightRef.current = false;
       setQrLoading(false);
     }
-  };
+  }, [addToast, clearQrTimer, refreshAuth, resetForm, setAuthModalOpen]);
 
   // QR polling lifecycle
   useEffect(() => {
-    if (!isAuthModalOpen || authStatus?.authenticated || loginMethod !== 'qr' || qrExpired) {
+    if (!isAuthModalOpen || authStatus?.authenticated || loginMethod !== 'qr' || step === '2fa' || qrExpired || qrError) {
       clearQrTimer();
       return;
     }
 
     // Auto-fetch QR code if not loaded yet
-    if (!qrImage && !qrLoading) {
-      handleStartQr();
+    if (!qrImage && !qrLoading && !qrStartInFlightRef.current) {
+      void handleStartQr();
     }
 
     pollTimerRef.current = setInterval(async () => {
       try {
         const res = await api.getQrStatus();
-        if (res.status === 'success' || res.status === 'authorized') {
+        if (typeof res.expires_at === 'number') setQrExpiresAt(res.expires_at);
+        if (typeof res.expires_in === 'number') setQrExpiresIn(res.expires_in);
+        if (res.status === 'scanned') {
+          setQrScanned(true);
+        } else if (res.status === 'success' || res.status === 'authorized') {
           clearQrTimer();
+          setQrScanned(true);
           setIsApproving(true);
-          setTimeout(async () => {
+          approveTimerRef.current = setTimeout(async () => {
+            if (!modalOpenRef.current) return;
             addToast({
               type: 'success',
               title: 'Authorized',
@@ -131,18 +195,25 @@ export const AuthModal: React.FC = () => {
           }, 800);
         } else if (res.status === '2fa_required') {
           clearQrTimer();
+          setQrScanned(true);
           addToast({
             type: 'info',
-            title: '2FA Required',
+            title: 'QR Scanned • 2FA Required',
             message: 'QR verified! Please enter your Two-Step Verification Cloud Password.',
           });
+          setTwoFactorOrigin('qr');
+          setTwoFactorHint(res.hint || null);
+          setPassword('');
+          setError(null);
           setLoginMethod('phone');
           setStep('2fa');
         } else if (res.status === 'expired') {
-          // Auto-refresh expired QR code seamlessly
-          handleStartQr();
+          clearQrTimer();
+          setQrScanned(false);
+          setQrExpired(true);
         } else if (res.status === 'error') {
           clearQrTimer();
+          setQrScanned(false);
           setQrError(res.message || 'QR session error. Please refresh.');
         }
       } catch {
@@ -151,11 +222,26 @@ export const AuthModal: React.FC = () => {
     }, 1500);
 
     return () => clearQrTimer();
-  }, [isAuthModalOpen, authStatus?.authenticated, loginMethod, qrExpired, qrImage]);
+  }, [
+    isAuthModalOpen,
+    authStatus?.authenticated,
+    loginMethod,
+    step,
+    qrExpired,
+    qrImage,
+    qrLoading,
+    qrError,
+    addToast,
+    clearQrTimer,
+    handleStartQr,
+    refreshAuth,
+    resetForm,
+    setAuthModalOpen,
+  ]);
 
   const handleSendCode = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!phone.trim()) return;
+    if (loading || !phone.trim()) return;
 
     setLoading(true);
     setError(null);
@@ -179,25 +265,38 @@ export const AuthModal: React.FC = () => {
 
   const handleSignIn = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!code.trim()) return;
+    if (loading || !code.trim()) return;
 
     setLoading(true);
     setError(null);
 
     try {
       const res = await api.signIn(phone.trim(), code.trim(), phoneCodeHash);
-      if (res.authenticated) {
+      if (res.status === '2fa_required') {
+        setTwoFactorOrigin('code');
+        setTwoFactorHint(res.hint || null);
+        setPassword('');
+        setStep('2fa');
+        addToast({
+          type: 'info',
+          title: '2FA Required',
+          message: 'Please enter your Two-Step Verification Cloud Password.',
+        });
+      } else if (res.authenticated || res.status === 'authorized' || res.status === 'success') {
         addToast({
           type: 'success',
           title: 'Authorized',
-          message: `Welcome, ${res.first_name || 'Telegram User'}!`,
+          message: `Welcome, ${res.user?.first_name || res.first_name || 'Telegram User'}!`,
         });
         await refreshAuth();
         setAuthModalOpen(false);
         resetForm();
+      } else {
+        setError(res.message || 'Verification failed. Please check the code.');
       }
     } catch (err: any) {
       if (err.message && err.message.toLowerCase().includes('2fa')) {
+        setTwoFactorOrigin('code');
         setStep('2fa');
       } else {
         setError(err.message || 'Verification failed. Please check the code.');
@@ -210,13 +309,13 @@ export const AuthModal: React.FC = () => {
 
   const handle2FA = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!password.trim()) return;
+    if (loading || !password.trim()) return;
 
     setLoading(true);
     setError(null);
 
     try {
-      const res: any = await api.verify2FA(password.trim());
+      const res = await api.verify2FA(password.trim());
       if (res?.authenticated || res?.status === 'authorized' || res?.status === 'success') {
         addToast({
           type: 'success',
@@ -243,15 +342,33 @@ export const AuthModal: React.FC = () => {
           resetForm();
           return;
         }
-      } catch {}
-      setError(err.message || 'Incorrect 2FA password');
-      addToast({ type: 'error', title: '2FA Failed', message: err.message });
+      } catch (fallbackErr) {
+        console.debug('Fallback auth status check notice:', fallbackErr);
+      }
+      const msg = err.message || 'Incorrect 2FA password';
+      const isExpired = err?.status === 410 || msg.toLowerCase().includes('expired');
+      if (isExpired) {
+        setPassword('');
+        setTwoFactorHint(null);
+        if (twoFactorOrigin === 'qr') {
+          setLoginMethod('qr');
+          setStep('phone');
+          setQrImage(null);
+          setQrExpired(false);
+          setQrError(null);
+        } else {
+          setStep('phone');
+        }
+      }
+      setError(msg);
+      addToast({ type: 'error', title: isExpired ? 'Session Expired' : '2FA Failed', message: msg });
     } finally {
       setLoading(false);
     }
   };
 
   const handleLogout = async () => {
+    if (loading) return;
     setLoading(true);
     try {
       await api.logout();
@@ -271,7 +388,13 @@ export const AuthModal: React.FC = () => {
       open={isAuthModalOpen}
       onOpenChange={(open) => {
         setAuthModalOpen(open);
-        if (!open) clearQrTimer();
+        if (!open) {
+          clearQrTimer();
+          if (!authStatus?.authenticated) {
+            api.cancelQrLogin().catch(() => {});
+          }
+          resetForm();
+        }
       }}
     >
       <DialogContent className="sm:max-w-md bg-card/95 backdrop-blur-xl border-border shadow-2xl">
@@ -383,8 +506,13 @@ export const AuthModal: React.FC = () => {
                 <button
                   type="button"
                   onClick={() => {
+                    if (loginMethod === 'qr') return;
                     setLoginMethod('qr');
+                    setStep('phone');
                     setError(null);
+                    setQrError(null);
+                    setQrExpired(false);
+                    setQrImage(null);
                   }}
                   className={`py-2 px-3 rounded-lg text-xs font-medium transition-all cursor-pointer flex items-center justify-center gap-2 ${
                     loginMethod === 'qr'
@@ -397,10 +525,12 @@ export const AuthModal: React.FC = () => {
                 </button>
                 <button
                   type="button"
-                  onClick={() => {
+                  onClick={async () => {
                     setLoginMethod('phone');
+                    setStep('phone');
                     setError(null);
                     clearQrTimer();
+                    await api.cancelQrLogin().catch(() => {});
                   }}
                   className={`py-2 px-3 rounded-lg text-xs font-medium transition-all cursor-pointer flex items-center justify-center gap-2 ${
                     loginMethod === 'phone'
@@ -439,19 +569,22 @@ export const AuthModal: React.FC = () => {
                         }`}
                       />
                     ) : (
-                      <div className="w-52 h-52 flex flex-col items-center justify-center gap-2 text-slate-800">
-                        <QrCode className="w-10 h-10 text-muted-foreground" />
-                        <span className="text-xs text-muted-foreground">No QR code</span>
+                      <div className="w-52 h-52 flex flex-col items-center justify-center gap-2 text-slate-600">
+                        <QrCode className="w-10 h-10 text-slate-400" />
+                        <span className="text-xs text-slate-500">No QR code</span>
                       </div>
                     )}
 
-                    {/* Approving Overlay */}
-                    {isApproving && (
-                      <div className="absolute inset-0 bg-background/95 backdrop-blur-md rounded-2xl flex flex-col items-center justify-center p-4 text-center gap-3 animate-in fade-in duration-200">
-                        <div className="w-10 h-10 rounded-full border-3 border-primary border-t-transparent animate-spin" />
-                        <div className="text-sm font-bold text-foreground">QR Code Approved!</div>
-                        <p className="text-xs text-muted-foreground">Connecting session & loading dashboard...</p>
-                      </div>
+                    {/* QR Scanned / Approving Overlay */}
+                    {(qrScanned || isApproving) && !qrExpired && (
+                      <QrScannedOverlay
+                        title={isApproving ? 'QR Code Approved!' : 'QR Code Scanned!'}
+                        subtitle={
+                          isApproving
+                            ? 'Connecting session & enabling Multi-Account Turbo...'
+                            : 'Waiting for Telegram confirmation...'
+                        }
+                      />
                     )}
 
                     {/* Expired Overlay */}
@@ -472,6 +605,18 @@ export const AuthModal: React.FC = () => {
                       </div>
                     )}
                   </div>
+
+                  {/* Live Expiry Countdown & Scan State Bar */}
+                  {qrImage && !qrExpired && !qrError && (
+                    <div className="mt-3 w-full flex justify-center">
+                      <QrExpiryBar
+                        remainingSecs={remainingSecs}
+                        totalSecs={totalSecs}
+                        progressPct={progressPct}
+                        scanned={qrScanned || isApproving}
+                      />
+                    </div>
+                  )}
                 </div>
 
                 {qrError && (
@@ -507,15 +652,17 @@ export const AuthModal: React.FC = () => {
             {loginMethod === 'phone' && step === 'phone' && (
               <form onSubmit={handleSendCode} className="space-y-4">
                 <div className="space-y-1.5">
-                  <label className="text-xs font-medium text-foreground">Phone Number</label>
+                  <label htmlFor="auth-phone-input" className="text-xs font-medium text-foreground">Phone Number</label>
                   <div className="relative">
                     <Phone className="w-4 h-4 absolute left-3 top-1/2 -translate-y-1/2 text-muted-foreground" />
                     <Input
+                      id="auth-phone-input"
                       type="tel"
                       placeholder="+1234567890"
                       value={phone}
                       onChange={(e) => setPhone(e.target.value)}
                       className="pl-9 h-10"
+                      disabled={loading}
                       required
                       autoFocus
                     />
@@ -533,15 +680,17 @@ export const AuthModal: React.FC = () => {
             {loginMethod === 'phone' && step === 'code' && (
               <form onSubmit={handleSignIn} className="space-y-4">
                 <div className="space-y-1.5">
-                  <label className="text-xs font-medium text-foreground">Verification Code</label>
+                  <label htmlFor="auth-code-input" className="text-xs font-medium text-foreground">Verification Code</label>
                   <div className="relative">
                     <KeyRound className="w-4 h-4 absolute left-3 top-1/2 -translate-y-1/2 text-muted-foreground" />
                     <Input
+                      id="auth-code-input"
                       type="text"
                       placeholder="12345"
                       value={code}
                       onChange={(e) => setCode(e.target.value)}
                       className="pl-9 h-10 tracking-widest font-mono"
+                      disabled={loading}
                       required
                       autoFocus
                     />
@@ -569,27 +718,58 @@ export const AuthModal: React.FC = () => {
 
             {step === '2fa' && (
               <form onSubmit={handle2FA} className="space-y-4">
+                <TwoFactorStatusBanner fromQr={twoFactorOrigin === 'qr'} loading={loading} />
                 <div className="space-y-1.5">
-                  <label className="text-xs font-medium text-foreground">2FA Cloud Password</label>
+                  <label htmlFor="auth-2fa-input" className="text-xs font-medium text-foreground">2FA Cloud Password</label>
                   <div className="relative">
                     <Lock className="w-4 h-4 absolute left-3 top-1/2 -translate-y-1/2 text-muted-foreground" />
                     <Input
+                      id="auth-2fa-input"
                       type="password"
-                      placeholder="Enter your 2FA password"
+                      placeholder={twoFactorHint ? `Password (Hint: ${twoFactorHint})` : 'Enter your 2FA password'}
                       value={password}
                       onChange={(e) => setPassword(e.target.value)}
                       className="pl-9 h-10"
+                      disabled={loading}
                       required
                       autoFocus
                     />
                   </div>
                   <p className="text-[11px] text-muted-foreground">
                     Your Telegram account is protected with Two-Step Verification.
+                    {twoFactorHint ? ` Hint: ${twoFactorHint}` : ''}
                   </p>
                 </div>
-                <Button type="submit" className="w-full h-10 cursor-pointer" disabled={loading}>
-                  {loading ? 'Verifying...' : 'Unlock Account'}
-                </Button>
+                <div className="flex gap-2">
+                  <Button
+                    type="button"
+                    variant="outline"
+                    className="w-1/3 h-10 cursor-pointer"
+                    disabled={loading}
+                    onClick={async () => {
+                      setError(null);
+                      setPassword('');
+                      setTwoFactorHint(null);
+                      if (twoFactorOrigin === 'qr') {
+                        await api.cancelQrLogin().catch(() => {});
+                        setLoginMethod('qr');
+                        setStep('phone');
+                        setQrImage(null);
+                        setQrExpired(false);
+                        setQrScanned(false);
+                        setQrError(null);
+                      } else {
+                        setStep('code');
+                      }
+                    }}
+                  >
+                    Back
+                  </Button>
+                  <Button type="submit" className="w-2/3 h-10 cursor-pointer gap-1.5" disabled={loading || !password.trim()}>
+                    {loading && <Loader2 className="w-4 h-4 animate-spin" />}
+                    <span>{loading ? 'Verifying 2FA...' : 'Unlock Account'}</span>
+                  </Button>
+                </div>
               </form>
             )}
           </div>

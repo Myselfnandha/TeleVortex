@@ -7,7 +7,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db.session import get_db
 from app.auth_v3.models import Principal
-from app.auth_v3.session_service import get_current_principal
+from app.auth_v3.session_service import require_verified_device as get_current_principal
 from app.db.repositories.telegram_repo import (
     TelegramAccountRepository,
     DuplicateTelegramAccountError,

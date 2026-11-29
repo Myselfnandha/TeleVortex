@@ -238,20 +238,27 @@ async def ensure_manager_running(manager_id: str, installed: Dict[str, str]) -> 
         return True
 
     exe = installed.get(manager_id)
-    if not exe or is_manager_running(manager_id):
+    if not exe or await asyncio.to_thread(is_manager_running, manager_id):
         return True
 
     cmd = ["flatpak", "run", "org.freedownloadmanager.Manager"] if (sys.platform != "win32" and exe == "flatpak") else [exe]
     logger.info(f"[{manager_id.upper()}] Launching manager: {cmd}")
     try:
-        subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=_get_desktop_env())
+        desktop_env = await asyncio.to_thread(_get_desktop_env)
+        await asyncio.to_thread(
+            subprocess.Popen,
+            cmd,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            env=desktop_env,
+        )
     except Exception as e:
         logger.error(f"[{manager_id.upper()}] Failed to launch: {e}")
         return False
 
     for _ in range(8):
         await asyncio.sleep(0.5)
-        if is_manager_running(manager_id):
+        if await asyncio.to_thread(is_manager_running, manager_id):
             return True
     return False
 
@@ -259,14 +266,14 @@ async def ensure_manager_running(manager_id: str, installed: Dict[str, str]) -> 
 async def trigger_manager(manager_id: str, url: str, installed: Optional[Dict[str, str]] = None) -> bool:
     """Dispatch download URL to the target download manager."""
     if installed is None:
-        installed = detect_managers()
+        installed = await asyncio.to_thread(detect_managers)
 
     exe = installed.get(manager_id)
     if not exe:
         return False
 
     await ensure_manager_running(manager_id, installed)
-    desktop_env = _get_desktop_env()
+    desktop_env = await asyncio.to_thread(_get_desktop_env)
 
     if sys.platform != "win32":
         if manager_id == "fdm" and exe == "flatpak":
@@ -275,7 +282,14 @@ async def trigger_manager(manager_id: str, url: str, installed: Optional[Dict[st
             downloads_dir = os.path.expanduser("~/Downloads")
             cmd = ["aria2c", "-s", "16", "-x", "16", "-k", "1M", "--dir", downloads_dir, url]
             try:
-                subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True, env=desktop_env)
+                await asyncio.to_thread(
+                    subprocess.Popen,
+                    cmd,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    start_new_session=True,
+                    env=desktop_env,
+                )
                 logger.info(f"[ARIA2] Started background download: {url}")
                 return True
             except Exception as e:
@@ -289,7 +303,8 @@ async def trigger_manager(manager_id: str, url: str, installed: Optional[Dict[st
         cmd = [part.format(exe=exe, url=url) for part in cmd_template]
 
     try:
-        proc = subprocess.Popen(
+        proc = await asyncio.to_thread(
+            subprocess.Popen,
             cmd,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
@@ -305,7 +320,7 @@ async def trigger_manager(manager_id: str, url: str, installed: Optional[Dict[st
 
 async def auto_send(url: str, preferred: Optional[str] = None) -> Tuple[str, bool]:
     """Try installed managers in priority order, checking preferred manager first."""
-    installed = detect_managers()
+    installed = await asyncio.to_thread(detect_managers)
     pref = (preferred or os.getenv("PREFERRED_MANAGER", "auto")).strip().lower()
     
     if pref and pref in installed:

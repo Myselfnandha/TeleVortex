@@ -180,8 +180,17 @@ class SnifferService:
         self.pacing_delay: float = DISPATCH_PACING_SECS
         self.startup_time: float = time.time() - 10.0
 
-        # Load channels from TARGET_CHANNELS
-        for c in TARGET_CHANNELS:
+        # Load channels from DB fallback or TARGET_CHANNELS
+        raw_channels = list(TARGET_CHANNELS)
+        if not raw_channels:
+            try:
+                from app.services.app_settings_store import get_setting
+                db_channels = get_setting("TARGET_CHANNELS", default="")
+                if isinstance(db_channels, str) and db_channels.strip():
+                    raw_channels = [x.strip() for x in db_channels.split(",") if x.strip()]
+            except Exception:
+                pass
+        for c in raw_channels:
             c = c.strip()
             if c.isdigit() or (c.startswith("-") and c[1:].isdigit()):
                 self.active_channels.add(int(c))
@@ -193,6 +202,7 @@ class SnifferService:
         try:
             SUITE_DB_PATH.parent.mkdir(parents=True, exist_ok=True)
             with sqlite3.connect(str(SUITE_DB_PATH), timeout=10.0) as conn:
+                conn.execute("PRAGMA busy_timeout=10000;")
                 conn.execute("PRAGMA journal_mode=WAL;")
                 conn.execute("""
                     CREATE TABLE IF NOT EXISTS dispatched_downloads (
@@ -250,6 +260,7 @@ class SnifferService:
             return True
         try:
             with sqlite3.connect(str(SUITE_DB_PATH), timeout=10.0) as conn:
+                conn.execute("PRAGMA busy_timeout=10000;")
                 cur = conn.execute(
                     "SELECT 1 FROM dispatched_downloads WHERE chat_id = ? AND message_id = ? LIMIT 1;",
                     (str(chat_id), int(message_id))
@@ -267,6 +278,7 @@ class SnifferService:
         self._processed_messages.add(key)
         try:
             with sqlite3.connect(str(SUITE_DB_PATH), timeout=10.0) as conn:
+                conn.execute("PRAGMA busy_timeout=10000;")
                 conn.execute("""
                     INSERT OR REPLACE INTO dispatched_downloads
                     (chat_id, message_id, file_name, size_bytes, url, dispatched_at)
@@ -280,6 +292,7 @@ class SnifferService:
         """Retrieves recent dispatches from persistent SQLite storage."""
         try:
             with sqlite3.connect(str(SUITE_DB_PATH), timeout=10.0) as conn:
+                conn.execute("PRAGMA busy_timeout=10000;")
                 conn.row_factory = sqlite3.Row
                 cur = conn.execute("""
                     SELECT chat_id, message_id, file_name, size_bytes, url, dispatched_at
@@ -503,11 +516,12 @@ class SnifferService:
 
     def _ensure_dispatch_worker(self):
         if self._dispatch_worker_task is None or self._dispatch_worker_task.done():
-            try:
-                loop = asyncio.get_running_loop()
-                self._dispatch_worker_task = loop.create_task(self._dispatch_worker_loop())
-            except RuntimeError:
-                pass
+            from app.task_utils import spawn_background_task
+            self._dispatch_worker_task = spawn_background_task(
+                self._dispatch_worker_loop(),
+                name="sniffer_dispatch_worker",
+                task_logger=logger,
+            )
 
     async def _dispatch_worker_loop(self):
         """Paced queue worker implementing dynamic pacing (0s single, 1.5s bursts) and FloodWait gates."""
@@ -570,14 +584,34 @@ class SnifferService:
 
                 if event:
                     status_desc = f"🚀 Dispatched to {label}" if pushed else "⚡ Direct HTTP Link Ready"
+                    # Security: Never broadcast plaintext ?grant=<TOKEN> links into third-party Telegram chats
+                    chat_is_self = bool(getattr(event, "is_private", False) and getattr(getattr(event, "message", None), "out", False))
+                    safe_link = link if chat_is_self else link.split("?", 1)[0]
                     reply_text = (
                         f"📥 **Fast Download Link Ready:**\n"
-                        f"`{link}`\n\n"
+                        f"`{safe_link}`\n\n"
                         f"📁 **File:** `{fname}`\n"
                         f"📦 **Size:** `{size_mb:.1f} MB`\n"
                         f"🎯 **Status:** {status_desc}"
                     )
-                    await safe_reply(event, reply_text)
+                    if chat_is_self:
+                        await safe_reply(event, reply_text)
+                    else:
+                        # Deliver the authenticated grant link strictly to Saved Messages ('me')
+                        client = getattr(event, "_client", None)
+                        if client:
+                            try:
+                                private_text = (
+                                    f"📥 **Fast Download Link Ready:**\n"
+                                    f"`{link}`\n\n"
+                                    f"📁 **File:** `{fname}`\n"
+                                    f"📦 **Size:** `{size_mb:.1f} MB`\n"
+                                    f"🎯 **Status:** {status_desc}"
+                                )
+                                await client.send_message("me", private_text)
+                            except Exception:
+                                pass
+                        await safe_reply(event, reply_text)
             except Exception as e:
                 logger.error(f"Error processing queued dispatch: {e}", exc_info=True)
             finally:
@@ -606,6 +640,11 @@ class SnifferService:
     def _save_channels_to_env(self):
         channels_str = ",".join(str(c) for c in self.active_channels)
         save_env_dict({"TARGET_CHANNELS": channels_str})
+        try:
+            from app.services.app_settings_store import set_setting
+            set_setting("TARGET_CHANNELS", channels_str)
+        except Exception as e:
+            logger.warning(f"Failed to persist TARGET_CHANNELS to DB: {e}")
 
     def reload_config(self) -> None:
         """Dynamically reload filter settings from .env without restarting daemon."""
@@ -744,9 +783,10 @@ class SnifferService:
         size_mb = best["size"] / (1024 * 1024)
         event = best["event"]
         import urllib.parse
-        from app.auth import API_AUTH_TOKEN
+        from app.services.vlc_playback import playback_grants
         encoded_fname = urllib.parse.quote(fname)
-        auth_suffix = f"?token={urllib.parse.quote(API_AUTH_TOKEN)}" if API_AUTH_TOKEN else ""
+        grant_token = playback_grants.issue(chat_id, message_id)
+        auth_suffix = f"?grant={urllib.parse.quote(grant_token)}" if grant_token else ""
         link = f"http://{PROXY_HOST}:{PROXY_PORT}/dl/{chat_id}/{message_id}/{encoded_fname}{auth_suffix}"
 
         self._cache_message((chat_id, message_id), event.message)
@@ -822,9 +862,10 @@ class SnifferService:
         wait_delay = 1.0 if is_direct else QUALITY_WAIT_SECS
 
         loop = asyncio.get_running_loop()
+        from app.task_utils import spawn_background_task
         self._quality_timers[buf_key] = loop.call_later(
             wait_delay,
-            lambda k=buf_key: asyncio.create_task(self._flush_quality_group(k)),
+            lambda k=buf_key: spawn_background_task(self._flush_quality_group(k), name=f"sniffer_flush_{k}", task_logger=logger),
         )
 
     def attach_to_client(self, client) -> None:
@@ -835,11 +876,8 @@ class SnifferService:
         self._client = client
 
         # Pre-resolve active channels to numeric peer IDs
-        try:
-            loop = asyncio.get_running_loop()
-            loop.create_task(self._resolve_watched_peers())
-        except RuntimeError:
-            pass
+        from app.task_utils import spawn_background_task
+        spawn_background_task(self._resolve_watched_peers(), name="sniffer_resolve_peers", task_logger=logger)
 
         @client.on(events.NewMessage)
         async def sniffer_listener(event):

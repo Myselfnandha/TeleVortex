@@ -70,10 +70,13 @@ function DataGridColumnHeaderInner<TData extends object, TValue>({
     .getAllColumns()
     .flatMap((topColumn) => topColumn.getLeafColumns())
     .map((leafColumn) => leafColumn.id)
-  const columnOrder = [
-    ...columnOrderState,
-    ...definitionOrder.filter((id) => !columnOrderState.includes(id)),
-  ]
+  const columnOrder = useMemo(
+    () => [
+      ...columnOrderState,
+      ...definitionOrder.filter((id) => !columnOrderState.includes(id)),
+    ],
+    [columnOrderState, definitionOrder]
+  )
   const columnVisibilityKey =
     props.tableLayout?.columnsVisibility && visibility
       ? JSON.stringify(table.state.columnVisibility)

@@ -222,8 +222,9 @@ class NetworkMonitor:
 
             try:
                 from app.services.rust_bridge import rust_bridge
+                from app.task_utils import spawn_background_task
                 rust_bridge.reset_circuit()
-                asyncio.create_task(rust_bridge.ensure_sessions_registered())
+                spawn_background_task(rust_bridge.ensure_sessions_registered(), name="netmon_rust_reg", task_logger=logger)
             except Exception:
                 pass
 

@@ -26,16 +26,46 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           pip install -r backend/requirements.txt
-          pip install pytest pytest-asyncio
+          pip install pytest pytest-asyncio httpx
 
       - name: Run Test Suite
+        env:
+          TG_TEST_MODE: "1"
         run: |
-          python -m pytest backend/tests -v
+          python -m pytest backend/tests -m "not playwright" -v
+
+  build-frontend:
+    name: Build Frontend ReUI Bundle
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+          cache-dependency-path: frontend-reui/package-lock.json
+
+      - name: Typecheck, Lint & Build
+        working-directory: frontend-reui
+        run: |
+          npm ci
+          ./node_modules/.bin/tsc -b --noEmit
+          ./node_modules/.bin/oxlint src
+          npm run build
+
+      - name: Upload Frontend Dist Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: frontend-reui-dist
+          path: frontend-reui/dist
 
   docker-build:
     name: Build & Verify Docker Image
     runs-on: ubuntu-latest
-    needs: test
+    needs: [test, build-frontend]
     steps:
       - name: Checkout Code
         uses: actions/checkout@v4
@@ -60,9 +90,17 @@ jobs:
 
       - name: Install Rust Toolchain
         uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
 
       - name: Install Dependencies
         run: sudo apt-get update && sudo apt-get install -y pkg-config libssl-dev
+
+      - name: Clippy & Test Rust Core
+        working-directory: rust_core
+        run: |
+          cargo clippy --all-targets -- -D warnings
+          cargo test
 
       - name: Build Release Binary
         working-directory: rust_core
@@ -77,15 +115,10 @@ jobs:
   create-release:
     name: Create GitHub Release
     runs-on: ubuntu-latest
-    needs: [test, docker-build, build-rust-core]
+    needs: [test, build-frontend, docker-build, build-rust-core]
     steps:
       - name: Checkout Code
         uses: actions/checkout@v4
-
-      - name: Set up Node.js for Frontend Bundle Check
-        uses: actions/setup-node@v4
-        with:
-          node-version: '20'
 
       - name: Download Rust Core Binary Artifact
         uses: actions/download-artifact@v4
@@ -93,14 +126,44 @@ jobs:
           name: tg-rust-core-linux-x86_64
           path: dist/
 
+      - name: Download Frontend Dist Artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: frontend-reui-dist
+          path: frontend-reui/dist/
+
       - name: Package Linux Standalone Tarball
         run: |
           RELEASE_NAME="tg-power-suite-${{ github.ref_name }}-linux"
-          mkdir -p dist/${RELEASE_NAME}
-          cp -r backend frontend assets linux Dockerfile docker-compose.yml README.md dist/${RELEASE_NAME}/
+          TARGET="dist/${RELEASE_NAME}"
+          mkdir -p "${TARGET}/frontend-reui" "${TARGET}/rust_core/target/release"
+          cp -r backend assets linux windows scripts "${TARGET}/"
+          cp -r frontend-reui/dist "${TARGET}/frontend-reui/dist"
+          cp rust_core/Cargo.toml rust_core/Cargo.lock "${TARGET}/rust_core/"
+          cp -r rust_core/src "${TARGET}/rust_core/src"
+          cp dist/tg-rust-core "${TARGET}/rust_core/target/release/tg-rust-core"
+          chmod +x "${TARGET}/rust_core/target/release/tg-rust-core"
+          [ -f alembic.ini ] && cp alembic.ini "${TARGET}/" || true
+          cp Dockerfile docker-compose.yml README.md "${TARGET}/"
+          [ -d frontend ] && cp -r frontend "${TARGET}/" || true
+
+          # Scrub caches, secrets, keys, DBs, sessions, and local backups
+          find "${TARGET}" -type d \( -name "__pycache__" -o -name ".pytest_cache" -o -name ".vscode" \) -exec rm -rf {} +
+          find "${TARGET}" -type f \( \
+            -name "*.pyc" -o -name "*.session*" -o -name "*.db*" -o -name ".env" -o \
+            -name ".session_master_key" -o -name ".playback_signing_secret" -o \
+            -name ".rust_core_token" -o -name ".rust_core_env" -o \
+            -name "admin_bootstrap_token.txt" -o -name "revoked_playback_grants.json" -o \
+            -name "chats_cache*.json" -o -name "*.log*" -o -name "*.pid" \
+          \) -delete
+          find "${TARGET}/backend/downloads" -mindepth 1 ! -name ".gitkeep" -delete 2>/dev/null || true
+          find "${TARGET}/backend/temp_uploads" -mindepth 1 ! -name ".gitkeep" -delete 2>/dev/null || true
+          rm -rf "${TARGET}/backend/backup/keys" "${TARGET}/backend/backup/archives" "${TARGET}/backend/backups"
+
           cd dist
-          tar -czvf ${RELEASE_NAME}.tar.gz ${RELEASE_NAME}
-          zip -r ${RELEASE_NAME}.zip ${RELEASE_NAME}
+          chmod +x tg-rust-core
+          tar -czvf "${RELEASE_NAME}.tar.gz" "${RELEASE_NAME}"
+          zip -r "${RELEASE_NAME}.zip" "${RELEASE_NAME}"
           cd ..
 
       - name: Publish GitHub Release

@@ -102,8 +102,8 @@ class UserTurboPool:
             tg_repo = TelegramAccountRepository(db)
             accounts = await tg_repo.list_user_accounts(self.user_id)
 
-        # Enforce max 3 accounts
-        active_accs = [a for a in accounts if a.status == "linked"][:MAX_ACCOUNTS_PER_USER]
+        # Enforce max 3 accounts (accept both 'linked' and 'active' states)
+        active_accs = [a for a in accounts if a.status in ("linked", "active")][:MAX_ACCOUNTS_PER_USER]
         async with self._lock:
             # Remove workers no longer present or unlinked
             active_ids = {a.id for a in active_accs}
@@ -111,8 +111,9 @@ class UserTurboPool:
                 if aid not in active_ids:
                     self.workers.pop(aid, None)
 
-            # Add or update workers
-            for acc in active_accs:
+            # Add or update workers with deterministic slot indices
+            ordered_accs = sorted(active_accs, key=lambda a: (0 if a.role == "primary" else 1, str(a.id)))
+            for slot_idx, acc in enumerate(ordered_accs, start=1):
                 if acc.id not in self.workers:
                     principal = Principal(
                         user_id=self.user_id,
@@ -123,6 +124,7 @@ class UserTurboPool:
                     )
                     try:
                         client = await multi_tenant_manager.get_client(principal, account_id=acc.id)
+                        setattr(client, "_turbo_slot", slot_idx)
                         self.workers[acc.id] = AccountWorker(
                             account_id=acc.id,
                             telegram_user_id=acc.telegram_user_id,
@@ -131,6 +133,10 @@ class UserTurboPool:
                         )
                     except Exception as e:
                         logger.warning(f"Failed to initialize worker client for account {acc.id}: {e}")
+                else:
+                    w = self.workers[acc.id]
+                    if getattr(w, "client", None) is not None:
+                        setattr(w.client, "_turbo_slot", slot_idx)
 
             self.last_accessed_at = time.time()
             return len(self.workers)
@@ -244,39 +250,66 @@ class UserTurboPool:
         retries: int = 2
     ) -> bytes:
         """
-        Fetches a single chunk from Telegram using the worker's own connection and file_location.
+        Fetches a byte range from Telegram using the worker's own connection and file_location,
+        aligning GetFileRequest offsets/limits to Telegram's 4KB/1MB boundary constraints.
         """
         if not worker.file_location:
             raise ValueError(f"Worker {worker.account_id} has no resolved file_location")
+        if limit <= 0:
+            return b""
 
         worker.active_in_flight += 1
         start_time = time.time()
         try:
-            for attempt in range(retries + 1):
-                try:
-                    req = GetFileRequest(
-                        location=worker.file_location,
-                        offset=offset,
-                        limit=limit
-                    )
-                    res = await worker.client(req)
-                    chunk_bytes = res.bytes if hasattr(res, "bytes") else b""
-                    duration = time.time() - start_time
-                    worker.record_chunk_metric(len(chunk_bytes), duration)
-                    return chunk_bytes
-                except errors.FloodWaitError as e:
-                    worker.record_error(e)
-                    raise
-                except errors.FileReferenceExpiredError:
-                    # Mark ineligible so caller can re-evaluate
-                    worker.is_eligible = False
-                    raise
-                except Exception as e:
-                    worker.record_error(e)
-                    if attempt >= retries:
+            out = bytearray()
+            cursor = offset
+            remaining = limit
+            while remaining > 0:
+                aligned_offset = (cursor // 4096) * 4096
+                lead = cursor - aligned_offset
+                # Telegram requires offset % 4096 == 0, limit % 4096 == 0, and a request cannot cross a 1MB boundary
+                block_room = 1048576 - (aligned_offset % 1048576)
+                raw_need = min(block_room, lead + remaining)
+                aligned_limit = min(block_room, ((raw_need + 4095) // 4096) * 4096)
+                if aligned_limit <= 0:
+                    aligned_limit = 4096
+
+                piece = b""
+                for attempt in range(retries + 1):
+                    try:
+                        req = GetFileRequest(
+                            location=worker.file_location,
+                            offset=aligned_offset,
+                            limit=aligned_limit
+                        )
+                        res = await worker.client(req)
+                        raw_bytes = res.bytes if hasattr(res, "bytes") else b""
+                        piece = raw_bytes[lead : lead + remaining]
+                        duration = time.time() - start_time
+                        worker.record_chunk_metric(len(raw_bytes), duration)
+                        break
+                    except errors.FloodWaitError as e:
+                        worker.record_error(e)
                         raise
-                    await asyncio.sleep(0.1 * (attempt + 1))
-            return b""
+                    except errors.FileReferenceExpiredError:
+                        # Mark ineligible so caller can re-evaluate
+                        worker.is_eligible = False
+                        raise
+                    except Exception as e:
+                        worker.record_error(e)
+                        if attempt >= retries:
+                            raise
+                        await asyncio.sleep(0.1 * (attempt + 1))
+
+                if not piece:
+                    break
+                out.extend(piece)
+                cursor += len(piece)
+                remaining -= len(piece)
+                if len(raw_bytes) < aligned_limit:
+                    # EOF reached on Telegram file
+                    break
+            return bytes(out[:limit])
         finally:
             worker.active_in_flight = max(0, worker.active_in_flight - 1)
 
@@ -378,8 +411,28 @@ class TurboPoolManager:
 
     async def get_pool(self, user_id: uuid.UUID) -> UserTurboPool:
         async with self._lock:
+            existing = self._pools.get(user_id)
+            if existing is not None:
+                existing.last_accessed_at = time.time()
+                return existing
+
+        # Offload sync SQLite settings read outside the lock
+        saved_mode = None
+        try:
+            from app.services.app_settings_store import get_setting
+            saved_mode = await asyncio.to_thread(get_setting, f"v3_turbo_mode:{user_id}", default=None)
+        except Exception as e:
+            logger.warning(f"Failed to load persisted v3 turbo mode for {user_id}: {e}")
+
+        async with self._lock:
             if user_id not in self._pools:
-                self._pools[user_id] = UserTurboPool(user_id)
+                if len(self._pools) >= 256:
+                    oldest_uid = min(self._pools, key=lambda k: self._pools[k].last_accessed_at)
+                    self._pools.pop(oldest_uid, None)
+                pool = UserTurboPool(user_id)
+                if saved_mode:
+                    pool.set_mode(str(saved_mode))
+                self._pools[user_id] = pool
             pool = self._pools[user_id]
             pool.last_accessed_at = time.time()
             return pool
@@ -412,6 +465,11 @@ class TurboPoolManager:
     async def set_user_mode(self, user_id: uuid.UUID, mode: Union[TurboMode, str]) -> str:
         pool = await self.get_pool(user_id)
         pool.set_mode(mode)
+        try:
+            from app.services.app_settings_store import set_setting
+            await asyncio.to_thread(set_setting, f"v3_turbo_mode:{user_id}", pool.mode.value)
+        except Exception as e:
+            logger.warning(f"Failed to persist v3 turbo mode for {user_id}: {e}")
         return pool.mode.value
 
 

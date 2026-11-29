@@ -12,6 +12,7 @@ class Principal:
     display_name: Optional[str] = None
     device_id: Optional[uuid.UUID] = None
     session_id: Optional[uuid.UUID] = None
+    is_device_verified: bool = True
 
     @property
     def is_admin(self) -> bool:
@@ -20,7 +21,7 @@ class Principal:
 
 class RegisterRequest(BaseModel):
     username: str = Field(..., min_length=1, max_length=64, description="User display name / username")
-    password: Optional[str] = Field(None, min_length=4, description="Password (optional if using passkey-only)")
+    password: Optional[str] = Field(None, min_length=8, max_length=256, description="Password (optional if using passkey-only; 8-256 chars)")
     device_name: Optional[str] = Field("Primary Device", max_length=128)
     device_fingerprint: Optional[str] = Field(None, max_length=255)
     bootstrap_token: Optional[str] = Field(None, description="Optional admin bootstrap token")
@@ -37,8 +38,8 @@ class RegisterResponse(BaseModel):
 
 
 class LoginRequest(BaseModel):
-    username: str
-    password: str
+    username: str = Field(..., min_length=1, max_length=64)
+    password: str = Field(..., min_length=1, max_length=256)
     device_name: Optional[str] = Field("Current Device", max_length=128)
     device_fingerprint: Optional[str] = Field(None, max_length=255)
 
@@ -70,6 +71,7 @@ class PasskeyLoginOptionsRequest(BaseModel):
 class PasskeyLoginVerifyRequest(BaseModel):
     username: str
     credential: Dict[str, Any]
+    challenge_key: Optional[str] = None
     device_name: Optional[str] = Field("Passkey Device", max_length=128)
     device_fingerprint: Optional[str] = None
 

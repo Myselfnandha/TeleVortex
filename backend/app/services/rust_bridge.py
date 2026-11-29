@@ -9,9 +9,21 @@ from typing import Optional, Union, Dict, Any, List
 from pathlib import Path
 import httpx
 
-from app.config import ROOT_DIR, DATA_DIR, API_ID, SESSION_STRING, SESSION_STRING_2
+from app.config import (
+    ROOT_DIR,
+    DATA_DIR,
+    API_ID,
+    SESSION_STRING,
+    SESSION_STRING_2,
+    RUST_MULTI_TENANT_ENABLED,
+)
 
 logger = logging.getLogger("rust_bridge")
+
+
+def _default_rust_core_url() -> str:
+    port = os.getenv("TG_RUST_CORE_PORT", "8099").strip() or "8099"
+    return f"http://127.0.0.1:{port}"
 
 def _get_or_create_auth_token() -> str:
     env_token = os.getenv("TG_RUST_CORE_AUTH_TOKEN", "").strip()
@@ -39,14 +51,18 @@ def _get_or_create_auth_token() -> str:
 _RUST_CORE_AUTH_TOKEN = _get_or_create_auth_token()
 
 class RustBridge:
-    def __init__(self, base_url: str = "http://127.0.0.1:8099"):
-        self.base_url = base_url.rstrip("/")
+    def __init__(self, base_url: Optional[str] = None):
+        resolved_url = base_url if base_url is not None else _default_rust_core_url()
+        self.base_url = resolved_url.rstrip("/")
         self._process: Optional[subprocess.Popen] = None
         self._client: Optional[httpx.AsyncClient] = None
         self._lock = asyncio.Lock()
         self._binary_path: Optional[Path] = None
         self._consecutive_failures: int = 0
         self._circuit_broken_until: float = 0.0
+        self._token_mismatch: bool = False
+        self._account_circuits: Dict[tuple, float] = {}
+        self._account_failures: Dict[tuple, int] = {}
         self._log_file = None
         self._register_task: Optional[asyncio.Task] = None
         self.chunks_requested: int = 0
@@ -89,12 +105,34 @@ class RustBridge:
     def reset_circuit(self):
         self._circuit_broken_until = 0.0
         self._consecutive_failures = 0
+        self._token_mismatch = False
+        self._account_circuits.clear()
+        self._account_failures.clear()
+
+    def _account_key(self, tenant_id: Optional[str], account_idx: Optional[int]) -> tuple:
+        t = str(tenant_id).strip() if tenant_id and str(tenant_id).strip() not in ("", "None") else "default"
+        return (t, int(account_idx) if account_idx is not None else -1)
+
+    def _trip_account_circuit(self, tenant_id: Optional[str], account_idx: Optional[int], cooldown_seconds: float):
+        key = self._account_key(tenant_id, account_idx)
+        self._account_circuits[key] = max(self._account_circuits.get(key, 0.0), time.monotonic() + cooldown_seconds)
+
+    def _is_account_circuit_open(self, tenant_id: Optional[str], account_idx: Optional[int]) -> bool:
+        now = time.monotonic()
+        if now < getattr(self, "_circuit_broken_until", 0.0):
+            return True
+        if account_idx is not None:
+            key = self._account_key(tenant_id, account_idx)
+            if now < self._account_circuits.get(key, 0.0):
+                return True
+        return False
 
     def _schedule_session_registration(self):
         if self._register_task and not self._register_task.done():
             return
         try:
             self._register_task = asyncio.create_task(self.ensure_sessions_registered())
+            self._register_task.add_done_callback(lambda t: t.exception() if not t.cancelled() else None)
         except RuntimeError:
             pass
 
@@ -114,7 +152,10 @@ class RustBridge:
             old_loop = getattr(self, "_client_loop", None)
             if old_loop and not old_loop.is_closed():
                 try:
-                    old_loop.call_soon_threadsafe(lambda: old_loop.create_task(old_client.aclose()))
+                    def _close_old():
+                        t = old_loop.create_task(old_client.aclose())
+                        t.add_done_callback(lambda done: done.exception() if not done.cancelled() else None)
+                    old_loop.call_soon_threadsafe(_close_old)
                 except Exception:
                     pass
 
@@ -141,6 +182,8 @@ class RustBridge:
 
     async def is_healthy(self) -> bool:
         now = time.monotonic()
+        if getattr(self, "_token_mismatch", False):
+            return False
         if now < getattr(self, "_circuit_broken_until", 0.0):
             return False
         if (now - getattr(self, "_last_health_time", 0.0)) < 2.0:
@@ -165,6 +208,27 @@ class RustBridge:
         self._last_health_time = now
         return False
 
+    async def _verify_auth_token(self) -> bool:
+        """Checks whether a reachable daemon accepts our TG_RUST_CORE_AUTH_TOKEN."""
+        try:
+            client = self._get_client()
+            resp = await client.get("/api/status", timeout=2.0)
+            if resp.status_code == 401:
+                self._token_mismatch = True
+                self._cached_healthy = False
+                self.trip_circuit(60.0)
+                logger.warning(
+                    "Existing tg-rust-core daemon on %s rejected auth token (HTTP 401); disabling Rust bridge.",
+                    self.base_url,
+                )
+                return False
+            if resp.status_code == 200:
+                self._token_mismatch = False
+                return True
+        except Exception:
+            pass
+        return True
+
     async def get_status(self) -> Dict[str, Any]:
         try:
             client = self._get_client()
@@ -177,9 +241,16 @@ class RustBridge:
 
     async def start_daemon(self, binary_path: Optional[str] = None) -> bool:
         async with self._lock:
-            if await self.is_healthy():
-                await self.ensure_sessions_registered()
-                return True
+            # Check if an instance is already bound to target port
+            try:
+                probe = await self._get_client().get("/health", timeout=1.5)
+                if probe.status_code == 200:
+                    if not await self._verify_auth_token():
+                        return False
+                    await self.ensure_sessions_registered()
+                    return True
+            except Exception:
+                pass
 
             path = Path(binary_path) if binary_path else self.find_binary()
             if not path or not path.exists():
@@ -190,6 +261,7 @@ class RustBridge:
             try:
                 env = os.environ.copy()
                 env["TG_RUST_CORE_AUTH_TOKEN"] = _RUST_CORE_AUTH_TOKEN
+                env["TG_RUST_CORE_PORT"] = os.getenv("TG_RUST_CORE_PORT", "8099").strip() or "8099"
                 env["TG_DATA_DIR"] = str(DATA_DIR)
                 env["DATA_DIR"] = str(DATA_DIR)
                 log_path = DATA_DIR / "rust_core.log"
@@ -211,16 +283,49 @@ class RustBridge:
                 )
             except Exception as e:
                 logger.error(f"Failed to spawn tg-rust-core: {e}")
+                if self._log_file and not self._log_file.closed:
+                    try:
+                        self._log_file.close()
+                    except Exception:
+                        pass
+                    self._log_file = None
                 return False
 
             for _ in range(15):
                 await asyncio.sleep(0.3)
-                if await self.is_healthy():
-                    logger.info("tg-rust-core daemon online on port 8099")
-                    await self.ensure_sessions_registered()
-                    return True
+                try:
+                    probe = await self._get_client().get("/health", timeout=1.5)
+                    if probe.status_code == 200:
+                        if not await self._verify_auth_token():
+                            await self._cleanup_failed_spawn()
+                            return False
+                        logger.info(f"tg-rust-core daemon online on {self.base_url}")
+                        await self.ensure_sessions_registered()
+                        return True
+                except Exception:
+                    pass
 
+            await self._cleanup_failed_spawn()
             return False
+
+    async def _cleanup_failed_spawn(self) -> None:
+        if self._process:
+            try:
+                self._process.terminate()
+                await asyncio.to_thread(self._process.wait, 2)
+            except Exception:
+                try:
+                    self._process.kill()
+                    await asyncio.to_thread(self._process.wait, 2)
+                except Exception:
+                    pass
+            self._process = None
+        if self._log_file and not self._log_file.closed:
+            try:
+                self._log_file.close()
+            except Exception:
+                pass
+            self._log_file = None
 
     async def stop_daemon(self):
         async with self._lock:
@@ -246,7 +351,14 @@ class RustBridge:
                     pass
                 self._log_file = None
 
-    async def register_session(self, session_string: str, api_id: int, account_idx: Optional[int] = None) -> bool:
+    async def register_session(
+        self,
+        session_string: str,
+        api_id: int,
+        account_idx: Optional[int] = None,
+        tenant_id: Optional[str] = None,
+        dc_id: int = 5,
+    ) -> bool:
         if not session_string or not api_id:
             return False
         import hashlib
@@ -259,29 +371,38 @@ class RustBridge:
 
         try:
             client = self._get_client()
-            payload = {"session_string": session_string.strip(), "api_id": int(api_id)}
+            payload: Dict[str, Any] = {"session_string": session_string.strip(), "api_id": int(api_id)}
             if account_idx is not None:
                 payload["account_idx"] = account_idx
+            clean_tid = str(tenant_id).strip() if tenant_id and str(tenant_id).strip() not in ("", "default", "None") else None
+            if clean_tid:
+                payload["tenant_id"] = clean_tid
             resp = await client.post(
                 "/api/session/register",
                 json=payload,
                 timeout=10.0
             )
             if resp.status_code == 200:
+                self._token_mismatch = False
                 return resp.json().get("success", False)
+            elif resp.status_code == 401:
+                self._token_mismatch = True
+                self.trip_circuit(60.0)
+                logger.warning("Rust session registration rejected (HTTP 401 auth token mismatch).")
+                return False
             elif resp.status_code == 400:
                 err_detail = resp.text
                 logger.warning(
                     f"Rust session registration rejected with HTTP 400 on account {account_idx} "
-                    f"(hash={session_hash}): {err_detail}. Disabling repeated registration retries."
+                    f"(tenant={clean_tid or 'default'}, hash={session_hash}): {err_detail}. Disabling repeated registration retries."
                 )
                 self._invalid_session_hashes.add(session_hash)
                 try:
                     from app.services.connection_recovery import connection_recovery_manager, RecoveryScope
                     scope = RecoveryScope(
-                        tenant_id="default",
-                        account_id=f"acc_{account_idx}",
-                        dc_id=5,
+                        tenant_id=clean_tid or "default",
+                        account_id=f"acc_{account_idx if account_idx is not None else 0}",
+                        dc_id=int(dc_id or 5),
                         transport="rust"
                     )
                     connection_recovery_manager.quarantine_session(scope, reason="Rust registration HTTP 400 format mismatch")
@@ -293,6 +414,52 @@ class RustBridge:
         except Exception as e:
             logger.debug(f"register_session error: {e}")
         return False
+
+    async def unregister_session(
+        self,
+        account_idx: Optional[int] = None,
+        tenant_id: Optional[str] = None,
+    ) -> bool:
+        try:
+            client = self._get_client()
+            payload: Dict[str, Any] = {}
+            if account_idx is not None:
+                payload["account_idx"] = int(account_idx)
+            clean_tid = str(tenant_id).strip() if tenant_id and str(tenant_id).strip() not in ("", "default", "None") else None
+            if clean_tid:
+                payload["tenant_id"] = clean_tid
+            resp = await client.post("/api/session/unregister", json=payload, timeout=5.0)
+            return resp.status_code == 200 and bool(resp.json().get("success", False))
+        except Exception as e:
+            logger.debug(f"unregister_session notice: {e}")
+            return False
+
+    async def register_tenant_client(
+        self,
+        user_id: str,
+        tg_client: Any,
+        account_idx: int = 0,
+        dc_id: int = 5,
+    ) -> bool:
+        if not RUST_MULTI_TENANT_ENABLED:
+            return False
+        if not API_ID or not tg_client or not hasattr(tg_client, "session"):
+            return False
+        try:
+            from telethon.sessions import StringSession
+            s_str = StringSession.save(tg_client.session)
+            if not s_str:
+                return False
+            return await self.register_session(
+                s_str,
+                API_ID,
+                account_idx=account_idx,
+                tenant_id=str(user_id),
+                dc_id=getattr(getattr(tg_client, "session", None), "dc_id", dc_id) or dc_id,
+            )
+        except Exception as e:
+            logger.debug(f"register_tenant_client notice: {e}")
+            return False
 
     async def ensure_sessions_registered(self) -> bool:
         if getattr(self, "_registering_sessions", False):
@@ -344,6 +511,51 @@ class RustBridge:
                 if ok2:
                     logger.info("Successfully registered secondary Telegram session with Rust core")
 
+            # Register Slot 3 (extra Turbo account) when authorized
+            try:
+                from app.telegram_client import TelegramClientManager
+                from telethon.sessions import StringSession
+                tg_client3 = await TelegramClientManager.get_extra_client(3)
+                if tg_client3 and tg_client3.is_connected() and hasattr(tg_client3, "session") and API_ID:
+                    s3 = StringSession.save(tg_client3.session)
+                    if s3:
+                        ok3 = await self.register_session(s3, API_ID, account_idx=2)
+                        reg_any = reg_any or ok3
+                        if ok3:
+                            logger.info("Successfully registered Turbo slot #3 session with Rust core")
+            except Exception as e:
+                logger.debug(f"Could not extract StringSession from Turbo slot #3 client: {e}")
+
+            # Register connected v3 multi-tenant accounts when feature flag enabled
+            if RUST_MULTI_TENANT_ENABLED and API_ID:
+                try:
+                    from app.telegram.client_manager import multi_tenant_manager
+                    from telethon.sessions import StringSession
+                    per_user_counters: Dict[str, int] = {}
+                    for managed in list(getattr(multi_tenant_manager, "_active_clients", {}).values()):
+                        mc = getattr(managed, "client", None)
+                        uid = str(getattr(managed, "owner_user_id", "") or "").strip()
+                        if not mc or not uid or not mc.is_connected() or not hasattr(mc, "session"):
+                            continue
+                        slot = getattr(mc, "_turbo_slot", None)
+                        if isinstance(slot, int) and slot >= 1:
+                            acc_idx = slot - 1
+                        else:
+                            acc_idx = per_user_counters.get(uid, 0 if getattr(managed, "role", "") == "primary" else 1)
+                            per_user_counters[uid] = acc_idx + 1
+                        s_v3 = StringSession.save(mc.session)
+                        if s_v3:
+                            ok_v3 = await self.register_session(
+                                s_v3,
+                                API_ID,
+                                account_idx=acc_idx,
+                                tenant_id=uid,
+                                dc_id=getattr(mc.session, "dc_id", 5) or 5,
+                            )
+                            reg_any = reg_any or ok_v3
+                except Exception as e:
+                    logger.debug(f"Could not sync v3 tenant sessions with Rust core: {e}")
+
             return reg_any
         finally:
             self._registering_sessions = False
@@ -357,10 +569,10 @@ class RustBridge:
         offset: int,
         limit: int,
         priority: str = "high",
-        account_idx: Optional[int] = None
+        account_idx: Optional[int] = None,
+        tenant_id: Optional[str] = None,
     ) -> Optional[bytes]:
-        now = time.monotonic()
-        if now < getattr(self, "_circuit_broken_until", 0.0):
+        if self._is_account_circuit_open(tenant_id, account_idx):
             return None
 
         if isinstance(file_reference, (bytes, bytearray)):
@@ -368,7 +580,7 @@ class RustBridge:
         else:
             file_ref_b64 = str(file_reference)
 
-        payload = {
+        payload: Dict[str, Any] = {
             "dc_id": dc_id,
             "doc_id": doc_id,
             "access_hash": access_hash,
@@ -379,15 +591,19 @@ class RustBridge:
         }
         if account_idx is not None:
             payload["account_idx"] = account_idx
+        if tenant_id and str(tenant_id).strip() not in ("", "default", "None"):
+            payload["tenant_id"] = str(tenant_id).strip()
 
         self.chunks_requested += 1
         t0 = time.time()
+        acc_key = self._account_key(tenant_id, account_idx)
         try:
             client = self._get_client()
             req_timeout = 30.0
             resp = await client.post("/api/stream/chunk", json=payload, timeout=req_timeout)
             if resp.status_code == 200:
                 self._consecutive_failures = 0
+                self._account_failures[acc_key] = 0
                 data = resp.content
                 duration_ms = (time.time() - t0) * 1000.0
                 self.chunks_completed += 1
@@ -397,16 +613,28 @@ class RustBridge:
                 return data
             self.chunks_failed += 1
             err_text = resp.text
-            if "SESSION_REVOKED" in err_text or "AUTH_KEY_UNREGISTERED" in err_text or resp.status_code == 401:
-                logger.warning(f"Rust core session revoked/unregistered on account {account_idx}. Tripping circuit for 60s.")
-                self.trip_circuit(60.0)
+            if resp.status_code == 401:
+                self._token_mismatch = True
+                self._cached_healthy = False
+                self.trip_circuit(30.0)
+                logger.warning("Rust core HTTP 401 token mismatch on /api/stream/chunk; disabling Rust acceleration.")
+                return None
+            if "SESSION_REVOKED" in err_text or "AUTH_KEY_UNREGISTERED" in err_text:
+                logger.warning(f"Rust core session revoked/unregistered on account {account_idx}. Tripping account circuit for 60s.")
+                if account_idx is not None:
+                    self._trip_account_circuit(tenant_id, account_idx, 60.0)
+                else:
+                    self.trip_circuit(60.0)
                 return None
             if "FLOOD" in err_text or resp.status_code == 429:
                 import re
                 m = re.search(r"Some\((\d+)\)", err_text) or re.search(r"FLOOD.*?(\d+)", err_text)
                 secs = int(m.group(1)) if m else 3
                 logger.info(f"Rust stream_chunk flood wait {secs}s on account {account_idx}")
-                self.trip_circuit(float(secs))
+                if account_idx is not None:
+                    self._trip_account_circuit(tenant_id, account_idx, float(secs))
+                else:
+                    self.trip_circuit(float(secs))
                 return None
             if "FILE_REFERENCE_EXPIRED" in err_text:
                 raise RuntimeError("FILE_REFERENCE_EXPIRED")
@@ -449,20 +677,25 @@ class RustBridge:
         doc_id: int,
         access_hash: int,
         file_reference: Union[bytes, str],
-        file_size: int
+        file_size: int,
+        tenant_id: Optional[str] = None,
     ) -> bool:
+        if self._token_mismatch:
+            return False
         if isinstance(file_reference, (bytes, bytearray)):
             file_ref_b64 = base64.b64encode(file_reference).decode("ascii")
         else:
             file_ref_b64 = str(file_reference)
 
-        payload = {
+        payload: Dict[str, Any] = {
             "dc_id": dc_id,
             "doc_id": doc_id,
             "access_hash": access_hash,
             "file_reference_b64": file_ref_b64,
             "file_size": file_size
         }
+        if tenant_id and str(tenant_id).strip() not in ("", "default", "None"):
+            payload["tenant_id"] = str(tenant_id).strip()
 
         try:
             client = self._get_client()
@@ -478,31 +711,54 @@ class RustBridge:
         file_part: int,
         file_total_parts: int,
         chunk: bytes,
-        account_idx: Optional[int] = None
+        account_idx: Optional[int] = None,
+        tenant_id: Optional[str] = None,
+        is_big: bool = True,
     ) -> bool:
-        payload = {
+        if self._is_account_circuit_open(tenant_id, account_idx):
+            return False
+        payload: Dict[str, Any] = {
             "file_id": file_id,
             "file_part": file_part,
             "file_total_parts": file_total_parts,
-            "bytes_b64": base64.b64encode(chunk).decode("ascii")
+            "bytes_b64": base64.b64encode(chunk).decode("ascii"),
+            "is_big": bool(is_big),
         }
         if account_idx is not None:
             payload["account_idx"] = account_idx
+        if tenant_id and str(tenant_id).strip() not in ("", "default", "None"):
+            payload["tenant_id"] = str(tenant_id).strip()
 
         try:
             client = self._get_client()
             resp = await client.post("/api/upload/part", json=payload, timeout=30.0)
-            return resp.status_code == 200
+            if resp.status_code == 200:
+                return True
+            if resp.status_code == 401:
+                self._token_mismatch = True
+                self.trip_circuit(30.0)
+                return False
+            if resp.status_code == 429 or "FLOOD" in resp.text:
+                import re
+                m = re.search(r"Some\((\d+)\)", resp.text) or re.search(r"FLOOD.*?(\d+)", resp.text)
+                secs = int(m.group(1)) if m else 3
+                if account_idx is not None:
+                    self._trip_account_circuit(tenant_id, account_idx, float(secs))
+                return False
+            return False
         except Exception as e:
             logger.debug(f"upload_part error: {e}")
             return False
 
-    async def report_flood(self, account_idx: int, seconds: int) -> bool:
+    async def report_flood(self, account_idx: int, seconds: int, tenant_id: Optional[str] = None) -> bool:
         try:
             client = self._get_client()
+            payload: Dict[str, Any] = {"account_idx": account_idx, "seconds": seconds}
+            if tenant_id and str(tenant_id).strip() not in ("", "default", "None"):
+                payload["tenant_id"] = str(tenant_id).strip()
             resp = await client.post(
                 "/api/safety/report_flood",
-                json={"account_idx": account_idx, "seconds": seconds},
+                json=payload,
                 timeout=3.0
             )
             return resp.status_code == 200

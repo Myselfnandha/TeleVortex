@@ -219,9 +219,16 @@ def test_socket_io_auth_verification(monkeypatch):
 
 
 def test_device_auth_and_render_csrf(monkeypatch):
-    """Verify device-level authentication flow and onrender.com CSRF allowance."""
+    """Verify device-level authentication flow, configured Render CSRF allowance, and rogue origin rejection."""
+    import app.config as cfg_mod
+
     monkeypatch.setattr(auth_mod, "API_AUTH_TOKEN", "prod-device-secret-456")
     monkeypatch.setattr(auth_mod, "ENABLE_API_AUTH", True)
+    monkeypatch.setattr(
+        cfg_mod,
+        "CORS_ORIGINS",
+        [*cfg_mod.CORS_ORIGINS, "https://telegram-pcu.onrender.com"],
+    )
 
     client = TestClient(app)
 
@@ -235,7 +242,15 @@ def test_device_auth_and_render_csrf(monkeypatch):
     r_wrong = client.post("/api/auth/device/login", json={"token": "wrong-token"})
     assert r_wrong.status_code == 401
 
-    # 3. Device login with onrender.com origin and correct token succeeds and sets cookie
+    # 2b. Unlisted cross-origin request is blocked by CSRF protection (403)
+    r_rogue = client.post(
+        "/api/auth/device/login",
+        json={"token": "prod-device-secret-456"},
+        headers={"Origin": "https://evil.example.com"},
+    )
+    assert r_rogue.status_code == 403
+
+    # 3. Device login with configured Render origin and correct token succeeds and sets cookie
     r_login = client.post(
         "/api/auth/device/login",
         json={"token": "prod-device-secret-456"},

@@ -102,15 +102,38 @@ class LegacySessionMigrator:
         if not path.exists():
             return None
         base = str(path.with_suffix("")) if str(path).endswith(".session") else str(path)
-        s = SQLiteSession(base)
         try:
-            if s.auth_key:
-                str_s = StringSession()
-                str_s.set_dc(s.dc_id, s.server_address, s.port)
-                str_s.auth_key = s.auth_key
-                return str_s.save()
-        finally:
-            s.close()
+            s = SQLiteSession(base)
+            try:
+                if s.auth_key:
+                    str_s = StringSession()
+                    str_s.set_dc(s.dc_id, s.server_address, s.port)
+                    str_s.auth_key = s.auth_key
+                    return str_s.save()
+            finally:
+                s.close()
+        except Exception as e:
+            # Fallback to immutable snapshot copy if live daemon holds a lock on .session
+            logger.debug(f"SQLiteSession open fallback for {path}: {e}")
+            import shutil
+            import sqlite3
+            import tempfile
+            from telethon.crypto import AuthKey
+            with tempfile.TemporaryDirectory() as td:
+                snap = Path(td) / path.name
+                shutil.copy2(path, snap)
+                conn = sqlite3.connect(f"file:{snap}?immutable=1", uri=True)
+                try:
+                    row = conn.execute(
+                        "SELECT dc_id, server_address, port, auth_key FROM sessions LIMIT 1"
+                    ).fetchone()
+                finally:
+                    conn.close()
+                if row and row[3]:
+                    str_s = StringSession()
+                    str_s.set_dc(row[0], row[1], row[2])
+                    str_s.auth_key = AuthKey(row[3])
+                    return str_s.save()
         return None
 
     async def migrate(

@@ -23,8 +23,10 @@ try:
 except Exception:
     pass
 
-MAX_CACHE_SIZE_BYTES = int(os.getenv("STREAM_CACHE_MAX_GB", "10")) * 1024 * 1024 * 1024
-MIN_FREE_DISK_BYTES = int(os.getenv("STREAM_CACHE_MIN_FREE_GB", "2")) * 1024 * 1024 * 1024
+_DEFAULT_CACHE_GB = "1" if os.getenv("DEPLOYMENT_PROFILE", "").lower() == "render_free" else "10"
+_DEFAULT_MIN_FREE_GB = "1" if os.getenv("DEPLOYMENT_PROFILE", "").lower() == "render_free" else "2"
+MAX_CACHE_SIZE_BYTES = int(os.getenv("STREAM_CACHE_MAX_GB", _DEFAULT_CACHE_GB)) * 1024 * 1024 * 1024
+MIN_FREE_DISK_BYTES = int(os.getenv("STREAM_CACHE_MIN_FREE_GB", _DEFAULT_MIN_FREE_GB)) * 1024 * 1024 * 1024
 
 BLOCK_SIZE = 10 * 1024 * 1024
 BLOCKS_DIR = CACHE_DIR / "blocks"
@@ -47,9 +49,14 @@ class StreamCacheManager:
     _locks_lock = threading.Lock()
     _last_disk_guard_check: float = 0.0
     _disk_guard_lock = threading.Lock()
+    _disk_guard_running: bool = False
+    _slice_index_lock = threading.Lock()
+    _slice_dir_cache: Dict[str, dict] = {}
 
     def __init__(self):
         self._last_disk_guard_check: float = 0.0
+        self._disk_guard_running: bool = False
+        self._slice_dir_cache: Dict[str, dict] = {}
         try:
             CACHE_DIR.mkdir(parents=True, exist_ok=True)
             BLOCKS_DIR.mkdir(parents=True, exist_ok=True)
@@ -163,14 +170,87 @@ class StreamCacheManager:
             if tmp.exists():
                 tmp.unlink(missing_ok=True)
 
+    def _get_indexed_dir_slices(self, resolved_blocks: Path) -> Dict[Tuple[str, str], List[Tuple[int, int, Path]]]:
+        """Maintains a per-BLOCKS_DIR in-memory slice interval index validated by directory mtime_ns/ctime_ns."""
+        try:
+            st = resolved_blocks.stat()
+            sig = (st.st_mtime_ns, st.st_ctime_ns)
+        except OSError:
+            return {}
+
+        dir_key = str(resolved_blocks)
+        with self._slice_index_lock:
+            entry = self._slice_dir_cache.get(dir_key)
+            if entry is not None and entry.get("sig") == sig:
+                return entry["slices"]
+
+        slices: Dict[Tuple[str, str], List[Tuple[int, int, Path]]] = {}
+        try:
+            with os.scandir(resolved_blocks) as it:
+                for de in it:
+                    name = de.name
+                    if "_slice_" not in name or not name.endswith(".bin"):
+                        continue
+                    try:
+                        if not de.is_file():
+                            continue
+                        left, right = name.rsplit("_slice_", 1)
+                        owner_cid, mid_str = left.rsplit("_", 1)
+                        s_off_str, s_len_str = right[:-4].split("_", 1)
+                        s_off = int(s_off_str)
+                        s_len = int(s_len_str)
+                        slices.setdefault((owner_cid, mid_str), []).append((s_off, s_off + s_len, Path(de.path)))
+                    except Exception:
+                        continue
+        except OSError:
+            return {}
+
+        try:
+            st_after = resolved_blocks.stat()
+            sig = (st_after.st_mtime_ns, st_after.st_ctime_ns)
+        except OSError:
+            pass
+
+        with self._slice_index_lock:
+            self._slice_dir_cache[dir_key] = {"sig": sig, "slices": slices}
+        return slices
+
+    def _invalidate_slice_index(self, resolved_blocks: Optional[Path] = None) -> None:
+        with self._slice_index_lock:
+            if resolved_blocks is None:
+                self._slice_dir_cache.clear()
+            else:
+                self._slice_dir_cache.pop(str(resolved_blocks), None)
+
+    def _schedule_background_disk_guard(self) -> None:
+        now = time.time()
+        with self._disk_guard_lock:
+            if (now - self._last_disk_guard_check) < 5.0 or self._disk_guard_running:
+                return
+            self._last_disk_guard_check = now
+            self._disk_guard_running = True
+
+        def _run_guard():
+            try:
+                self.check_disk_guard()
+            finally:
+                with self._disk_guard_lock:
+                    self._disk_guard_running = False
+
+        threading.Thread(target=_run_guard, name="stream-cache-disk-guard", daemon=True).start()
+
     def get_slice(self, chat_id: Union[str, int], message_id: int, offset: int, length: int, user_id: Optional[Union[uuid.UUID, str]] = None) -> Optional[bytes]:
-        if length <= 0:
-            return b""
+        if length <= 0 or offset < 0:
+            return b"" if length <= 0 else None
         candidate_cids = self._cid_candidates(chat_id)
-        prefix = f"tenant_{user_id}_" if user_id else ""
+        prefix = f"tenant_{self._sanitize_id(user_id)}_" if user_id else ""
+        clean_mid = int(message_id) if str(message_id).isdigit() else 0
+        resolved_blocks = BLOCKS_DIR.resolve()
+        dir_slices = self._get_indexed_dir_slices(resolved_blocks) if resolved_blocks.exists() else {}
 
         for cid in candidate_cids:
-            full_path = self.get_cached_file(cid, message_id, user_id=user_id)
+            clean_cid = self._sanitize_id(cid)
+            full_path = self.get_cached_file(clean_cid, clean_mid, user_id=user_id)
             if full_path and full_path.exists() and full_path.is_file():
                 try:
                     file_size = full_path.stat().st_size
@@ -183,7 +263,9 @@ class StreamCacheManager:
                 except Exception:
                     pass
 
-            exact_slice = BLOCKS_DIR / f"{prefix}{cid}_{message_id}_slice_{offset}_{length}.bin"
+            exact_slice = (resolved_blocks / f"{prefix}{clean_cid}_{clean_mid}_slice_{int(offset)}_{int(length)}.bin").resolve()
+            if not exact_slice.is_relative_to(resolved_blocks):
+                raise ValueError(f"Path traversal detected in slice lookup: {chat_id}")
             if exact_slice.exists() and exact_slice.is_file():
                 try:
                     with open(exact_slice, "rb") as f:
@@ -193,23 +275,27 @@ class StreamCacheManager:
                 except Exception:
                     pass
 
-            if BLOCKS_DIR.exists():
-                try:
-                    for p in BLOCKS_DIR.glob(f"{prefix}{cid}_{message_id}_slice_*.bin"):
-                        if p.is_file():
-                            parts = p.stem.split("_slice_")
-                            if len(parts) == 2:
-                                s_off_str, s_len_str = parts[1].split("_")
-                                s_off = int(s_off_str)
-                                s_len = int(s_len_str)
-                                if s_off <= offset and (offset + length) <= (s_off + s_len):
+            if dir_slices:
+                lookup_keys = [
+                    (f"{prefix}{clean_cid}", str(clean_mid)),
+                    (f"{prefix}{cid}", str(message_id)),
+                ]
+                seen_paths = set()
+                for lkey in lookup_keys:
+                    for s_off, s_end, p in dir_slices.get(lkey, ()):
+                        if p in seen_paths:
+                            continue
+                        seen_paths.add(p)
+                        if s_off <= offset and (offset + length) <= s_end:
+                            try:
+                                if p.is_file():
                                     with open(p, "rb") as f:
                                         f.seek(offset - s_off)
                                         data = f.read(length)
                                         if len(data) == length:
                                             return data
-                except Exception:
-                    pass
+                            except Exception:
+                                pass
 
             start_block = offset // BLOCK_SIZE
             end_block = (offset + length - 1) // BLOCK_SIZE
@@ -239,20 +325,39 @@ class StreamCacheManager:
 
         return None
 
-    def put_slice(self, chat_id: str, message_id: int, offset: int, data: bytes, user_id: Optional[Union[uuid.UUID, str]] = None) -> bool:
-        if not data:
+    def put_slice(self, chat_id: str, message_id: int, offset: int, data: bytes, user_id: Optional[Union[uuid.UUID, str]] = None, sync: bool = False) -> bool:
+        if not data or offset < 0:
             return False
         tmp_path = None
-        prefix = f"tenant_{user_id}_" if user_id else ""
+        clean_cid = self._sanitize_id(chat_id)
+        clean_mid = int(message_id) if str(message_id).isdigit() else 0
+        prefix = f"tenant_{self._sanitize_id(user_id)}_" if user_id else ""
         try:
             BLOCKS_DIR.mkdir(parents=True, exist_ok=True)
-            slice_path = BLOCKS_DIR / f"{prefix}{chat_id}_{message_id}_slice_{offset}_{len(data)}.bin"
+            resolved_blocks = BLOCKS_DIR.resolve()
+            slice_path = (resolved_blocks / f"{prefix}{clean_cid}_{clean_mid}_slice_{int(offset)}_{len(data)}.bin").resolve()
+            if not slice_path.is_relative_to(resolved_blocks):
+                raise ValueError(f"Path traversal detected in slice path: {chat_id}")
             tmp_path = slice_path.with_suffix(f".tmp.{uuid.uuid4().hex[:8]}")
             with open(tmp_path, "wb") as f:
                 f.write(data)
-                f.flush()
-                os.fsync(f.fileno())
+                if sync:
+                    f.flush()
+                    os.fsync(f.fileno())
             os.replace(tmp_path, slice_path)
+            dir_key = str(resolved_blocks)
+            with self._slice_index_lock:
+                entry = self._slice_dir_cache.get(dir_key)
+                if entry is not None:
+                    try:
+                        st = resolved_blocks.stat()
+                        entry["sig"] = (st.st_mtime_ns, st.st_ctime_ns)
+                    except OSError:
+                        pass
+                    bucket = entry["slices"].setdefault((f"{prefix}{clean_cid}", str(clean_mid)), [])
+                    item = (int(offset), int(offset) + len(data), slice_path)
+                    if item not in bucket:
+                        bucket.append(item)
             if len(data) == BLOCK_SIZE and offset % BLOCK_SIZE == 0:
                 block_idx = offset // BLOCK_SIZE
                 block_path = self.get_block_path(chat_id, message_id, block_idx, user_id=user_id)
@@ -264,9 +369,7 @@ class StreamCacheManager:
                             shutil.copyfile(slice_path, block_path)
                         except Exception:
                             pass
-            now = time.time()
-            if (now - self._last_disk_guard_check) >= 5.0:
-                self.check_disk_guard()
+            self._schedule_background_disk_guard()
             return True
         except Exception as e:
             logger.debug(f"Could not put slice {offset}: {e}")
@@ -277,33 +380,52 @@ class StreamCacheManager:
                     pass
             return False
 
-    def merge_blocks_if_complete(self, chat_id: str, message_id: int, total_file_size: int, filename: Optional[str] = None) -> Optional[Path]:
+    def put_slice_async(self, chat_id: str, message_id: int, offset: int, data: bytes, user_id: Optional[Union[uuid.UUID, str]] = None) -> None:
+        """Schedules slice persistence on a background thread so streaming/seek TTFB never waits on disk I/O."""
+        if not data or offset < 0:
+            return
+        try:
+            loop = asyncio.get_running_loop()
+            loop.run_in_executor(None, self.put_slice, chat_id, message_id, offset, data, user_id, False)
+        except RuntimeError:
+            self.put_slice(chat_id, message_id, offset, data, user_id=user_id, sync=False)
+
+    def merge_blocks_if_complete(
+        self,
+        chat_id: str,
+        message_id: int,
+        total_file_size: int,
+        filename: Optional[str] = None,
+        user_id: Optional[Union[uuid.UUID, str]] = None,
+    ) -> Optional[Path]:
         """If all discrete blocks are present on disk, merges them into the final full movie file."""
-        key = self._get_cache_key(chat_id, message_id)
+        key = self._get_cache_key(chat_id, message_id, user_id=user_id)
         with self._locks_lock:
+            if len(self._merge_locks) > 512:
+                self._merge_locks.clear()
             if key not in self._merge_locks:
                 self._merge_locks[key] = threading.Lock()
             lock = self._merge_locks[key]
 
         with lock:
             # Check if already completed by another thread/request
-            cached = self.get_cached_file(chat_id, message_id, expected_size=total_file_size)
+            cached = self.get_cached_file(chat_id, message_id, expected_size=total_file_size, user_id=user_id)
             if cached:
                 return cached
 
             total_blocks = (total_file_size + BLOCK_SIZE - 1) // BLOCK_SIZE
             for i in range(total_blocks):
                 expected = min(BLOCK_SIZE, total_file_size - (i * BLOCK_SIZE))
-                if not self.has_block(chat_id, message_id, i, expected):
+                if not self.has_block(chat_id, message_id, i, expected, user_id=user_id):
                     return None
 
             # All blocks present -> Assemble into full cached file
-            target_path = self.get_cache_path(chat_id, message_id, filename)
+            target_path = self.get_cache_path(chat_id, message_id, filename, user_id=user_id)
             tmp_target = target_path.with_suffix(f".merging.{uuid.uuid4().hex[:8]}")
             try:
                 with open(tmp_target, "wb") as out_f:
                     for i in range(total_blocks):
-                        block_file = self.get_block_path(chat_id, message_id, i)
+                        block_file = self.get_block_path(chat_id, message_id, i, user_id=user_id)
                         with open(block_file, "rb") as bf:
                             shutil.copyfileobj(bf, out_f, length=1024 * 1024)
                         out_f.flush()
@@ -317,7 +439,7 @@ class StreamCacheManager:
 
                 # Clean block fragments only after successful assembly and verification
                 for i in range(total_blocks):
-                    self.get_block_path(chat_id, message_id, i).unlink(missing_ok=True)
+                    self.get_block_path(chat_id, message_id, i, user_id=user_id).unlink(missing_ok=True)
 
                 self._file_info[key] = {
                     "path": target_path,
@@ -329,7 +451,7 @@ class StreamCacheManager:
                 try:
                     from app.services.stream_saver import stream_saver_service
                     if stream_saver_service.is_enabled and filename:
-                        stream_saver_service.save_completed_stream(str(chat_id), message_id, total_file_size, filename)
+                        stream_saver_service.save_completed_stream(str(chat_id), message_id, total_file_size, filename, user_id=user_id)
                 except Exception as se:
                     logger.debug(f"Offline stream saver notice: {se}")
 
@@ -356,28 +478,79 @@ class StreamCacheManager:
         except Exception as e:
             logger.warning(f"Error scanning stream cache: {e}")
 
-    def is_cached(self, chat_id: Union[str, int], message_id: int, expected_size: Optional[int] = None) -> bool:
+    def _get_indexed_cache_files(self, resolved_cache: Path) -> Dict[str, List[Path]]:
+        """Maintains a per-CACHE_DIR in-memory completed-file index validated by dir mtime_ns/ctime_ns."""
+        try:
+            st = resolved_cache.stat()
+            sig = (st.st_mtime_ns, st.st_ctime_ns)
+        except OSError:
+            return {}
+
+        dir_key = f"files::{resolved_cache}"
+        with self._slice_index_lock:
+            entry = self._slice_dir_cache.get(dir_key)
+            if entry is not None and entry.get("sig") == sig:
+                return entry["files"]
+
+        files: Dict[str, List[Path]] = {}
+        try:
+            with os.scandir(resolved_cache) as it:
+                for de in it:
+                    name = de.name
+                    if ".tmp." in name or name.endswith(".merging") or name.endswith(".part"):
+                        continue
+                    try:
+                        if not de.is_file():
+                            continue
+                        p = Path(de.path)
+                        if p.suffix in (".part", ".tmp", ".merging"):
+                            continue
+                        files.setdefault(p.stem, []).append(p)
+                    except Exception:
+                        continue
+        except OSError:
+            return {}
+
+        try:
+            st_after = resolved_cache.stat()
+            sig = (st_after.st_mtime_ns, st_after.st_ctime_ns)
+        except OSError:
+            pass
+
+        with self._slice_index_lock:
+            self._slice_dir_cache[dir_key] = {"sig": sig, "files": files}
+        return files
+
+    def is_cached(self, chat_id: Union[str, int], message_id: int, expected_size: Optional[int] = None, user_id: Optional[Union[uuid.UUID, str]] = None) -> bool:
         """Returns True if the complete media file is cached locally."""
+        prefix = f"tenant_{self._sanitize_id(user_id)}_" if user_id else ""
+        resolved_cache = CACHE_DIR.resolve()
+        dir_files = self._get_indexed_cache_files(resolved_cache) if resolved_cache.exists() else {}
         for cid in self._cid_candidates(chat_id):
-            key = self._get_cache_key(cid, message_id)
+            key = self._get_cache_key(cid, message_id, user_id=user_id)
             info = self._file_info.get(key)
             if info and info.get("path") and info["path"].exists() and info["path"].is_file():
                 if info["path"].suffix not in (".part", ".tmp", ".merging") and ".tmp." not in info["path"].name and not info["path"].name.endswith(".merging"):
                     if expected_size is None or expected_size <= 0 or info["path"].stat().st_size == expected_size:
                         return True
-            for p in CACHE_DIR.glob(f"{cid}_{message_id}.*"):
-                if p.exists() and p.is_file() and p.suffix not in (".part", ".tmp", ".merging") and ".tmp." not in p.name and not p.name.endswith(".merging"):
-                    if expected_size is not None and expected_size > 0:
-                        if p.stat().st_size != expected_size:
+            for p in dir_files.get(f"{prefix}{cid}_{message_id}", ()):
+                try:
+                    if p.exists() and p.is_file():
+                        sz = p.stat().st_size
+                        if expected_size is not None and expected_size > 0 and sz != expected_size:
                             continue
-                    if p.stat().st_size > 0:
-                        self._file_info[key] = {"path": p, "size": p.stat().st_size, "completed": True}
-                        return True
+                        if sz > 0:
+                            self._file_info[key] = {"path": p, "size": sz, "completed": True}
+                            return True
+                except OSError:
+                    continue
         return False
 
     def get_cached_file(self, chat_id: Union[str, int], message_id: int, expected_size: Optional[int] = None, user_id: Optional[Union[uuid.UUID, str]] = None) -> Optional[Path]:
         """Returns the local path only if fully cached."""
-        prefix = f"tenant_{user_id}_" if user_id else ""
+        prefix = f"tenant_{self._sanitize_id(user_id)}_" if user_id else ""
+        resolved_cache = CACHE_DIR.resolve()
+        dir_files = self._get_indexed_cache_files(resolved_cache) if resolved_cache.exists() else {}
         for cid in self._cid_candidates(chat_id):
             key = self._get_cache_key(cid, message_id, user_id=user_id)
             info = self._file_info.get(key)
@@ -385,23 +558,29 @@ class StreamCacheManager:
                 if info["path"].suffix not in (".part", ".tmp", ".merging") and ".tmp." not in info["path"].name and not info["path"].name.endswith(".merging"):
                     if expected_size is None or expected_size <= 0 or info["path"].stat().st_size == expected_size:
                         return info["path"]
-            for p in CACHE_DIR.glob(f"{prefix}{cid}_{message_id}.*"):
-                if p.exists() and p.is_file() and p.suffix not in (".part", ".tmp", ".merging") and ".tmp." not in p.name and not p.name.endswith(".merging"):
-                    if expected_size is not None and expected_size > 0:
-                        if p.stat().st_size != expected_size:
+            for p in dir_files.get(f"{prefix}{cid}_{message_id}", ()):
+                try:
+                    if p.exists() and p.is_file():
+                        sz = p.stat().st_size
+                        if expected_size is not None and expected_size > 0 and sz != expected_size:
                             continue
-                    if p.stat().st_size > 0:
-                        self._file_info[key] = {"path": p, "size": p.stat().st_size, "completed": True}
-                        return p
+                        if sz > 0:
+                            self._file_info[key] = {"path": p, "size": sz, "completed": True}
+                            return p
+                except OSError:
+                    continue
         return None
 
-    def get_cache_stats(self) -> dict:
-        """Returns total cached files and disk space used."""
+    def get_cache_stats(self, user_id: Optional[Union[uuid.UUID, str]] = None) -> dict:
+        """Returns total cached files and disk space used (scoped when user_id provided)."""
         total_size = 0
         file_count = 0
+        tenant_prefix = f"tenant_{self._sanitize_id(user_id)}_" if user_id else None
         try:
             for p in list(CACHE_DIR.glob("*")) + list(BLOCKS_DIR.glob("*")):
                 if p.is_file():
+                    if tenant_prefix and not p.name.startswith(tenant_prefix):
+                        continue
                     total_size += p.stat().st_size
                     file_count += 1
         except Exception:
@@ -413,15 +592,24 @@ class StreamCacheManager:
             "max_mb": round(MAX_CACHE_SIZE_BYTES / (1024 * 1024), 2)
         }
 
-    def clear_cache(self) -> int:
-        """Clears all cached video chunks from disk."""
+    def clear_cache(self, user_id: Optional[Union[uuid.UUID, str]] = None) -> int:
+        """Clears cached video chunks from disk (scoped to user_id when provided)."""
         cleared_count = 0
+        tenant_prefix = f"tenant_{self._sanitize_id(user_id)}_" if user_id else None
         try:
             for p in list(CACHE_DIR.glob("*")) + list(BLOCKS_DIR.glob("*")):
                 if p.is_file():
+                    if tenant_prefix and not p.name.startswith(tenant_prefix):
+                        continue
                     p.unlink(missing_ok=True)
                     cleared_count += 1
-            self._file_info.clear()
+            if tenant_prefix:
+                for k in list(self._file_info.keys()):
+                    if str(k).startswith(tenant_prefix):
+                        self._file_info.pop(k, None)
+            else:
+                self._file_info.clear()
+            self._invalidate_slice_index()
         except Exception as e:
             logger.error(f"Error clearing stream cache: {e}")
         return cleared_count
@@ -454,6 +642,7 @@ class StreamCacheManager:
                     purged_count += 1
             if wipe_all:
                 self._file_info.clear()
+            self._invalidate_slice_index()
         except Exception as e:
             logger.warning(f"Error during startup_purge: {e}")
 

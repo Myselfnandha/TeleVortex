@@ -27,6 +27,17 @@ def _strip_chat_prefix(chat_id: str) -> str:
     return s
 
 
+def _norm_user_id(user_id: Optional[Any]) -> str:
+    s = str(user_id).strip() if user_id is not None else ""
+    if not s or s in ("default", "None"):
+        return "default"
+    return s
+
+
+def _record_prefix(uid: str) -> str:
+    return "" if uid == "default" else f"u_{uid}::"
+
+
 def _canonicalize_chat_id(chat_id: str) -> str:
     """Resolves a chat ID into a canonical storage key ('me' for Saved Messages, digits for numeric chats)."""
     s = str(chat_id).strip()
@@ -93,21 +104,22 @@ def _format_record(row_dict: Dict[str, Any]) -> Dict[str, Any]:
 
 class PlaybackTracker:
     def __init__(self):
-        self._player_heartbeats: Dict[Tuple[str, int], float] = {}
+        self._player_heartbeats: Dict[Tuple[str, str, int], float] = {}
         self._init_db()
 
     def _get_connection(self) -> sqlite3.Connection:
         conn = sqlite3.connect(str(DB_PATH), timeout=10.0)
+        conn.execute("PRAGMA busy_timeout=10000;")
         conn.row_factory = sqlite3.Row
         return conn
 
-    def mark_player_heartbeat(self, chat_id: str, message_id: int) -> None:
+    def mark_player_heartbeat(self, chat_id: str, message_id: int, user_id: Optional[Any] = None) -> None:
         """Records an active exact-time player heartbeat so background byte-inference does not clobber it."""
-        key = (_canonicalize_chat_id(chat_id), int(message_id))
+        key = (_norm_user_id(user_id), _canonicalize_chat_id(chat_id), int(message_id))
         self._player_heartbeats[key] = time.monotonic()
 
-    def has_recent_player_heartbeat(self, chat_id: str, message_id: int, ttl: float = 15.0) -> bool:
-        key = (_canonicalize_chat_id(chat_id), int(message_id))
+    def has_recent_player_heartbeat(self, chat_id: str, message_id: int, ttl: float = 15.0, user_id: Optional[Any] = None) -> bool:
+        key = (_norm_user_id(user_id), _canonicalize_chat_id(chat_id), int(message_id))
         ts = self._player_heartbeats.get(key)
         if ts is None:
             return False
@@ -129,6 +141,7 @@ class PlaybackTracker:
             cursor.execute("""
                 CREATE TABLE IF NOT EXISTS playback_history (
                     id TEXT PRIMARY KEY,
+                    user_id TEXT DEFAULT 'default',
                     chat_id TEXT NOT NULL,
                     message_id INTEGER NOT NULL,
                     filename TEXT NOT NULL,
@@ -147,12 +160,17 @@ class PlaybackTracker:
                     last_byte_offset INTEGER DEFAULT 0
                 )
             """)
-            for col, col_type in [("last_chunk_index", "INTEGER DEFAULT 0"), ("last_byte_offset", "INTEGER DEFAULT 0")]:
+            for col, col_type in [
+                ("user_id", "TEXT DEFAULT 'default'"),
+                ("last_chunk_index", "INTEGER DEFAULT 0"),
+                ("last_byte_offset", "INTEGER DEFAULT 0"),
+            ]:
                 try:
                     cursor.execute(f"ALTER TABLE playback_history ADD COLUMN {col} {col_type}")
                 except sqlite3.OperationalError:
                     pass
             cursor.execute("CREATE INDEX IF NOT EXISTS idx_playback_last_watched ON playback_history(last_watched_at DESC)")
+            cursor.execute("CREATE INDEX IF NOT EXISTS idx_playback_user_watched ON playback_history(user_id, last_watched_at DESC)")
             conn.commit()
 
     def update_progress(
@@ -166,14 +184,17 @@ class PlaybackTracker:
         thumbnail_url: Optional[str] = None,
         last_chunk_index: int = 0,
         last_byte_offset: int = 0,
-        is_reset: bool = False
+        is_reset: bool = False,
+        user_id: Optional[Any] = None,
     ):
         """Updates playback position, chunk index, and calculates progress percentage."""
         if not filename or filename == "thumb":
             return
 
+        uid = _norm_user_id(user_id)
+        prefix = _record_prefix(uid)
         canonical_cid = _canonicalize_chat_id(chat_id)
-        record_id = f"{canonical_cid}_{message_id}"
+        record_id = f"{prefix}{canonical_cid}_{message_id}"
         now = time.time()
 
         display_title, is_series, series_title, season_num, episode_num = _parse_media_metadata(filename)
@@ -190,10 +211,10 @@ class PlaybackTracker:
             progress_percent = 0.0
 
         if not is_reset and progress_percent >= 98.0:
-            self.remove_progress(chat_id, message_id)
+            self.remove_progress(chat_id, message_id, user_id=uid)
             return
 
-        alias_ids = [f"{cid}_{message_id}" for cid in _candidate_chat_ids(chat_id) if f"{cid}_{message_id}" != record_id]
+        alias_ids = [f"{prefix}{cid}_{message_id}" for cid in _candidate_chat_ids(chat_id) if f"{prefix}{cid}_{message_id}" != record_id]
 
         with self._get_connection() as conn:
             cursor = conn.cursor()
@@ -202,13 +223,14 @@ class PlaybackTracker:
                 cursor.execute(f"DELETE FROM playback_history WHERE id IN ({placeholders})", alias_ids)
             cursor.execute("""
                 INSERT INTO playback_history (
-                    id, chat_id, message_id, filename, display_title,
+                    id, user_id, chat_id, message_id, filename, display_title,
                     file_size, duration_seconds, last_position_seconds,
                     progress_percent, last_watched_at, is_series,
                     series_title, season_num, episode_num, thumbnail_url,
                     last_chunk_index, last_byte_offset
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(id) DO UPDATE SET
+                    user_id = excluded.user_id,
                     chat_id = excluded.chat_id,
                     filename = CASE WHEN excluded.filename NOT LIKE 'tg_media_%' AND excluded.filename != 'thumb' THEN excluded.filename ELSE playback_history.filename END,
                     display_title = CASE WHEN excluded.filename NOT LIKE 'tg_media_%' AND excluded.filename != 'thumb' THEN excluded.display_title ELSE playback_history.display_title END,
@@ -229,7 +251,7 @@ class PlaybackTracker:
                     last_chunk_index = CASE WHEN excluded.last_chunk_index > 0 THEN excluded.last_chunk_index ELSE playback_history.last_chunk_index END,
                     last_byte_offset = CASE WHEN excluded.last_byte_offset > 0 THEN excluded.last_byte_offset ELSE playback_history.last_byte_offset END
             """, (
-                record_id, str(chat_id), message_id, filename, display_title,
+                record_id, uid, str(chat_id), message_id, filename, display_title,
                 file_size, duration_seconds, last_position_seconds,
                 progress_percent, now, is_series,
                 series_title, season_num, episode_num, thumbnail_url,
@@ -246,7 +268,8 @@ class PlaybackTracker:
         filename: str,
         streamed_byte_offset: int,
         total_file_size: int,
-        chunk_size: int = 512 * 1024
+        chunk_size: int = 512 * 1024,
+        user_id: Optional[Any] = None,
     ):
         """
         Updates chunk-aligned progress derived from VLC/browser byte-range streaming requests.
@@ -259,15 +282,17 @@ class PlaybackTracker:
         if streamed_byte_offset <= 1024 * 1024 or streamed_byte_offset >= (total_file_size - tail_guard):
             return
 
-        if self.has_recent_player_heartbeat(chat_id, message_id):
+        uid = _norm_user_id(user_id)
+        if self.has_recent_player_heartbeat(chat_id, message_id, user_id=uid):
             return
 
+        prefix = _record_prefix(uid)
         canonical_cid = _canonicalize_chat_id(chat_id)
-        record_id = f"{canonical_cid}_{message_id}"
+        record_id = f"{prefix}{canonical_cid}_{message_id}"
         now = time.time()
         chunk_index = streamed_byte_offset // chunk_size
 
-        existing = self.get_playback_progress(chat_id, message_id)
+        existing = self.get_playback_progress(chat_id, message_id, user_id=uid)
         duration_seconds = (existing.get("duration_seconds") or 0.0) if existing else 0.0
         if duration_seconds <= 0:
             duration_seconds = max(60.0, total_file_size / (350 * 1024))
@@ -282,12 +307,12 @@ class PlaybackTracker:
             or (0 < duration_seconds <= 300.0 and inferred_position_seconds >= (duration_seconds - 15.0))
         )
         if is_finished:
-            self.remove_progress(chat_id, message_id)
+            self.remove_progress(chat_id, message_id, user_id=uid)
             return
 
         display_title, is_series, series_title, season_num, episode_num = _parse_media_metadata(filename)
         thumb_url = f"/dl/{chat_id}/{message_id}/thumb"
-        alias_ids = [f"{cid}_{message_id}" for cid in _candidate_chat_ids(chat_id) if f"{cid}_{message_id}" != record_id]
+        alias_ids = [f"{prefix}{cid}_{message_id}" for cid in _candidate_chat_ids(chat_id) if f"{prefix}{cid}_{message_id}" != record_id]
 
         with self._get_connection() as conn:
             cursor = conn.cursor()
@@ -296,13 +321,14 @@ class PlaybackTracker:
                 cursor.execute(f"DELETE FROM playback_history WHERE id IN ({placeholders})", alias_ids)
             cursor.execute("""
                 INSERT INTO playback_history (
-                    id, chat_id, message_id, filename, display_title,
+                    id, user_id, chat_id, message_id, filename, display_title,
                     file_size, duration_seconds, last_position_seconds,
                     progress_percent, last_watched_at, is_series,
                     series_title, season_num, episode_num, thumbnail_url,
                     last_chunk_index, last_byte_offset
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(id) DO UPDATE SET
+                    user_id = excluded.user_id,
                     last_chunk_index = excluded.last_chunk_index,
                     last_byte_offset = excluded.last_byte_offset,
                     last_watched_at = excluded.last_watched_at,
@@ -318,7 +344,7 @@ class PlaybackTracker:
                     END,
                     thumbnail_url = COALESCE(playback_history.thumbnail_url, excluded.thumbnail_url)
             """, (
-                record_id, str(chat_id), message_id, filename, display_title,
+                record_id, uid, str(chat_id), message_id, filename, display_title,
                 total_file_size, duration_seconds, inferred_position_seconds,
                 inferred_percent, now, is_series,
                 series_title, season_num, episode_num, thumb_url,
@@ -326,38 +352,47 @@ class PlaybackTracker:
             ))
             conn.commit()
 
-    def get_playback_progress(self, chat_id: str, message_id: int) -> Optional[Dict[str, Any]]:
+    def get_playback_progress(self, chat_id: str, message_id: int, user_id: Optional[Any] = None) -> Optional[Dict[str, Any]]:
+        uid = _norm_user_id(user_id)
+        prefix = _record_prefix(uid)
         candidate_ids = _candidate_chat_ids(chat_id)
         placeholders = ",".join("?" for _ in candidate_ids)
+        scoped_record_ids = [f"{prefix}{cid}_{message_id}" for cid in candidate_ids]
         with self._get_connection() as conn:
             cursor = conn.cursor()
             cursor.execute(f"""
                 SELECT * FROM playback_history
-                WHERE (chat_id IN ({placeholders}) AND message_id = ?)
-                   OR id IN ({placeholders})
+                WHERE (user_id = ? OR (? = 'default' AND (user_id IS NULL OR user_id = '')))
+                  AND ((chat_id IN ({placeholders}) AND message_id = ?)
+                       OR id IN ({placeholders}))
                 ORDER BY last_watched_at DESC
                 LIMIT 1
-            """, (*candidate_ids, message_id, *[f"{cid}_{message_id}" for cid in candidate_ids]))
+            """, (uid, uid, *candidate_ids, message_id, *scoped_record_ids))
             row = cursor.fetchone()
             if row:
                 return _format_record(dict(row))
         return None
 
-    def get_continue_watching(self, limit: int = 12) -> List[Dict[str, Any]]:
+    def get_record(self, chat_id: str, message_id: int, user_id: Optional[Any] = None) -> Optional[Dict[str, Any]]:
+        return self.get_playback_progress(chat_id, message_id, user_id=user_id)
+
+    def get_continue_watching(self, limit: int = 12, user_id: Optional[Any] = None) -> List[Dict[str, Any]]:
         """
         Returns actively watched, deduplicated videos (progress >= 1% or position >= 10s, and < 98%)
         ordered by most recently watched.
         """
+        uid = _norm_user_id(user_id)
         with self._get_connection() as conn:
             cursor = conn.cursor()
             cursor.execute("""
                 SELECT * FROM playback_history
-                WHERE (progress_percent >= 1.0 OR last_position_seconds >= 10.0)
+                WHERE (user_id = ? OR (? = 'default' AND (user_id IS NULL OR user_id = '')))
+                  AND (progress_percent >= 1.0 OR last_position_seconds >= 10.0)
                   AND progress_percent < 98.0
                   AND filename != 'thumb'
                 ORDER BY last_watched_at DESC
                 LIMIT ?
-            """, (limit * 2,))
+            """, (uid, uid, limit * 2))
             rows = cursor.fetchall()
             seen = set()
             results = []
@@ -372,8 +407,10 @@ class PlaybackTracker:
                     break
             return results
 
-    def remove_progress(self, chat_id: str, message_id: int):
-        candidates = [f"{cid}_{message_id}" for cid in _candidate_chat_ids(chat_id)]
+    def remove_progress(self, chat_id: str, message_id: int, user_id: Optional[Any] = None):
+        uid = _norm_user_id(user_id)
+        prefix = _record_prefix(uid)
+        candidates = [f"{prefix}{cid}_{message_id}" for cid in _candidate_chat_ids(chat_id)]
         with self._get_connection() as conn:
             cursor = conn.cursor()
             placeholders = ",".join("?" for _ in candidates)
@@ -391,6 +428,7 @@ class PlaybackTracker:
             await db.execute("""
                 CREATE TABLE IF NOT EXISTS playback_history (
                     id TEXT PRIMARY KEY,
+                    user_id TEXT DEFAULT 'default',
                     chat_id TEXT NOT NULL,
                     message_id INTEGER NOT NULL,
                     filename TEXT NOT NULL,
@@ -409,12 +447,17 @@ class PlaybackTracker:
                     last_byte_offset INTEGER DEFAULT 0
                 )
             """)
-            for col, col_type in [("last_chunk_index", "INTEGER DEFAULT 0"), ("last_byte_offset", "INTEGER DEFAULT 0")]:
+            for col, col_type in [
+                ("user_id", "TEXT DEFAULT 'default'"),
+                ("last_chunk_index", "INTEGER DEFAULT 0"),
+                ("last_byte_offset", "INTEGER DEFAULT 0"),
+            ]:
                 try:
                     await db.execute(f"ALTER TABLE playback_history ADD COLUMN {col} {col_type}")
                 except Exception:
                     pass
             await db.execute("CREATE INDEX IF NOT EXISTS idx_playback_last_watched ON playback_history(last_watched_at DESC)")
+            await db.execute("CREATE INDEX IF NOT EXISTS idx_playback_user_watched ON playback_history(user_id, last_watched_at DESC)")
             await db.commit()
 
     async def aupdate_progress(
@@ -428,13 +471,16 @@ class PlaybackTracker:
         thumbnail_url: Optional[str] = None,
         last_chunk_index: int = 0,
         last_byte_offset: int = 0,
-        is_reset: bool = False
+        is_reset: bool = False,
+        user_id: Optional[Any] = None,
     ):
         if not filename or filename == "thumb":
             return
 
+        uid = _norm_user_id(user_id)
+        prefix = _record_prefix(uid)
         canonical_cid = _canonicalize_chat_id(chat_id)
-        record_id = f"{canonical_cid}_{message_id}"
+        record_id = f"{prefix}{canonical_cid}_{message_id}"
         now = time.time()
 
         display_title, is_series, series_title, season_num, episode_num = _parse_media_metadata(filename)
@@ -451,10 +497,10 @@ class PlaybackTracker:
             progress_percent = 0.0
 
         if not is_reset and progress_percent >= 98.0:
-            await self.aremove_progress(chat_id, message_id)
+            await self.aremove_progress(chat_id, message_id, user_id=uid)
             return
 
-        alias_ids = [f"{cid}_{message_id}" for cid in _candidate_chat_ids(chat_id) if f"{cid}_{message_id}" != record_id]
+        alias_ids = [f"{prefix}{cid}_{message_id}" for cid in _candidate_chat_ids(chat_id) if f"{prefix}{cid}_{message_id}" != record_id]
 
         async with aiosqlite.connect(str(DB_PATH), timeout=10.0) as db:
             if alias_ids:
@@ -462,13 +508,14 @@ class PlaybackTracker:
                 await db.execute(f"DELETE FROM playback_history WHERE id IN ({placeholders})", alias_ids)
             await db.execute("""
                 INSERT INTO playback_history (
-                    id, chat_id, message_id, filename, display_title,
+                    id, user_id, chat_id, message_id, filename, display_title,
                     file_size, duration_seconds, last_position_seconds,
                     progress_percent, last_watched_at, is_series,
                     series_title, season_num, episode_num, thumbnail_url,
                     last_chunk_index, last_byte_offset
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(id) DO UPDATE SET
+                    user_id = excluded.user_id,
                     chat_id = excluded.chat_id,
                     filename = CASE WHEN excluded.filename NOT LIKE 'tg_media_%' AND excluded.filename != 'thumb' THEN excluded.filename ELSE playback_history.filename END,
                     display_title = CASE WHEN excluded.filename NOT LIKE 'tg_media_%' AND excluded.filename != 'thumb' THEN excluded.display_title ELSE playback_history.display_title END,
@@ -489,7 +536,7 @@ class PlaybackTracker:
                     last_chunk_index = CASE WHEN excluded.last_chunk_index > 0 THEN excluded.last_chunk_index ELSE playback_history.last_chunk_index END,
                     last_byte_offset = CASE WHEN excluded.last_byte_offset > 0 THEN excluded.last_byte_offset ELSE playback_history.last_byte_offset END
             """, (
-                record_id, str(chat_id), message_id, filename, display_title,
+                record_id, uid, str(chat_id), message_id, filename, display_title,
                 file_size, duration_seconds, last_position_seconds,
                 progress_percent, now, is_series,
                 series_title, season_num, episode_num, thumbnail_url,
@@ -506,7 +553,8 @@ class PlaybackTracker:
         filename: str,
         streamed_byte_offset: int,
         total_file_size: int,
-        chunk_size: int = 512 * 1024
+        chunk_size: int = 512 * 1024,
+        user_id: Optional[Any] = None,
     ):
         if not filename or filename == "thumb" or total_file_size <= 0:
             return
@@ -515,15 +563,17 @@ class PlaybackTracker:
         if streamed_byte_offset <= 1024 * 1024 or streamed_byte_offset >= (total_file_size - tail_guard):
             return
 
-        if self.has_recent_player_heartbeat(chat_id, message_id):
+        uid = _norm_user_id(user_id)
+        if self.has_recent_player_heartbeat(chat_id, message_id, user_id=uid):
             return
 
+        prefix = _record_prefix(uid)
         canonical_cid = _canonicalize_chat_id(chat_id)
-        record_id = f"{canonical_cid}_{message_id}"
+        record_id = f"{prefix}{canonical_cid}_{message_id}"
         now = time.time()
         chunk_index = streamed_byte_offset // chunk_size
 
-        existing = await self.aget_playback_progress(chat_id, message_id)
+        existing = await self.aget_playback_progress(chat_id, message_id, user_id=uid)
         duration_seconds = (existing.get("duration_seconds") or 0.0) if existing else 0.0
         if duration_seconds <= 0:
             duration_seconds = max(60.0, total_file_size / (350 * 1024))
@@ -538,12 +588,12 @@ class PlaybackTracker:
             or (0 < duration_seconds <= 300.0 and inferred_position_seconds >= (duration_seconds - 15.0))
         )
         if is_finished:
-            await self.aremove_progress(chat_id, message_id)
+            await self.aremove_progress(chat_id, message_id, user_id=uid)
             return
 
         display_title, is_series, series_title, season_num, episode_num = _parse_media_metadata(filename)
         thumb_url = f"/dl/{chat_id}/{message_id}/thumb"
-        alias_ids = [f"{cid}_{message_id}" for cid in _candidate_chat_ids(chat_id) if f"{cid}_{message_id}" != record_id]
+        alias_ids = [f"{prefix}{cid}_{message_id}" for cid in _candidate_chat_ids(chat_id) if f"{prefix}{cid}_{message_id}" != record_id]
 
         async with aiosqlite.connect(str(DB_PATH), timeout=10.0) as db:
             if alias_ids:
@@ -551,13 +601,14 @@ class PlaybackTracker:
                 await db.execute(f"DELETE FROM playback_history WHERE id IN ({placeholders})", alias_ids)
             await db.execute("""
                 INSERT INTO playback_history (
-                    id, chat_id, message_id, filename, display_title,
+                    id, user_id, chat_id, message_id, filename, display_title,
                     file_size, duration_seconds, last_position_seconds,
                     progress_percent, last_watched_at, is_series,
                     series_title, season_num, episode_num, thumbnail_url,
                     last_chunk_index, last_byte_offset
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(id) DO UPDATE SET
+                    user_id = excluded.user_id,
                     last_chunk_index = excluded.last_chunk_index,
                     last_byte_offset = excluded.last_byte_offset,
                     last_watched_at = excluded.last_watched_at,
@@ -573,7 +624,7 @@ class PlaybackTracker:
                     END,
                     thumbnail_url = COALESCE(playback_history.thumbnail_url, excluded.thumbnail_url)
             """, (
-                record_id, str(chat_id), message_id, filename, display_title,
+                record_id, uid, str(chat_id), message_id, filename, display_title,
                 total_file_size, duration_seconds, inferred_position_seconds,
                 inferred_percent, now, is_series,
                 series_title, season_num, episode_num, thumb_url,
@@ -581,35 +632,41 @@ class PlaybackTracker:
             ))
             await db.commit()
 
-    async def aget_playback_progress(self, chat_id: str, message_id: int) -> Optional[Dict[str, Any]]:
+    async def aget_playback_progress(self, chat_id: str, message_id: int, user_id: Optional[Any] = None) -> Optional[Dict[str, Any]]:
+        uid = _norm_user_id(user_id)
+        prefix = _record_prefix(uid)
         candidate_ids = _candidate_chat_ids(chat_id)
         placeholders = ",".join("?" for _ in candidate_ids)
+        scoped_record_ids = [f"{prefix}{cid}_{message_id}" for cid in candidate_ids]
 
         async with aiosqlite.connect(str(DB_PATH), timeout=10.0) as db:
             db.row_factory = aiosqlite.Row
             async with db.execute(f"""
                 SELECT * FROM playback_history
-                WHERE (chat_id IN ({placeholders}) AND message_id = ?)
-                   OR id IN ({placeholders})
+                WHERE (user_id = ? OR (? = 'default' AND (user_id IS NULL OR user_id = '')))
+                  AND ((chat_id IN ({placeholders}) AND message_id = ?)
+                       OR id IN ({placeholders}))
                 ORDER BY last_watched_at DESC
                 LIMIT 1
-            """, (*candidate_ids, message_id, *[f"{cid}_{message_id}" for cid in candidate_ids])) as cursor:
+            """, (uid, uid, *candidate_ids, message_id, *scoped_record_ids)) as cursor:
                 row = await cursor.fetchone()
                 if row:
                     return _format_record(dict(row))
         return None
 
-    async def aget_continue_watching(self, limit: int = 12) -> List[Dict[str, Any]]:
+    async def aget_continue_watching(self, limit: int = 12, user_id: Optional[Any] = None) -> List[Dict[str, Any]]:
+        uid = _norm_user_id(user_id)
         async with aiosqlite.connect(str(DB_PATH), timeout=10.0) as db:
             db.row_factory = aiosqlite.Row
             async with db.execute("""
                 SELECT * FROM playback_history
-                WHERE (progress_percent >= 1.0 OR last_position_seconds >= 10.0)
+                WHERE (user_id = ? OR (? = 'default' AND (user_id IS NULL OR user_id = '')))
+                  AND (progress_percent >= 1.0 OR last_position_seconds >= 10.0)
                   AND progress_percent < 98.0
                   AND filename != 'thumb'
                 ORDER BY last_watched_at DESC
                 LIMIT ?
-            """, (limit * 2,)) as cursor:
+            """, (uid, uid, limit * 2)) as cursor:
                 rows = await cursor.fetchall()
                 seen = set()
                 results = []
@@ -624,8 +681,10 @@ class PlaybackTracker:
                         break
                 return results
 
-    async def aremove_progress(self, chat_id: str, message_id: int):
-        candidates = [f"{cid}_{message_id}" for cid in _candidate_chat_ids(chat_id)]
+    async def aremove_progress(self, chat_id: str, message_id: int, user_id: Optional[Any] = None):
+        uid = _norm_user_id(user_id)
+        prefix = _record_prefix(uid)
+        candidates = [f"{prefix}{cid}_{message_id}" for cid in _candidate_chat_ids(chat_id)]
         async with aiosqlite.connect(str(DB_PATH), timeout=10.0) as db:
             placeholders = ",".join("?" for _ in candidates)
             await db.execute(f"DELETE FROM playback_history WHERE id IN ({placeholders})", candidates)

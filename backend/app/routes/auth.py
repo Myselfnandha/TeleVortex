@@ -1,11 +1,19 @@
 import asyncio
 import hmac
 import logging
+import os
 import time
-from fastapi import APIRouter, HTTPException, Request, Response
+from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from pydantic import BaseModel
+from app.auth import verify_admin_auth
+from app.security_utils import extract_client_ip
 from app.models import AuthStatus
-from app.telegram_client import TelegramClientManager
+from app.telegram_client import (
+    TelegramClientManager,
+    DuplicateAccountError,
+    SessionExpiredAuthError,
+    MAX_TURBO_ACCOUNTS,
+)
 
 logger = logging.getLogger("auth_route")
 
@@ -17,13 +25,7 @@ MAX_FAILED_ATTEMPTS = 5
 LOCKOUT_WINDOW_SECS = 60.0
 
 
-def _get_client_ip(request: Request) -> str:
-    """Extracts client IP, respecting trusted proxy headers."""
-    for header in ("cf-connecting-ip", "x-real-ip", "x-forwarded-for"):
-        val = request.headers.get(header)
-        if val:
-            return val.split(",")[0].strip()
-    return getattr(request.client, "host", "unknown") if request.client else "unknown"
+_get_client_ip = extract_client_ip
 
 
 class DeviceLoginRequest(BaseModel):
@@ -56,8 +58,12 @@ async def device_login(body: DeviceLoginRequest, request: Request, response: Res
     client_ip = _get_client_ip(request)
     now = time.time()
 
-    # Clean old failure entries for this IP
+    # Clean old failure entries for this IP and bound dict cardinality
     attempts = [t for t in _failed_attempts.get(client_ip, []) if now - t < LOCKOUT_WINDOW_SECS]
+    if len(_failed_attempts) > 4096 and client_ip not in _failed_attempts:
+        stale_ips = [ip for ip, ts in _failed_attempts.items() if not ts or now - ts[-1] >= LOCKOUT_WINDOW_SECS]
+        for ip in stale_ips:
+            _failed_attempts.pop(ip, None)
     _failed_attempts[client_ip] = attempts
 
     if len(attempts) >= MAX_FAILED_ATTEMPTS:
@@ -135,10 +141,27 @@ class ToggleTurboRequest(BaseModel):
     enabled: bool
 
 
+_AUTH_BG_TASKS: set[asyncio.Task] = set()
+
+
+def _track_bg_task(coro, label: str) -> None:
+    task = asyncio.create_task(coro)
+    _AUTH_BG_TASKS.add(task)
+
+    def _on_done(t: asyncio.Task) -> None:
+        _AUTH_BG_TASKS.discard(t)
+        if not t.cancelled():
+            exc = t.exception()
+            if exc is not None:
+                logger.debug(f"Auth background task '{label}' notice: {exc}")
+
+    task.add_done_callback(_on_done)
+
+
 def _trigger_preload_chats():
     try:
         from app.routes.chats import preload_chats
-        asyncio.create_task(preload_chats())
+        _track_bg_task(preload_chats(), "preload_chats")
     except Exception:
         pass
 
@@ -146,10 +169,14 @@ def _trigger_preload_chats():
 def _attach_sniffer():
     try:
         from app.services.sniffer_service import sniffer_service
+        from app.services.series_tracker import series_tracker
+
         async def _attach():
             client = await TelegramClientManager.get_client()
             sniffer_service.attach_to_client(client)
-        asyncio.create_task(_attach())
+            series_tracker.attach_to_client(client)
+
+        _track_bg_task(_attach(), "attach_sniffer")
     except Exception:
         pass
 
@@ -223,7 +250,7 @@ async def check_auth(request: Request):
                 user_id=info.get("id"),
                 first_name=info.get("first_name"),
                 last_name=info.get("last_name"),
-                session_string=SESSION_STRING
+                session_string=None
             )
         return AuthStatus(authenticated=False, phone=PHONE_NUMBER if PHONE_NUMBER else None)
     except Exception as e:
@@ -231,7 +258,7 @@ async def check_auth(request: Request):
         return AuthStatus(authenticated=False, error=str(e))
 
 
-@router.post("/qr/start")
+@router.post("/qr/start", dependencies=[Depends(verify_admin_auth)])
 async def start_primary_qr_login():
     """Initiates Telegram QR code login for the primary account."""
     try:
@@ -242,20 +269,24 @@ async def start_primary_qr_login():
         raise HTTPException(status_code=400, detail=str(e))
 
 
-@router.get("/qr/status")
+@router.get("/qr/status", dependencies=[Depends(verify_admin_auth)])
 async def get_primary_qr_status():
     """Returns current polling status for primary QR login."""
     status = TelegramClientManager.get_qr_status()
     if status.get("status") == "authorized":
         _trigger_preload_chats()
         _attach_sniffer()
-        from app.config import SESSION_STRING
-        status["session_string"] = SESSION_STRING
     return status
 
 
-@router.post("/send")
-@router.post("/send-code")
+@router.post("/qr/cancel", dependencies=[Depends(verify_admin_auth)])
+async def cancel_primary_qr_login():
+    """Cancels any active unauthenticated primary QR/OTP login session."""
+    return await TelegramClientManager.cancel_qr_login()
+
+
+@router.post("/send", dependencies=[Depends(verify_admin_auth)])
+@router.post("/send-code", dependencies=[Depends(verify_admin_auth)])
 async def send_auth_code(payload: SendCodeRequest):
     """Sends Telegram MTProto login code to the specified phone number."""
     phone = payload.phone.strip()
@@ -269,8 +300,8 @@ async def send_auth_code(payload: SendCodeRequest):
         raise HTTPException(status_code=400, detail=str(e))
 
 
-@router.post("/sign")
-@router.post("/sign-in")
+@router.post("/sign", dependencies=[Depends(verify_admin_auth)])
+@router.post("/sign-in", dependencies=[Depends(verify_admin_auth)])
 async def sign_in_code(payload: SignInRequest):
     """Verifies Telegram login code and signs into session."""
     try:
@@ -280,17 +311,20 @@ async def sign_in_code(payload: SignInRequest):
             phone_code_hash=payload.phone_code_hash.strip()
         )
         if res.get("status") == "authorized":
+            res["authenticated"] = True
             _trigger_preload_chats()
             _attach_sniffer()
-            from app.config import SESSION_STRING
-            res["session_string"] = SESSION_STRING
         return res
+    except DuplicateAccountError as dup_err:
+        raise HTTPException(status_code=409, detail=str(dup_err))
+    except SessionExpiredAuthError as exp_err:
+        raise HTTPException(status_code=410, detail=str(exp_err))
     except Exception as e:
         logger.error(f"Sign-in with code failed: {e}")
         raise HTTPException(status_code=400, detail=str(e))
 
 
-@router.post("/2fa")
+@router.post("/2fa", dependencies=[Depends(verify_admin_auth)])
 async def sign_in_2fa(payload: Password2FARequest):
     """Verifies 2FA password and finalizes login."""
     try:
@@ -299,9 +333,11 @@ async def sign_in_2fa(payload: Password2FARequest):
             res["authenticated"] = True
             _trigger_preload_chats()
             _attach_sniffer()
-            from app.config import SESSION_STRING
-            res["session_string"] = SESSION_STRING
         return res
+    except DuplicateAccountError as dup_err:
+        raise HTTPException(status_code=409, detail=str(dup_err))
+    except SessionExpiredAuthError as exp_err:
+        raise HTTPException(status_code=410, detail=str(exp_err))
     except Exception as e:
         logger.error(f"2FA sign-in failed: {e}")
         try:
@@ -313,7 +349,7 @@ async def sign_in_2fa(payload: Password2FARequest):
         raise HTTPException(status_code=400, detail=str(e))
 
 
-@router.post("/logout")
+@router.post("/logout", dependencies=[Depends(verify_admin_auth)])
 async def logout_telegram():
     """Logs out of Telegram MTProto."""
     try:
@@ -324,28 +360,35 @@ async def logout_telegram():
     return await TelegramClientManager.logout()
 
 
-@router.get("/secondary/status")
+@router.get("/secondary/status", dependencies=[Depends(verify_admin_auth)])
 async def check_secondary_auth():
-    """Returns secondary Telegram account authorization status and Turbo mode setting."""
-    from app.config import ENABLE_MULTI_ACCOUNT_TURBO
+    """Returns secondary & additional Turbo Telegram account status and pooling mode."""
+    import app.config as app_config
     try:
-        is_auth = await TelegramClientManager.is_secondary_authorized()
-        info = await TelegramClientManager.get_secondary_me_info() if is_auth else None
+        turbo_accounts = await TelegramClientManager.get_turbo_accounts_list()
+        primary_ok = await TelegramClientManager.is_authorized()
         return {
-            "enabled": ENABLE_MULTI_ACCOUNT_TURBO,
-            "authenticated": is_auth,
-            "user": info
+            "enabled": bool(app_config.ENABLE_MULTI_ACCOUNT_TURBO),
+            "authenticated": len(turbo_accounts) > 0,
+            "primary_authenticated": primary_ok,
+            "user": turbo_accounts[0] if turbo_accounts else None,
+            "accounts": turbo_accounts,
+            "max_extra_accounts": MAX_TURBO_ACCOUNTS - 1,
+            "total_logged_in": (1 if primary_ok else 0) + len(turbo_accounts),
         }
     except Exception as e:
         logger.error(f"Secondary auth check failed: {e}")
         return {
-            "enabled": False,
+            "enabled": bool(app_config.ENABLE_MULTI_ACCOUNT_TURBO),
             "authenticated": False,
+            "accounts": [],
+            "max_extra_accounts": MAX_TURBO_ACCOUNTS - 1,
+            "total_logged_in": 0,
             "error": str(e)
         }
 
 
-@router.post("/secondary/qr/start")
+@router.post("/secondary/qr/start", dependencies=[Depends(verify_admin_auth)])
 async def start_secondary_qr():
     """Initiates Telegram QR code login for secondary account."""
     try:
@@ -356,14 +399,14 @@ async def start_secondary_qr():
         raise HTTPException(status_code=400, detail=str(e))
 
 
-@router.get("/secondary/qr/status")
+@router.get("/secondary/qr/status", dependencies=[Depends(verify_admin_auth)])
 async def get_secondary_qr():
     """Returns current polling status for secondary QR login."""
     return TelegramClientManager.get_secondary_qr_status()
 
 
-@router.post("/secondary/send")
-@router.post("/secondary/send-code")
+@router.post("/secondary/send", dependencies=[Depends(verify_admin_auth)])
+@router.post("/secondary/send-code", dependencies=[Depends(verify_admin_auth)])
 async def send_secondary_auth_code(payload: SendCodeRequest):
     """Sends login code to secondary phone number."""
     phone = payload.phone.strip()
@@ -377,8 +420,8 @@ async def send_secondary_auth_code(payload: SendCodeRequest):
         raise HTTPException(status_code=400, detail=str(e))
 
 
-@router.post("/secondary/sign")
-@router.post("/secondary/sign-in")
+@router.post("/secondary/sign", dependencies=[Depends(verify_admin_auth)])
+@router.post("/secondary/sign-in", dependencies=[Depends(verify_admin_auth)])
 async def sign_in_secondary_code(payload: SignInRequest):
     """Verifies secondary account login code."""
     try:
@@ -388,41 +431,174 @@ async def sign_in_secondary_code(payload: SignInRequest):
             phone_code_hash=payload.phone_code_hash.strip()
         )
         return res
+    except DuplicateAccountError as dup_err:
+        raise HTTPException(status_code=409, detail=str(dup_err))
+    except SessionExpiredAuthError as exp_err:
+        raise HTTPException(status_code=410, detail=str(exp_err))
     except Exception as e:
         logger.error(f"Secondary sign-in with code failed: {e}")
         raise HTTPException(status_code=400, detail=str(e))
 
 
-@router.post("/secondary/2fa")
+@router.post("/secondary/2fa", dependencies=[Depends(verify_admin_auth)])
 async def sign_in_secondary_2fa(payload: Password2FARequest):
     """Verifies secondary account 2FA password."""
     try:
         res = await TelegramClientManager.sign_in_secondary_with_2fa(password=payload.password.strip())
         return res
+    except DuplicateAccountError as dup_err:
+        raise HTTPException(status_code=409, detail=str(dup_err))
+    except SessionExpiredAuthError as exp_err:
+        raise HTTPException(status_code=410, detail=str(exp_err))
     except Exception as e:
         logger.error(f"Secondary 2FA sign-in failed: {e}")
         raise HTTPException(status_code=400, detail=str(e))
 
 
-@router.post("/secondary/session")
-@router.post("/secondary/session-string")
+@router.post("/secondary/session", dependencies=[Depends(verify_admin_auth)])
+@router.post("/secondary/session-string", dependencies=[Depends(verify_admin_auth)])
 async def import_secondary_session(payload: SessionStringRequest):
     """Activates secondary account directly via StringSession."""
     try:
         res = await TelegramClientManager.import_secondary_session_string(session_string=payload.session_string.strip())
         return res
+    except DuplicateAccountError as dup_err:
+        raise HTTPException(status_code=409, detail=str(dup_err))
     except Exception as e:
         logger.error(f"Secondary session string import failed: {e}")
         raise HTTPException(status_code=400, detail=str(e))
 
 
-@router.post("/secondary/logout")
+@router.post("/secondary/logout", dependencies=[Depends(verify_admin_auth)])
 async def logout_secondary():
     """Unlinks and logs out secondary Telegram account."""
     return await TelegramClientManager.logout_secondary()
 
 
-@router.post("/secondary/toggle")
+# ------------------------------------------------------------------
+# Multi-Account Turbo: Add Another Account & Slot Management
+# ------------------------------------------------------------------
+@router.get("/turbo/accounts", dependencies=[Depends(verify_admin_auth)])
+async def list_turbo_accounts():
+    """Returns all logged-in accounts (Primary + Additional Turbo accounts)."""
+    accounts = await TelegramClientManager.get_all_logged_in_accounts()
+    turbo_accounts = [a for a in accounts if int(a.get("slot", 1)) >= 2]
+    primary_ok = any(int(a.get("slot", 0)) == 1 for a in accounts)
+    return {
+        "accounts": accounts,
+        "turbo_accounts": turbo_accounts,
+        "primary_authenticated": primary_ok,
+        "max_accounts": MAX_TURBO_ACCOUNTS,
+    }
+
+
+@router.post("/turbo/accounts/add/qr/start", dependencies=[Depends(verify_admin_auth)])
+async def start_add_turbo_qr():
+    """Initiates QR login for the next available account slot (Slot 1 if unassigned, then 2..3)."""
+    try:
+        return await TelegramClientManager.start_add_turbo_qr_login()
+    except Exception as e:
+        logger.error(f"Failed to start Add-Account QR login: {e}")
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+@router.get("/turbo/accounts/add/qr/status", dependencies=[Depends(verify_admin_auth)])
+async def get_add_turbo_qr():
+    """Returns QR polling status (including duplicate account rejection) for Add-Account flow."""
+    status = TelegramClientManager.get_add_turbo_qr_status()
+    if status.get("status") == "authorized" and int(status.get("slot") or 0) == 1:
+        _trigger_preload_chats()
+        _attach_sniffer()
+    return status
+
+
+@router.post("/turbo/accounts/add/cancel", dependencies=[Depends(verify_admin_auth)])
+async def cancel_add_turbo_auth():
+    """Cancels any pending Add-Account QR/OTP login session."""
+    return await TelegramClientManager.cancel_add_turbo_auth()
+
+
+@router.post("/turbo/accounts/add/send-code", dependencies=[Depends(verify_admin_auth)])
+async def send_add_turbo_code(payload: SendCodeRequest):
+    """Sends verification code for adding the next Telegram account."""
+    phone = payload.phone.strip()
+    if not phone.startswith("+"):
+        phone = f"+{phone}"
+    try:
+        res = await TelegramClientManager.send_add_turbo_login_code(phone)
+        return {"success": True, **res}
+    except Exception as e:
+        logger.error(f"Failed to send Add-Account login code to {phone}: {e}")
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+@router.post("/turbo/accounts/add/sign-in", dependencies=[Depends(verify_admin_auth)])
+async def sign_in_add_turbo_code(payload: SignInRequest):
+    """Completes OTP login for adding another Telegram account, rejecting duplicates."""
+    try:
+        res = await TelegramClientManager.sign_in_add_turbo_with_code(
+            phone=payload.phone.strip(),
+            code=payload.code.strip(),
+            phone_code_hash=payload.phone_code_hash.strip(),
+        )
+        if res.get("status") == "authorized" and int(res.get("slot") or 0) == 1:
+            _trigger_preload_chats()
+            _attach_sniffer()
+        return res
+    except DuplicateAccountError as dup_err:
+        raise HTTPException(status_code=409, detail=str(dup_err))
+    except SessionExpiredAuthError as exp_err:
+        raise HTTPException(status_code=410, detail=str(exp_err))
+    except Exception as e:
+        logger.error(f"Add-Account code sign-in failed: {e}")
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+@router.post("/turbo/accounts/add/2fa", dependencies=[Depends(verify_admin_auth)])
+async def sign_in_add_turbo_2fa(payload: Password2FARequest):
+    """Completes 2FA login for adding another Telegram account, rejecting duplicates."""
+    try:
+        res = await TelegramClientManager.sign_in_add_turbo_with_2fa(password=payload.password.strip())
+        if res.get("status") == "authorized" and int(res.get("slot") or 0) == 1:
+            _trigger_preload_chats()
+            _attach_sniffer()
+        return res
+    except DuplicateAccountError as dup_err:
+        raise HTTPException(status_code=409, detail=str(dup_err))
+    except SessionExpiredAuthError as exp_err:
+        raise HTTPException(status_code=410, detail=str(exp_err))
+    except Exception as e:
+        logger.error(f"Add-Account 2FA sign-in failed: {e}")
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+@router.post("/turbo/accounts/add/session-string", dependencies=[Depends(verify_admin_auth)])
+async def import_add_turbo_session(payload: SessionStringRequest):
+    """Imports StringSession for adding another Telegram account, rejecting duplicates."""
+    try:
+        res = await TelegramClientManager.import_add_turbo_session_string(session_string=payload.session_string.strip())
+        if res.get("status") == "authorized" and int(res.get("slot") or 0) == 1:
+            _trigger_preload_chats()
+            _attach_sniffer()
+        return res
+    except DuplicateAccountError as dup_err:
+        raise HTTPException(status_code=409, detail=str(dup_err))
+    except Exception as e:
+        logger.error(f"Add-Account session string import failed: {e}")
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+@router.post("/turbo/accounts/{slot}/logout", dependencies=[Depends(verify_admin_auth)])
+async def logout_turbo_account_slot(slot: int):
+    """Logs out and removes a specific connected Turbo account slot (2..3)."""
+    try:
+        return await TelegramClientManager.logout_turbo_slot(slot)
+    except Exception as e:
+        logger.error(f"Failed to logout Turbo slot #{slot}: {e}")
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+@router.post("/secondary/toggle", dependencies=[Depends(verify_admin_auth)])
 async def toggle_secondary_turbo(payload: ToggleTurboRequest):
     """Toggles Multi-Account Turbo 2x speed pooling."""
     from app.config import set_multi_account_turbo

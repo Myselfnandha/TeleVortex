@@ -6,8 +6,8 @@
  */
 
 import type { CinemaVideo } from '@/types';
-import { cleanFileName, formatBytes, formatDuration } from '@/lib/formatters';
-import { formatMediaDate, normalizeDateToSeconds } from '@/lib/seriesDraftEngine';
+import { cleanFileName, formatBytes, formatDuration, stripLeadingChannelSpam } from '@/lib/formatters';
+import { formatMediaDate, normalizeDateToSeconds, isSeriesVideo } from '@/lib/seriesDraftEngine';
 
 export interface MovieDraftItem {
   video: CinemaVideo;
@@ -38,11 +38,54 @@ export interface MovieCollectionDraft {
   movies: MovieDraftItem[];
 }
 
-export type MovieSortOption = 'date-desc' | 'date-asc' | 'year-desc' | 'year-asc' | 'title-asc' | 'size-desc';
+export type MovieSortOption = 'upload-year-desc' | 'upload-year-asc' | 'date-desc' | 'date-asc' | 'year-desc' | 'year-asc' | 'title-asc' | 'size-desc';
 
 export interface MovieDraftOptions {
   sortBy?: MovieSortOption;
   filterQuery?: string;
+  chatTitle?: string;
+}
+
+const GENERIC_SINGLE_FRANCHISE_ROOTS = new Set([
+  'love',
+  'king',
+  'star',
+  'life',
+  'home',
+  'time',
+  'dark',
+  'gold',
+  'fire',
+  'blue',
+  'good',
+  'best',
+  'real',
+  'last',
+  'lost',
+]);
+
+function normalizeFranchiseTokens(title: string): string[] {
+  return title
+    .toLowerCase()
+    .replace(/[^a-z0-9\s]+/g, ' ')
+    .trim()
+    .split(/\s+/)
+    .filter(Boolean);
+}
+
+function isFranchiseTokenPrefixMatch(baseTokens: string[], candidateTokens: string[]): boolean {
+  if (baseTokens.length === 0 || candidateTokens.length === 0) return false;
+  if (baseTokens.length === candidateTokens.length) {
+    return baseTokens.every((tok, idx) => candidateTokens[idx] === tok);
+  }
+  if (baseTokens.length > candidateTokens.length) return false;
+  if (baseTokens.length === 1) {
+    const root = baseTokens[0];
+    if (root.length < 4 || GENERIC_SINGLE_FRANCHISE_ROOTS.has(root)) {
+      return false;
+    }
+  }
+  return baseTokens.every((tok, idx) => candidateTokens[idx] === tok);
 }
 
 /**
@@ -128,12 +171,13 @@ export function cleanCanonicalMovieTitle(filename: string): { displayTitle: stri
     'x26samar',
   ];
 
-  let clean = filename.replace(/\.(mkv|mp4|mov|avi|webm|flv|m4v|ts)$/i, '').replace(/_/g, ' ');
+  let clean = stripLeadingChannelSpam(
+    filename.replace(/\.(mkv|mp4|mov|avi|webm|flv|m4v|ts)$/i, '').replace(/_/g, ' ')
+  );
   for (const sp of spamKeywords) {
     clean = clean.replace(new RegExp(`\\b@?${sp}\\b`, 'gi'), ' ');
   }
-  clean = clean.replace(/^@[a-zA-Z0-9_]{3,30}\s*/, ' ');
-  clean = clean.replace(/[~@#*➥➠🪫━`]+/g, ' ');
+  clean = stripLeadingChannelSpam(clean.replace(/[~@#*➥➠🪫━`]+/gu, ' '));
 
   let year: number | undefined;
   const ym = clean.match(/(?:^|\D)(19\d{2}|20\d{2})(?:\D|$)/);
@@ -204,9 +248,12 @@ export function extractMovieMetadata(filename: string): {
 
   const trailingNumMatch = franchise.match(/^(.*?)\s+(\d{1,2})$/);
   if (trailingNumMatch && trailingNumMatch[1].length >= 3) {
-    franchise = trailingNumMatch[1].trim();
-    if (!partNumber) {
-      partNumber = parseInt(trailingNumMatch[2], 10);
+    const candidatePart = parseInt(trailingNumMatch[2], 10);
+    if (candidatePart >= 1 && candidatePart <= 9) {
+      franchise = trailingNumMatch[1].trim();
+      if (!partNumber) {
+        partNumber = candidatePart;
+      }
     }
   }
 
@@ -240,8 +287,8 @@ export function draftMoviesByFranchiseAndYear(
   const movieItems: MovieDraftItem[] = [];
 
   videos.forEach((video) => {
-    // If it's a TV series episode, ignore for movie drafting
-    if (video.is_series || video.season || video.series_name) return;
+    // Exclude series/episodes consistently with CinemaView heuristics
+    if (isSeriesVideo(video, options?.chatTitle)) return;
 
     const meta = extractMovieMetadata(video.filename);
     const dateSec = normalizeDateToSeconds(video.date);
@@ -272,16 +319,17 @@ export function draftMoviesByFranchiseAndYear(
     rawFranchiseMap.get(key)!.push(item);
   });
 
-  // Fuzzy Merge Franchises sharing substring keys (e.g. "Avatar" & "Avatar The Way of Water")
-  const mergedFranchiseMap = new Map<string, { title: string; items: MovieDraftItem[] }>();
-  const franchiseKeys = Array.from(rawFranchiseMap.keys()).sort((a, b) => b.length - a.length);
+  // Merge Franchises sharing strict leading token prefixes (e.g. "Avatar" & "Avatar The Way of Water")
+  const mergedFranchiseMap = new Map<string, { title: string; tokens: string[]; items: MovieDraftItem[] }>();
+  const franchiseEntries = Array.from(rawFranchiseMap.entries())
+    .map(([key, items]) => ({ key, tokens: normalizeFranchiseTokens(key), items }))
+    .sort((a, b) => a.tokens.length - b.tokens.length || a.key.length - b.key.length);
 
-  franchiseKeys.forEach((key) => {
-    const items = rawFranchiseMap.get(key) || [];
+  franchiseEntries.forEach(({ key, tokens, items }) => {
     let merged = false;
 
     for (const [existingKey, existingData] of mergedFranchiseMap.entries()) {
-      if (existingKey === key || (existingKey.length > 3 && key.length > 3 && (existingKey.includes(key) || key.includes(existingKey)))) {
+      if (existingKey === key || isFranchiseTokenPrefixMatch(existingData.tokens, tokens)) {
         existingData.items.push(...items);
         merged = true;
         break;
@@ -291,6 +339,7 @@ export function draftMoviesByFranchiseAndYear(
     if (!merged) {
       mergedFranchiseMap.set(key, {
         title: items[0]?.franchiseTitle || key,
+        tokens,
         items: [...items],
       });
     }
@@ -337,11 +386,13 @@ export function draftMoviesByFranchiseAndYear(
     }
   });
 
-  // 3. Cluster Standalone Movies into Release Year Groups (e.g. 2026, 2025, 2024, 2023...)
+  // 3. Cluster Standalone Movies by Filename Release Year (falling back to Upload Year)
   const yearMap = new Map<string, MovieDraftItem[]>();
 
   movieItems.forEach((m) => {
-    const yrLabel = m.year ? `${m.year}` : 'Archive Collection';
+    const uploadYr = m.releaseDate > 0 ? new Date(m.releaseDate * 1000).getFullYear() : undefined;
+    const effectiveYr = m.year ?? uploadYr;
+    const yrLabel = effectiveYr ? `${effectiveYr}` : 'Archive Collection';
     if (!yearMap.has(yrLabel)) {
       yearMap.set(yrLabel, []);
     }
@@ -435,11 +486,25 @@ export function draftMoviesByFranchiseAndYear(
     });
   });
 
+  const getUploadYear = (tsSec: number) => (tsSec > 0 ? new Date(tsSec * 1000).getFullYear() : 0);
+
   const sortCollectionFn = (a: MovieCollectionDraft, b: MovieCollectionDraft) => {
+    if (sortBy === 'upload-year-desc') {
+      if (a.type === 'year_group' && b.type === 'year_group') {
+        return (b.latestYear || getUploadYear(b.latestDate)) - (a.latestYear || getUploadYear(a.latestDate)) || b.latestDate - a.latestDate;
+      }
+      return getUploadYear(b.latestDate) - getUploadYear(a.latestDate) || b.latestDate - a.latestDate;
+    }
+    if (sortBy === 'upload-year-asc') {
+      if (a.type === 'year_group' && b.type === 'year_group') {
+        return (a.latestYear || getUploadYear(a.latestDate) || 9999) - (b.latestYear || getUploadYear(b.latestDate) || 9999) || a.latestDate - b.latestDate;
+      }
+      return (getUploadYear(a.latestDate) || 9999) - (getUploadYear(b.latestDate) || 9999) || a.latestDate - b.latestDate;
+    }
     if (sortBy === 'date-desc') return b.latestDate - a.latestDate;
     if (sortBy === 'date-asc') return a.latestDate - b.latestDate;
-    if (sortBy === 'year-desc') return (b.latestYear || 0) - (a.latestYear || 0);
-    if (sortBy === 'year-asc') return (a.latestYear || 0) - (b.latestYear || 0);
+    if (sortBy === 'year-desc') return (b.latestYear || 0) - (a.latestYear || 0) || b.latestDate - a.latestDate;
+    if (sortBy === 'year-asc') return (a.latestYear || 9999) - (b.latestYear || 9999) || a.latestDate - b.latestDate;
     if (sortBy === 'title-asc') return a.collectionTitle.localeCompare(b.collectionTitle);
     if (sortBy === 'size-desc') return b.totalBytes - a.totalBytes;
     return 0;

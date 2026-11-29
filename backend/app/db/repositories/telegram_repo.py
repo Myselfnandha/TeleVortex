@@ -165,8 +165,11 @@ class TelegramAccountRepository(BaseRepository[TelegramAccount]):
             await self.session.flush()
             return True
 
-        # Check if lease expired or already held by this instance
-        if lease.expires_at < now or lease.owner_instance_id == owner_instance_id:
+        # Check if lease expired or already held by this instance (normalize SQLite naive datetimes)
+        lease_exp = lease.expires_at
+        if lease_exp is not None and lease_exp.tzinfo is None:
+            lease_exp = lease_exp.replace(tzinfo=timezone.utc)
+        if (lease_exp is not None and lease_exp < now) or lease.owner_instance_id == owner_instance_id:
             lease.owner_instance_id = owner_instance_id
             lease.fencing_epoch += 1
             lease.expires_at = expires

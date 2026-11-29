@@ -14,8 +14,9 @@ ENABLE_API_AUTH = os.getenv("ENABLE_API_AUTH", "false").lower() in ("1", "true",
 
 def is_loopback_request(request: Request) -> bool:
     """
-    Checks if the request is strictly from local loopback (127.0.0.1 / ::1 / localhost / testserver)
+    Checks if the request is strictly from local loopback (127.0.0.1 / ::1 / localhost)
     and did NOT arrive through an external proxy, tunnel, or forwarded header.
+    Test client hosts are accepted only during test execution.
     When ENABLE_LEGACY_LOOPBACK is False or MULTI_TENANT_STREAMING_ENABLED is True,
     loopback bypass is disabled to enforce strict tenant authentication.
     """
@@ -24,12 +25,23 @@ def is_loopback_request(request: Request) -> bool:
         return False
 
     # Any forwarding proxy headers indicate external routing (e.g. Cloudflare Tunnel, ngrok, reverse proxy)
-    for header in ("cf-connecting-ip", "x-forwarded-for", "x-real-ip"):
+    for header in (
+        "cf-connecting-ip",
+        "x-forwarded-for",
+        "x-real-ip",
+        "forwarded",
+        "via",
+        "true-client-ip",
+        "x-client-ip",
+        "x-forwarded-host",
+    ):
         if header in request.headers:
             return False
 
     client_host = getattr(request.client, "host", None) if request.client else None
-    return client_host in ("127.0.0.1", "::1", "localhost", "testserver", "testclient")
+    is_test_env = bool(os.getenv("PYTEST_CURRENT_TEST")) or os.getenv("TG_TEST_MODE", "").lower() in ("1", "true", "yes")
+    allowed_hosts = ("127.0.0.1", "::1", "localhost", "testserver", "testclient") if is_test_env else ("127.0.0.1", "::1", "localhost")
+    return client_host in allowed_hosts
 
 
 def is_authenticated(request: Request) -> bool:
@@ -53,37 +65,83 @@ def is_authenticated(request: Request) -> bool:
         path = request.scope.get("path", "") if hasattr(request, "scope") else getattr(request, "path", "")
         parts = path.split("/")
         media_identity = None
+        is_download_path = False
         if (path.startswith("/dl/") or path.startswith("/stream/")) and len(parts) >= 4 and parts[2] and parts[3].isdigit():
             media_identity = (parts[2], int(parts[3]))
+            is_download_path = path.startswith("/dl/")
         elif path.startswith("/api/media/subtitles/download/") and len(parts) >= 7 and parts[5] and parts[6].isdigit():
             media_identity = (parts[5], int(parts[6]))
+            is_download_path = True
+        elif (
+            path.startswith("/api/media/subtitles/")
+            and len(parts) >= 7
+            and parts[4] not in ("status", "prefetch", "download")
+            and parts[5].isdigit()
+            and (parts[6].endswith(".vtt") or parts[6].endswith(".srt"))
+        ):
+            media_identity = (parts[4], int(parts[5]))
 
         if grant_token:
             # When an explicit grant token is supplied, it MUST be valid for this media identity.
             # Never bypass validation on loopback if an invalid/revoked grant token was provided.
             if media_identity:
+                from app.auth_v3.models import Principal
                 tenant_id = None
-                if hasattr(request.state, "principal") and request.state.principal:
-                    tenant_id = request.state.principal.user_id
-                try:
-                    from app.services.playback_grants import playback_grant_service
-                    grant = playback_grant_service.verify_grant(
-                        grant_token, media_identity[0], media_identity[1]
-                    )
-                    if grant:
-                        request.state.grant = grant
-                        return True
-                except Exception:
-                    pass
+                raw_principal = getattr(getattr(request, "state", None), "principal", None)
+                if isinstance(raw_principal, Principal):
+                    tenant_id = raw_principal.user_id
+                dot_count = grant_token.count(".")
+                if dot_count == 1:
+                    try:
+                        from app.services.playback_grants import playback_grant_service
+                        grant = playback_grant_service.verify_grant(
+                            grant_token,
+                            media_identity[0],
+                            media_identity[1],
+                            operation="download" if is_download_path else "stream",
+                        )
+                        if grant is None and is_download_path and not request.query_params.get("download"):
+                            # Streaming players (VLC / mobile / playback_grants_v3 download_url) use /dl/ with default stream grants
+                            grant = playback_grant_service.verify_grant(
+                                grant_token,
+                                media_identity[0],
+                                media_identity[1],
+                                operation="stream",
+                            )
+                        if grant and (tenant_id is None or grant.user_id == tenant_id):
+                            request.state.grant = grant
+                            return True
+                    except Exception:
+                        pass
 
-                try:
-                    from app.services.vlc_playback import playback_grants
-                    if playback_grants.allows(
-                        grant_token, media_identity[0], media_identity[1], tenant_id=tenant_id
-                    ):
-                        return True
-                except Exception:
-                    pass
+                if dot_count in (4, 5) or dot_count != 1:
+                    try:
+                        import uuid as _uuid_mod
+                        from app.services.playback_grants import TenantPlaybackGrant
+                        from app.services.vlc_playback import playback_grants
+                        vlc_grant = playback_grants.verify(
+                            grant_token, media_identity[0], media_identity[1], tenant_id=tenant_id
+                        )
+                        if vlc_grant is not None:
+                            if vlc_grant.tenant_id:
+                                try:
+                                    parsed_uid = _uuid_mod.UUID(str(vlc_grant.tenant_id))
+                                    request.state.grant = TenantPlaybackGrant(
+                                        grant_id=vlc_grant.grant_id,
+                                        user_id=parsed_uid,
+                                        chat_id=vlc_grant.chat_id,
+                                        message_id=vlc_grant.message_id,
+                                        operation="all",
+                                        account_id=None,
+                                        created_at=vlc_grant.created_at,
+                                        expires_at=vlc_grant.expires_at or 0.0,
+                                        revoked=vlc_grant.revoked,
+                                    )
+                                except ValueError:
+                                    pass
+                            return True
+                    except Exception:
+                        pass
             return False
 
         if not token_to_check and not ENABLE_API_AUTH and is_loopback and path.startswith(("/dl/", "/stream/")):
@@ -92,6 +150,9 @@ def is_authenticated(request: Request) -> bool:
     if grant_token:
         # A grant token was supplied but did not validate as a media capability
         return False
+
+    if _get_verified_principal(request) is not None:
+        return True
 
     if not token_to_check and not ENABLE_API_AUTH and is_loopback:
         return True
@@ -126,11 +187,55 @@ def is_authenticated(request: Request) -> bool:
     if cookie_dev and hmac.compare_digest(cookie_dev, token_to_check):
         return True
 
-    # 5. Multi-Tenant v3 Session cookie
-    if "tg_session" in request.cookies and len(request.cookies["tg_session"].strip()) >= 32:
-        return True
-
     return False
+
+
+def _get_verified_principal(request: Request):
+    """Returns validated v3 Principal attached to request.state, ignoring MagicMock/untyped stand-ins."""
+    from app.auth_v3.models import Principal
+    candidate = getattr(getattr(request, "state", None), "principal", None)
+    return candidate if isinstance(candidate, Principal) else None
+
+
+async def resolve_v3_principal(request: Request):
+    """
+    Resolves and attaches request.state.principal from a cryptographically hashed v3 session token.
+    Returns None if absent or invalid.
+    """
+    existing = _get_verified_principal(request)
+    if existing is not None:
+        return existing
+
+    raw_v3_token = None
+    auth_header = request.headers.get("Authorization", "")
+    if auth_header.startswith("Bearer "):
+        raw_v3_token = auth_header[7:].strip()
+    elif "tg_session" in request.cookies:
+        raw_v3_token = request.cookies["tg_session"].strip()
+    elif "session_token" in request.query_params:
+        raw_v3_token = request.query_params["session_token"].strip()
+
+    if not raw_v3_token:
+        return None
+    if API_AUTH_TOKEN and hmac.compare_digest(raw_v3_token, API_AUTH_TOKEN):
+        return None
+
+    try:
+        from app.auth_v3.session_service import SessionService
+        from app.db.session import get_sessionmaker
+        import app.config as cfg
+        session_maker = get_sessionmaker()
+        async with session_maker() as db_session:
+            principal = await SessionService.validate_session(db_session, raw_v3_token)
+            await db_session.commit()
+            if principal:
+                if cfg.DEVICE_VERIFICATION_REQUIRED and not principal.is_device_verified:
+                    return None
+                request.state.principal = principal
+                return principal
+    except Exception:
+        pass
+    return None
 
 
 async def verify_auth(request: Request):
@@ -142,27 +247,8 @@ async def verify_auth(request: Request):
     3. The request is non-loopback (LAN, Cloudflare tunnel, remote proxy)
     """
     # 1. Attempt to resolve v3 multi-tenant session token
-    raw_v3_token = None
-    auth_header = request.headers.get("Authorization", "")
-    if auth_header.startswith("Bearer "):
-        raw_v3_token = auth_header[7:].strip()
-    elif "tg_session" in request.cookies:
-        raw_v3_token = request.cookies["tg_session"]
-    elif "session_token" in request.query_params:
-        raw_v3_token = request.query_params["session_token"]
-
-    if raw_v3_token:
-        try:
-            from app.auth_v3.session_service import SessionService
-            from app.db.session import get_sessionmaker
-            session_maker = get_sessionmaker()
-            async with session_maker() as db_session:
-                principal = await SessionService.validate_session(db_session, raw_v3_token)
-                if principal:
-                    request.state.principal = principal
-                    return
-        except Exception:
-            pass
+    if await resolve_v3_principal(request):
+        return
 
     grant_token = request.query_params.get("grant") or request.query_params.get("playback_token", "")
     is_loopback = is_loopback_request(request)
@@ -187,4 +273,19 @@ async def verify_auth(request: Request):
         raise HTTPException(
             status_code=401,
             detail="Unauthorized: Valid API authentication token required."
+        )
+
+
+async def verify_admin_auth(request: Request):
+    """
+    FastAPI dependency for server-administration endpoints (settings, tunnel, reverse proxy).
+    Multi-tenant v3 callers must possess the 'admin' role; legacy single-tenant operator tokens
+    remain valid when no v3 principal is attached.
+    """
+    await verify_auth(request)
+    principal = _get_verified_principal(request)
+    if principal is not None and principal.role != "admin":
+        raise HTTPException(
+            status_code=403,
+            detail="Forbidden: Administrator privileges required."
         )

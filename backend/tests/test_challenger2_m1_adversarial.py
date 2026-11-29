@@ -105,8 +105,8 @@ def test_dock_breakpoint_boundary_1023_vs_1024(browser_context):
     assert data_1024["lRect"]["right"] <= data_1024["cRect"]["left"] + 2
     assert data_1024["cRect"]["right"] <= data_1024["rRect"]["left"] + 2
 
-    # Verify engineered dock close/open toggle round-trip
-    page.click('aside#telegram-chat-dock button[aria-label="Close channels sidebar"]')
+    # Verify engineered dock close/open toggle round-trip via permanent dock toggle button
+    page.click('button[aria-controls="telegram-chat-dock"]')
     page.wait_for_selector('button[aria-label="Open Channels & Chats Sidebar"]', timeout=3000)
     assert page.locator('aside#telegram-chat-dock').count() == 0
 
@@ -118,6 +118,16 @@ def test_dock_breakpoint_boundary_1023_vs_1024(browser_context):
     page.wait_for_selector('button[aria-label="Open Channels & Chats Sidebar"]', timeout=3000)
     page.click('button[aria-controls="telegram-chat-dock"]')
     page.wait_for_selector('aside#telegram-chat-dock', timeout=3000)
+
+    # Verify Continue Watching dock uses the same toolbar close/open toggle without a side rail
+    page.wait_for_selector('aside#continue-watching-dock', timeout=3000)
+    page.click('button[aria-controls="continue-watching-dock"]')
+    page.wait_for_selector('button[aria-label="Open Continue Watching"]', timeout=3000)
+    assert page.locator('aside#continue-watching-dock').count() == 0
+
+    page.click('button[aria-controls="continue-watching-dock"]')
+    page.wait_for_selector('aside#continue-watching-dock', timeout=3000)
+    assert page.locator('aside#continue-watching-dock').count() == 1
 
     page.close()
 
@@ -168,38 +178,41 @@ def test_element_hit_testing_checkbox_above_hover_overlay(browser_context):
     first_card.hover()
     page.wait_for_timeout(200)
 
+    # Standalone checkbox buttons must never overlay cards; the grid card itself acts as the checkbox in Selection Mode
+    assert page.locator(".cinema-media-card button.backdrop-blur-md").count() == 0
+
+    page.locator('button[aria-label="Show checkboxes for grid selection"]').click()
+    page.wait_for_timeout(150)
+
     hit_test = page.evaluate("""() => {
         const card = document.querySelector('.group.relative.rounded-2xl');
         if (!card) return null;
 
-        const checkboxBtn = card.querySelector('button.backdrop-blur-md');
-        if (!checkboxBtn) return null;
-
-        const rect = checkboxBtn.getBoundingClientRect();
+        const rect = card.getBoundingClientRect();
         const centerX = rect.left + rect.width / 2;
-        const centerY = rect.top + rect.height / 2;
+        const centerY = rect.top + 24;
 
         const topEl = document.elementFromPoint(centerX, centerY);
-        const isSelfOrInside = topEl && (topEl === checkboxBtn || checkboxBtn.contains(topEl));
+        const isSelfOrInside = topEl && (topEl === card || card.contains(topEl));
 
         const overlay = card.querySelector('.absolute.inset-0.bg-black\\\\/50') || card.querySelector('.group-hover\\\\:opacity-100');
         const overlayPointerEvents = overlay ? window.getComputedStyle(overlay).pointerEvents : null;
-        const btnZ = window.getComputedStyle(checkboxBtn.parentElement).zIndex;
 
         return {
+            role: card.getAttribute('role'),
             isSelfOrInside,
             topTag: topEl ? topEl.tagName : null,
             topClass: topEl ? topEl.className : null,
             overlayPointerEvents,
-            btnZ
         };
     }""")
 
     assert hit_test is not None
-    assert hit_test["isSelfOrInside"], f"Hit test failed: element at checkbox center is {hit_test['topTag']}.{hit_test['topClass']}"
+    assert hit_test["role"] == "checkbox"
+    assert hit_test["isSelfOrInside"], f"Hit test failed: element at card top is {hit_test['topTag']}.{hit_test['topClass']}"
     assert hit_test["overlayPointerEvents"] == "none"
-    assert int(hit_test["btnZ"]) >= 40
 
+    page.locator('button[aria-label="Hide grid selection checkboxes"]').click()
     page.close()
 
 def test_movie_and_series_view_checkbox_event_isolation(browser_context):
@@ -217,25 +230,30 @@ def test_movie_and_series_view_checkbox_event_isolation(browser_context):
 
     page.on("request", on_request)
 
+    page.locator('button[aria-label="Show checkboxes for grid selection"]').click()
+    page.wait_for_timeout(150)
+
     movie_tab = page.locator('button[role="tab"]:has-text("Movies")')
     assert movie_tab.count() > 0
     movie_tab.click()
     page.wait_for_timeout(400)
 
-    movie_checkboxes = page.locator('button[title="Select movie"]')
-    if movie_checkboxes.count() > 0:
-        box_btn = movie_checkboxes.first
-        box_btn.scroll_into_view_if_needed()
+    movie_cards = page.locator('[role="checkbox"]')
+    if movie_cards.count() > 0:
+        card = movie_cards.first
+        card.scroll_into_view_if_needed()
 
         before_count = len(playback_intercepted)
-        box_btn.click()
+        card.click()
         page.wait_for_timeout(200)
 
+        assert card.get_attribute("aria-checked") == "true"
         assert len(playback_intercepted) == before_count
         assert page.locator('[role="dialog"]').count() == 0
 
-        box_btn.click()
+        card.click()
         page.wait_for_timeout(200)
+        assert card.get_attribute("aria-checked") == "false"
         assert len(playback_intercepted) == before_count
 
     series_tab = page.locator('button[role="tab"]:has-text("Series / Episodes")')
@@ -243,22 +261,25 @@ def test_movie_and_series_view_checkbox_event_isolation(browser_context):
     series_tab.click()
     page.wait_for_timeout(400)
 
-    series_checkboxes = page.locator('button[title="Select episode"]')
-    if series_checkboxes.count() > 0:
-        box_btn = series_checkboxes.first
-        box_btn.scroll_into_view_if_needed()
+    series_cards = page.locator('[role="checkbox"]')
+    if series_cards.count() > 0:
+        card = series_cards.first
+        card.scroll_into_view_if_needed()
 
         before_count = len(playback_intercepted)
-        box_btn.click()
+        card.click()
         page.wait_for_timeout(200)
 
+        assert card.get_attribute("aria-checked") == "true"
         assert len(playback_intercepted) == before_count
         assert page.locator('[role="dialog"]').count() == 0
 
-        box_btn.click()
+        card.click()
         page.wait_for_timeout(200)
+        assert card.get_attribute("aria-checked") == "false"
         assert len(playback_intercepted) == before_count
 
+    page.locator('button[aria-label="Hide grid selection checkboxes"]').click()
     page.close()
 
 def test_category_tab_occlusion_of_navigation_controls_under_edge_widths(browser_context):

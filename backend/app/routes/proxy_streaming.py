@@ -16,7 +16,7 @@ from telethon import errors, utils
 from telethon.tl.functions.upload import GetFileRequest
 
 from app.auth import verify_auth
-from app.config import ENABLE_MULTI_ACCOUNT_TURBO
+import app.config as app_config
 from app.telegram_client import TelegramClientManager, sender_pool
 from app.services.sniffer_service import auto_rename, sniffer_service
 from app.services.manager_detector import trigger_manager, detect_managers
@@ -48,7 +48,9 @@ _ACTIVE_STREAM_ITERS: Dict[Any, Any] = {}
 _ACTIVE_PREFETCH_TASKS: Dict[Tuple[str, int], asyncio.Task] = {}
 _PREBORROW_ACTIVE_DCS = set()
 _PREBORROW_LOCK = asyncio.Lock()
-_STREAM_PROBE_CACHE: Dict[Tuple[Any, int], Dict[str, Any]] = {}
+from collections import OrderedDict as _OrderedDict
+_STREAM_PROBE_CACHE: "_OrderedDict[Tuple[Any, ...], Dict[str, Any]]" = _OrderedDict()
+_MAX_STREAM_PROBE_CACHE = 512
 
 
 class StreamIteratorHandle:
@@ -84,14 +86,16 @@ class StreamIteratorHandle:
 
 
 async def _resolve_streaming_client(
-    request: Request,
+    request: Optional[Request],
     chat_id: str = "",
     message_id: int = 0,
     enforce_mt_guard: bool = False,
 ):
     """Resolve the Telegram client for single-tenant or v3 multi-tenant streaming."""
-    principal = getattr(request.state, "principal", None)
-    grant = getattr(request.state, "grant", None)
+    from app.auth import _get_verified_principal
+    principal = _get_verified_principal(request) if request is not None else None
+    raw_grant = getattr(getattr(request, "state", None), "grant", None) if request is not None else None
+    grant = raw_grant if (raw_grant is not None and isinstance(getattr(raw_grant, "user_id", None), (str, uuid.UUID))) else None
     tenant_user_id = principal.user_id if principal else (grant.user_id if grant else None)
 
     grant_token = None
@@ -304,20 +308,29 @@ async def prewarm_media_stream(client, chat_id: Union[str, int], message_id: int
         if file_size <= 0:
             return
 
+        raw_t_uid = getattr(client, "_tenant_user_id", None)
+        t_uid = str(raw_t_uid).strip() if isinstance(raw_t_uid, (str, uuid.UUID)) and str(raw_t_uid).strip() not in ("", "default", "None") else None
         norm_chat_id = StreamSlidingBuffer._canonical_cid(clean_chat_id)
-        media_key = (norm_chat_id, message_id)
+        media_key = (str(t_uid or "default"), norm_chat_id, message_id)
 
         # 1. Prewarm head buffer (first 1MB)
-        if not _SLIDING_STREAM_BUFFER.has_slice(norm_chat_id, message_id, 0, 1024 * 1024):
-            head_task = asyncio.create_task(
-                stream_buffer.prewarm_media(client, clean_chat_id, message_id, file_size)
+        if not _SLIDING_STREAM_BUFFER.get_slice(norm_chat_id, message_id, 0, 1024 * 1024, tenant_id=t_uid):
+            from app.task_utils import spawn_background_task
+            head_task = spawn_background_task(
+                stream_buffer.prewarm_media(client, clean_chat_id, message_id, file_size, tenant_id=t_uid),
+                name=f"prewarm_head_{norm_chat_id}_{message_id}",
+                task_logger=logger,
             )
-            _ACTIVE_PREFETCH_TASKS[media_key] = head_task
+            if head_task is not None:
+                _ACTIVE_PREFETCH_TASKS[media_key] = head_task
 
         # 2. Prewarm tail buffer (last 2MB)
-        if file_size > 2 * 1024 * 1024 and media_key not in _SLIDING_STREAM_BUFFER._tails:
-            asyncio.create_task(
-                _SLIDING_STREAM_BUFFER.prewarm_tail(client, clean_chat_id, message_id, message, file_size)
+        if file_size > 2 * 1024 * 1024 and not _SLIDING_STREAM_BUFFER.get_tail_entry(clean_chat_id, message_id, tenant_id=t_uid):
+            from app.task_utils import spawn_background_task
+            spawn_background_task(
+                _SLIDING_STREAM_BUFFER.prewarm_tail(client, clean_chat_id, message_id, message, file_size, tenant_id=t_uid),
+                name=f"prewarm_tail_{norm_chat_id}_{message_id}",
+                task_logger=logger,
             )
     except Exception as e:
         logger.debug(f"Prewarm notice for {chat_id}/{message_id}: {e}")
@@ -359,7 +372,7 @@ async def handle_proxy_download(
     _auth = Depends(verify_auth)
 ):
     if filename == "thumb":
-        return await get_media_thumbnail(chat_id, message_id)
+        return await get_media_thumbnail(chat_id, message_id, request=request)
 
     t_admission = time.monotonic()
 
@@ -369,8 +382,10 @@ async def handle_proxy_download(
     Supports HTTP Range requests (seeking/resuming) and real-time caching.
     """
     # Resolve Tenant Context if v3 session or Playback Grant is present
-    principal = getattr(request.state, "principal", None)
-    grant = getattr(request.state, "grant", None)
+    from app.auth import _get_verified_principal
+    principal = _get_verified_principal(request)
+    raw_grant = getattr(getattr(request, "state", None), "grant", None)
+    grant = raw_grant if (raw_grant is not None and isinstance(getattr(raw_grant, "user_id", None), (str, uuid.UUID))) else None
     tenant_user_id = principal.user_id if principal else (grant.user_id if grant else None)
 
     # Defense-in-depth: enforce playback token validity even if middleware was bypassed
@@ -429,8 +444,12 @@ async def handle_proxy_download(
         raise HTTPException(status_code=500, detail=f"Telegram client error: {str(e)}")
 
     clean_chat_id: Union[int, str] = chat_id
-    my_info = TelegramClientManager.get_cached_me() or {}
-    my_id = my_info.get("id")
+    my_id = None
+    if tenant_user_id is None:
+        my_info = TelegramClientManager.get_cached_me() or {}
+        my_id = my_info.get("id")
+    else:
+        my_id = getattr(getattr(client, "session", None), "user_id", None)
     if chat_id == "me" or (my_id and str(chat_id) in (str(my_id), f"-100{my_id}")):
         clean_chat_id = "me"
     else:
@@ -439,9 +458,10 @@ async def handle_proxy_download(
         except ValueError:
             clean_chat_id = chat_id
 
-    message = await get_streamable_message(client, clean_chat_id, message_id)
+    t_uid_str = str(tenant_user_id) if tenant_user_id else None
+    message = await get_streamable_message(client, clean_chat_id, message_id, user_id=t_uid_str)
     if not message or not message.media or not hasattr(message, "file") or not message.file:
-        message = await get_streamable_message(client, clean_chat_id, message_id, force_refresh=True)
+        message = await get_streamable_message(client, clean_chat_id, message_id, force_refresh=True, user_id=t_uid_str)
     if not message or not message.media or not hasattr(message, "file") or not message.file:
         clean_str = str(clean_chat_id).strip()
         alt_ids = []
@@ -451,7 +471,7 @@ async def handle_proxy_download(
             alt_ids.append(int(clean_str[4:]))
         for alt_id in alt_ids:
             try:
-                message = await get_streamable_message(client, alt_id, message_id, force_refresh=True)
+                message = await get_streamable_message(client, alt_id, message_id, force_refresh=True, user_id=t_uid_str)
                 if message and getattr(message, "media", None) and getattr(message, "file", None):
                     clean_chat_id = alt_id
                     break
@@ -485,7 +505,8 @@ async def handle_proxy_download(
                 finally:
                     async with _PREBORROW_LOCK:
                         _PREBORROW_ACTIVE_DCS.discard(dc)
-            asyncio.create_task(_safe_preborrow(media_dc_id))
+            from app.task_utils import spawn_background_task
+            spawn_background_task(_safe_preborrow(media_dc_id), name=f"preborrow_dc_{media_dc_id}", task_logger=logger)
 
     raw_name = message.file.name if message.file.name else f"tg_media_{message_id}.bin"
     raw_name = "".join([c for c in raw_name if (c.isalnum() or c in " .-_()")]).strip()
@@ -642,7 +663,8 @@ async def handle_proxy_download(
         f"Range={range_header or 'Full'} (start={start:,}, length={length:,}B, total={file_size:,}B)"
     )
 
-    cached_slice = _SLIDING_STREAM_BUFFER.get_slice(norm_chat_id, message_id, start, length)
+    t_uid_str = str(tenant_user_id) if tenant_user_id else None
+    cached_slice = _SLIDING_STREAM_BUFFER.get_slice(norm_chat_id, message_id, start, length, tenant_id=t_uid_str)
     if cached_slice and len(cached_slice) == length:
         logger.info(f"STREAM [{clean_name}] Instant RAM hit: 100% served from RAM buffer ({len(cached_slice):,}B, offset {start:,}) in 0.000s")
         async def ram_streamer():
@@ -650,7 +672,7 @@ async def handle_proxy_download(
         return StreamingResponse(ram_streamer(), status_code=status_code, headers=headers)
 
     if file_size > 0 and start >= (file_size - 4 * 1024 * 1024):
-        tail_entry = _SLIDING_STREAM_BUFFER._tails.get((norm_chat_id, message_id)) or _SLIDING_STREAM_BUFFER._tails.get((str(chat_id), message_id))
+        tail_entry = _SLIDING_STREAM_BUFFER.get_tail_entry(norm_chat_id, message_id, tenant_id=t_uid_str) or _SLIDING_STREAM_BUFFER.get_tail_entry(str(chat_id), message_id, tenant_id=t_uid_str)
         if tail_entry:
             tail_offset = tail_entry.get("start", tail_entry.get("offset", 0))
             tail_data = tail_entry.get("data", b"")
@@ -672,9 +694,25 @@ async def handle_proxy_download(
     if is_probe_request and length <= 512 * 1024:
         chunk_size = 512 * 1024
         aligned_offset = (start // chunk_size) * chunk_size
+        disk_probe = stream_cache_service.get_slice(norm_chat_id, message_id, start, length, user_id=t_uid_str)
+        if not disk_probe:
+            disk_probe = stream_cache_service.get_slice(str(chat_id), message_id, start, length, user_id=t_uid_str)
+        if disk_probe and len(disk_probe) == length:
+            _SLIDING_STREAM_BUFFER.push(norm_chat_id, message_id, start, disk_probe, tenant_id=t_uid_str)
+            logger.info(f"STREAM [{clean_name}] Instant Disk probe hit: {len(disk_probe):,}B at offset {start:,}")
+            return Response(content=disk_probe, status_code=status_code, headers=headers)
+
         dc_id = media_dc_id or getattr(getattr(client, "session", None), "dc_id", 5)
         file_loc = getattr(file_info, "location", None) if file_info else None
         if file_loc:
+            # Join an already in-flight aligned fetch from StreamEngine if present for this slice
+            joined_slice = await stream_engine.try_join_inflight_slice(
+                norm_chat_id, message_id, aligned_offset, start, length, tenant_id=str(tenant_user_id or "default")
+            )
+            if joined_slice and len(joined_slice) == length:
+                logger.info(f"STREAM [{clean_name}] Coalesced probe hit: {len(joined_slice):,}B at offset {start:,}")
+                return Response(content=joined_slice, status_code=status_code, headers=headers)
+
             doc_id = getattr(file_loc, "id", None)
             access_hash = getattr(file_loc, "access_hash", None)
             file_ref = getattr(file_loc, "file_reference", None)
@@ -682,7 +720,9 @@ async def handle_proxy_download(
                 try:
                     from app.services.rust_bridge import rust_bridge
                     if await rust_bridge.is_healthy():
-                        probe_acc = 1 if (rate_governor.is_client_cooling_down(client) and ENABLE_MULTI_ACCOUNT_TURBO) else 0
+                        slot = getattr(client, "_turbo_slot", None)
+                        default_acc = (slot - 1) if isinstance(slot, int) and slot >= 1 else 0
+                        probe_acc = 1 if (default_acc == 0 and rate_governor.is_client_cooling_down(client) and app_config.ENABLE_MULTI_ACCOUNT_TURBO) else default_acc
                         rust_chunk = await rust_bridge.stream_chunk(
                             dc_id=dc_id,
                             doc_id=doc_id,
@@ -691,12 +731,14 @@ async def handle_proxy_download(
                             offset=aligned_offset,
                             limit=chunk_size,
                             priority="high",
-                            account_idx=probe_acc
+                            account_idx=probe_acc,
+                            tenant_id=t_uid_str,
                         )
                         if rust_chunk and len(rust_chunk) > 0:
-                            _SLIDING_STREAM_BUFFER.push(norm_chat_id, message_id, aligned_offset, rust_chunk)
+                            _SLIDING_STREAM_BUFFER.push(norm_chat_id, message_id, aligned_offset, rust_chunk, tenant_id=t_uid_str)
+                            stream_cache_service.put_slice_async(norm_chat_id, message_id, aligned_offset, rust_chunk, user_id=t_uid_str)
                             if file_size > 0 and aligned_offset >= (file_size - 4 * 1024 * 1024):
-                                _SLIDING_STREAM_BUFFER.push_tail(norm_chat_id, message_id, aligned_offset, rust_chunk)
+                                _SLIDING_STREAM_BUFFER.push_tail(norm_chat_id, message_id, aligned_offset, rust_chunk, tenant_id=t_uid_str)
                             slice_offset = start - aligned_offset
                             probe_slice = rust_chunk[slice_offset:slice_offset + length]
                             if len(probe_slice) == length:
@@ -715,9 +757,9 @@ async def handle_proxy_download(
 
                 data = getattr(res, "bytes", None) or (bytes(res) if isinstance(res, (bytes, bytearray)) else b"")
                 if data:
-                    _SLIDING_STREAM_BUFFER.push(norm_chat_id, message_id, aligned_offset, data)
+                    _SLIDING_STREAM_BUFFER.push(norm_chat_id, message_id, aligned_offset, data, tenant_id=t_uid_str)
                     if file_size > 0 and aligned_offset >= (file_size - 4 * 1024 * 1024):
-                        _SLIDING_STREAM_BUFFER.push_tail(norm_chat_id, message_id, aligned_offset, data)
+                        _SLIDING_STREAM_BUFFER.push_tail(norm_chat_id, message_id, aligned_offset, data, tenant_id=t_uid_str)
 
                     slice_offset = start - aligned_offset
                     probe_slice = data[slice_offset:slice_offset + length]
@@ -731,10 +773,17 @@ async def handle_proxy_download(
     if cached_slice and len(cached_slice) > 0 and len(cached_slice) < length:
         cached_prefix = cached_slice
 
-    if start == 0 and file_size > 2 * 1024 * 1024 and media_key not in _SLIDING_STREAM_BUFFER._tails:
-        pt = asyncio.create_task(_SLIDING_STREAM_BUFFER.prewarm_tail(client, clean_chat_id, message_id, message, file_size))
-        _ACTIVE_PREFETCH_TASKS[media_key] = pt
-        pt.add_done_callback(lambda _t: _ACTIVE_PREFETCH_TASKS.pop(media_key, None) if _ACTIVE_PREFETCH_TASKS.get(media_key) is _t else None)
+    if start == 0 and file_size > 2 * 1024 * 1024 and not _SLIDING_STREAM_BUFFER.get_tail_entry(norm_chat_id, message_id, tenant_id=t_uid_str):
+        from app.task_utils import spawn_background_task
+        scoped_mk = (str(tenant_user_id or "default"), norm_chat_id, message_id)
+        pt = spawn_background_task(
+            _SLIDING_STREAM_BUFFER.prewarm_tail(client, clean_chat_id, message_id, message, file_size, tenant_id=t_uid_str),
+            name=f"prewarm_tail_{norm_chat_id}_{message_id}",
+            task_logger=logger,
+        )
+        if pt is not None:
+            _ACTIVE_PREFETCH_TASKS[scoped_mk] = pt
+            pt.add_done_callback(lambda _t: _ACTIVE_PREFETCH_TASKS.pop(scoped_mk, None) if _ACTIVE_PREFETCH_TASKS.get(scoped_mk) is _t else None)
 
     tenant_id = str(tenant_user_id or "default")
     account_id = str(getattr(grant, "account_id", None) or "default")
@@ -772,16 +821,17 @@ async def handle_proxy_download(
                 and sk[4] == playback_session_id
                 and sk[5] != req_id
             ):
-                if getattr(old_h, "is_playback_stream", False) and getattr(old_h, "start", 0) != start:
+                if getattr(old_h, "is_playback_stream", False):
                     logger.info(
                         f"STREAM [{clean_name}] Cancelling superseded playback stream at offset {getattr(old_h, 'start', 0):,} "
-                        f"(superseded by seek to {start:,}, tenant={tenant_id}, session={playback_session_id}, req={req_id})"
+                        f"(superseded by request at {start:,}, tenant={tenant_id}, session={playback_session_id}, req={req_id})"
                     )
                     _ACTIVE_STREAM_ITERS.pop(sk, None)
                     old_h.stop_event.set()
                     if old_h.task and not old_h.task.done():
                         old_h.task.cancel()
-                        asyncio.create_task(_safe_drain_task(old_h.task))
+                        from app.task_utils import spawn_background_task
+                        spawn_background_task(_safe_drain_task(old_h.task), name="drain_superseded_stream", task_logger=logger)
                     _ACTIVE_STREAM_TASKS.pop(sk, None)
         if start > 0:
             stream_engine.advance_seek_generation(
@@ -790,7 +840,7 @@ async def handle_proxy_download(
             )
 
     if is_playback_stream:
-        pref_t = _ACTIVE_PREFETCH_TASKS.pop(media_key, None)
+        pref_t = _ACTIVE_PREFETCH_TASKS.pop((tenant_id, norm_chat_id, message_id), None) or _ACTIVE_PREFETCH_TASKS.pop(media_key, None)
         if pref_t and not pref_t.done():
             pref_t.cancel()
 
@@ -895,7 +945,7 @@ async def handle_transmux_stream(
     _auth = Depends(verify_auth)
 ):
     if filename == "thumb":
-        return await get_media_thumbnail(chat_id, message_id)
+        return await get_media_thumbnail(chat_id, message_id, request=request)
 
     t_admission = time.monotonic()
 
@@ -906,6 +956,7 @@ async def handle_transmux_stream(
     """
     # Resolve Tenant Context if v3 session or Playback Grant is present
     client, principal, grant, tenant_user_id = await _resolve_streaming_client(request, chat_id, message_id)
+    t_uid_str = str(tenant_user_id) if tenant_user_id else None
 
     clean_chat_id: Union[int, str] = chat_id
     if chat_id != "me":
@@ -914,9 +965,9 @@ async def handle_transmux_stream(
         except ValueError:
             clean_chat_id = chat_id
 
-    message = await get_streamable_message(client, clean_chat_id, message_id)
+    message = await get_streamable_message(client, clean_chat_id, message_id, user_id=t_uid_str)
     if not message or not message.media or not hasattr(message, "file") or not message.file:
-        message = await get_streamable_message(client, clean_chat_id, message_id, force_refresh=True)
+        message = await get_streamable_message(client, clean_chat_id, message_id, force_refresh=True, user_id=t_uid_str)
     if not message or not message.media or not hasattr(message, "file") or not message.file:
         clean_str = str(clean_chat_id).strip()
         alt_ids = []
@@ -926,14 +977,15 @@ async def handle_transmux_stream(
             alt_ids.append(int(clean_str[4:]))
         for alt_id in alt_ids:
             try:
-                message = await get_streamable_message(client, alt_id, message_id, force_refresh=True)
+                message = await get_streamable_message(client, alt_id, message_id, force_refresh=True, user_id=t_uid_str)
                 if message and getattr(message, "media", None) and getattr(message, "file", None):
                     clean_chat_id = alt_id
                     break
             except Exception:
                 pass
     if not message or not message.media or not hasattr(message, "file") or not message.file:
-        asyncio.create_task(cinema_catalog.remove_deleted_video(clean_chat_id, message_id))
+        from app.task_utils import spawn_background_task
+        spawn_background_task(cinema_catalog.remove_deleted_video(clean_chat_id, message_id, user_id=t_uid_str), name="transmux_rm_deleted", task_logger=logger)
         raise HTTPException(status_code=404, detail="Message not found or contains no media. It may have been deleted from Telegram.")
 
     raw_name = message.file.name if message.file.name else f"stream_{message_id}.mp4"
@@ -941,17 +993,19 @@ async def handle_transmux_stream(
     import urllib.parse
     clean_name = urllib.parse.unquote(filename) if filename else auto_rename(raw_name)
     base_name = os.path.splitext(clean_name)[0] + ".mp4"
+    safe_base_name = "".join(c for c in base_name if c not in '"\\\r\n') or f"stream_{message_id}.mp4"
 
     if request.method == "HEAD":
         return Response(status_code=200, headers={
             "Content-Type": "video/mp4",
-            "Content-Disposition": f'inline; filename="{base_name}"',
+            "Content-Disposition": f'inline; filename="{safe_base_name}"',
             "Accept-Ranges": "none",
         })
 
     # Check local cache
     cached_file = stream_cache_service.get_cached_file(str(chat_id), message_id, user_id=tenant_user_id)
     input_target = str(cached_file) if (cached_file and cached_file.exists()) else "pipe:0"
+    logged_target = input_target
 
     cmd = [
         "ffmpeg",
@@ -964,6 +1018,42 @@ async def handle_transmux_stream(
         if ss > 0:
             cmd.extend(["-ss", str(ss), "-accurate_seek"])
         cmd.extend(["-i", input_target])
+    elif ss > 0 and file_size > 0 and (request.url.hostname or "").lower() not in ("test", "testserver"):
+        from urllib.parse import quote as _url_quote
+        srv = request.scope.get("server")
+        local_port = (
+            srv[1]
+            if (srv and len(srv) >= 2 and isinstance(srv[1], int) and srv[1] not in (0, 80))
+            else int(getattr(app_config, "PROXY_PORT", 8088) or 8088)
+        )
+        if tenant_user_id is not None:
+            from app.services.playback_grants import playback_grant_service
+            loopback_token = playback_grant_service.issue_grant(
+                user_id=tenant_user_id,
+                chat_id=str(clean_chat_id),
+                message_id=message_id,
+                operation="stream",
+                account_id=getattr(grant, "account_id", None),
+                ttl_seconds=1800,
+            )
+        else:
+            loopback_token = playback_grants.issue(str(clean_chat_id), message_id, ttl_seconds=1800)
+
+        chat_seg = _url_quote(str(clean_chat_id), safe="")
+        raw_name_str = raw_name if isinstance(raw_name, str) and raw_name.strip() else clean_name
+        dl_name = _url_quote(str(raw_name_str or f"media_{message_id}.mkv"), safe="")
+        base_dl_url = f"http://127.0.0.1:{local_port}/dl/{chat_seg}/{message_id}/{dl_name}"
+        input_target = f"{base_dl_url}?grant={_url_quote(loopback_token, safe='')}"
+        logged_target = f"{base_dl_url}?grant=[REDACTED]"
+        transmux_sess_id = f"transmux_{uuid.uuid4().hex[:12]}"
+        cmd.extend([
+            "-seekable", "1",
+            "-multiple_requests", "1",
+            "-headers", f"X-Playback-Session-Id: {transmux_sess_id}\r\n",
+            "-ss", str(ss),
+            "-accurate_seek",
+            "-i", input_target,
+        ])
     else:
         cmd.extend(["-i", "pipe:0"])
         if ss > 0:
@@ -984,14 +1074,13 @@ async def handle_transmux_stream(
         "pipe:1"
     ])
 
-    logger.info(f"Transmux starting: {' '.join(cmd)}")
+    logger.info(f"Transmux starting: target={logged_target} ss={ss} audio={audio}")
     try:
         proc = await asyncio.create_subprocess_exec(
             *cmd,
             stdin=asyncio.subprocess.PIPE if input_target == "pipe:0" else None,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
-            preexec_fn=lambda: os.nice(10) if hasattr(os, "nice") else None
         )
     except Exception as e:
         logger.error(f"Failed to start FFmpeg process: {e}")
@@ -1132,11 +1221,13 @@ async def probe_media_streams(chat_id: str, message_id: int, request: Request):
     client, principal, grant, tenant_user_id = await _resolve_streaming_client(request, chat_id, message_id)
     cache_key = (str(tenant_user_id or "default"), clean_chat_id, message_id)
     if cache_key in _STREAM_PROBE_CACHE:
+        _STREAM_PROBE_CACHE.move_to_end(cache_key)
         return _STREAM_PROBE_CACHE[cache_key]
 
-    message = sniffer_service._message_cache.get((clean_chat_id, message_id))
+    t_uid_str = str(tenant_user_id) if tenant_user_id else None
+    message = sniffer_service._message_cache.get((clean_chat_id, message_id)) if t_uid_str is None else None
     if not message or not getattr(message, "media", None):
-        message = await get_streamable_message(client, clean_chat_id, message_id)
+        message = await get_streamable_message(client, clean_chat_id, message_id, user_id=t_uid_str)
     if not message or not getattr(message, "media", None):
         clean_str = str(clean_chat_id).strip()
         alt_ids = []
@@ -1146,7 +1237,7 @@ async def probe_media_streams(chat_id: str, message_id: int, request: Request):
             alt_ids.append(int(clean_str[4:]))
         for alt_id in alt_ids:
             try:
-                message = await get_streamable_message(client, alt_id, message_id)
+                message = await get_streamable_message(client, alt_id, message_id, user_id=t_uid_str)
                 if message and getattr(message, "media", None):
                     clean_chat_id = alt_id
                     break
@@ -1168,7 +1259,7 @@ async def probe_media_streams(chat_id: str, message_id: int, request: Request):
     if cached_file and cached_file.exists():
         probe_target = str(cached_file)
     else:
-        ram_head = _SLIDING_STREAM_BUFFER.get_slice(norm_chat_id, message_id, 0, min(probe_limit, 1500 * 1024))
+        ram_head = _SLIDING_STREAM_BUFFER.get_slice(norm_chat_id, message_id, 0, min(probe_limit, 1500 * 1024), tenant_id=t_uid_str)
         if ram_head:
             probe_buffer.extend(ram_head)
         else:
@@ -1219,7 +1310,19 @@ async def probe_media_streams(chat_id: str, message_id: int, request: Request):
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE
         )
-        stdout_data, _ = await proc.communicate(input=bytes(probe_buffer) if probe_target == "pipe:0" else None)
+        try:
+            stdout_data, _ = await asyncio.wait_for(
+                proc.communicate(input=bytes(probe_buffer) if probe_target == "pipe:0" else None),
+                timeout=20.0,
+            )
+        except asyncio.TimeoutError:
+            try:
+                if proc.returncode is None:
+                    proc.kill()
+                    await proc.wait()
+            except Exception:
+                pass
+            raise HTTPException(status_code=504, detail="Media stream probe timed out.")
         import json
         probe_json = json.loads(stdout_data.decode("utf-8", errors="ignore"))
 
@@ -1281,13 +1384,33 @@ async def probe_media_streams(chat_id: str, message_id: int, request: Request):
                 })
                 sub_idx += 1
 
+        from app.services.thumbnail import parse_ffprobe_metadata_json
+        probed_duration, probed_w, probed_h = parse_ffprobe_metadata_json(probe_json)
+        if probed_duration > 0:
+            try:
+                from app.services.cinema_catalog import cinema_catalog
+                await cinema_catalog.update_video_duration(
+                    chat_id,
+                    message_id,
+                    probed_duration,
+                    width=probed_w,
+                    height=probed_h,
+                    user_id=t_uid_str,
+                )
+            except Exception:
+                pass
+
         res = {
             "chat_id": str(chat_id),
             "message_id": message_id,
+            "duration": probed_duration,
             "audio_tracks": audio_tracks,
             "subtitle_tracks": subtitle_tracks
         }
         _STREAM_PROBE_CACHE[cache_key] = res
+        _STREAM_PROBE_CACHE.move_to_end(cache_key)
+        while len(_STREAM_PROBE_CACHE) > _MAX_STREAM_PROBE_CACHE:
+            _STREAM_PROBE_CACHE.popitem(last=False)
         return res
     except Exception as err:
         logger.warning(f"ffprobe stream probe error: {err}")
@@ -1300,23 +1423,37 @@ async def probe_media_streams(chat_id: str, message_id: int, request: Request):
 
 
 @router.get("/api/media/videos/{chat_id}", dependencies=[Depends(verify_auth)])
-async def get_chat_videos(chat_id: str, limit: int = 250, offset_id: int = 0, force_refresh: bool = False):
+async def get_chat_videos(chat_id: str, request: Request, limit: int = 250, offset_id: int = 0, force_refresh: bool = False):
     """
     Fetches video archives from a Telegram channel, group, or Saved Messages for the Cinema tab.
     Delegates to CinemaCatalog deep module with Stale-While-Revalidate caching.
     """
-    client = await TelegramClientManager.get_client()
-    return await cinema_catalog.get_videos(client, chat_id, limit, offset_id, force_refresh)
+    from app.auth import _get_verified_principal
+    principal = _get_verified_principal(request) if request is not None else None
+    if principal is not None:
+        from app.telegram.client_manager import multi_tenant_manager
+        client = await multi_tenant_manager.get_client(principal)
+        tenant_uid = str(principal.user_id)
+    else:
+        client = await TelegramClientManager.get_client()
+        tenant_uid = None
+    return await cinema_catalog.get_videos(client, chat_id, limit, offset_id, force_refresh, user_id=tenant_uid)
 
 
-@router.post("/api/proxy/trigger")
+@router.post("/api/proxy/trigger", dependencies=[Depends(verify_auth)])
 async def trigger_proxy_download(
     request: Request,
     chat_id: Optional[Union[int, str]] = None,
     message_id: Optional[int] = None,
     manager: Optional[str] = "auto",
 ):
+    from urllib.parse import urlparse, quote
+    from app.auth import _get_verified_principal
     from app.config import PROXY_HOST, PROXY_PORT
+
+    principal = _get_verified_principal(request)
+    scope_uid = str(principal.user_id) if principal is not None else None
+
     body_data = {}
     content_type = request.headers.get("content-type", "")
     if "application/json" in content_type:
@@ -1330,18 +1467,50 @@ async def trigger_proxy_download(
     target_manager = manager if (manager and manager != "auto") else body_data.get("manager", "auto")
     provided_url = body_data.get("url")
 
+    def _extract_media_ref(url_path: str) -> Optional[Tuple[str, int]]:
+        parts = [p for p in url_path.split("/") if p]
+        if len(parts) >= 3 and parts[0] in ("dl", "stream") and parts[2].isdigit():
+            return parts[1], int(parts[2])
+        return None
+
+    media_ref: Optional[Tuple[str, int]] = None
     if provided_url:
-        if str(provided_url).startswith("http://") or str(provided_url).startswith("https://"):
-            url = str(provided_url)
+        raw_p = str(provided_url).strip()
+        if raw_p.startswith("http://") or raw_p.startswith("https://"):
+            parsed_u = urlparse(raw_p)
+            allowed_hosts = {"127.0.0.1", "localhost", str(PROXY_HOST).lower()}
+            host_ok = (parsed_u.hostname or "").lower() in allowed_hosts
+            allowed_ports = {None, int(PROXY_PORT), 80, 443}
+            port_ok = parsed_u.port in allowed_ports
+            path_ok = parsed_u.path.startswith(("/dl/", "/stream/"))
+            if not (host_ok and port_ok and path_ok):
+                raise HTTPException(status_code=400, detail="Only local /dl/ or /stream/ media URLs may be triggered.")
+            media_ref = _extract_media_ref(parsed_u.path)
+            url = raw_p
         else:
-            rel = str(provided_url) if str(provided_url).startswith("/") else "/" + str(provided_url)
+            rel = raw_p if raw_p.startswith("/") else "/" + raw_p
+            parsed_rel = urlparse(rel)
+            if not parsed_rel.path.startswith(("/dl/", "/stream/")):
+                raise HTTPException(status_code=400, detail="Only /dl/ or /stream/ paths may be triggered.")
+            media_ref = _extract_media_ref(parsed_rel.path)
             url = f"http://{PROXY_HOST}:{PROXY_PORT}{rel}"
     elif target_chat_id is not None and target_msg_id is not None:
-        url = f"http://{PROXY_HOST}:{PROXY_PORT}/dl/{target_chat_id}/{target_msg_id}"
+        media_ref = (str(target_chat_id), int(target_msg_id))
+        url = f"http://{PROXY_HOST}:{PROXY_PORT}/dl/{quote(str(target_chat_id), safe='')}/{int(target_msg_id)}"
     else:
         raise HTTPException(status_code=400, detail="Missing chat_id/message_id or download URL")
 
-    installed = detect_managers()
+    if media_ref and "playback_token=" not in url and "grant=" not in url:
+        grant_token = playback_grants.issue(
+            media_ref[0],
+            media_ref[1],
+            tenant_id=scope_uid,
+            ttl_seconds=int(playback_grants.ttl_seconds or 14400),
+        )
+        sep = "&" if "?" in url else "?"
+        url = f"{url}{sep}playback_token={quote(grant_token)}"
+
+    installed = await asyncio.to_thread(detect_managers)
     if target_manager == "auto" or not target_manager:
         target_manager = "fdm" if "fdm" in installed else ("aria2" if "aria2" in installed else "neat")
 
@@ -1359,23 +1528,29 @@ async def trigger_proxy_download(
     }
 
 
-@router.get("/api/media/cache/status")
-@router.get("/api/media/cache_status")
-async def get_stream_cache_status():
-    """Returns local stream cache usage statistics."""
-    return stream_cache_service.get_cache_stats()
+@router.get("/api/media/cache/status", dependencies=[Depends(verify_auth)])
+@router.get("/api/media/cache_status", dependencies=[Depends(verify_auth)])
+async def get_stream_cache_status(request: Request = None):
+    """Returns local stream cache usage statistics (tenant-scoped for non-admin v3 users)."""
+    from app.auth import _get_verified_principal
+    principal = _get_verified_principal(request) if request is not None else None
+    scope_uid = None if (principal is None or principal.is_admin) else str(principal.user_id)
+    return stream_cache_service.get_cache_stats(user_id=scope_uid)
 
 
 @router.post("/api/media/cache/clear", dependencies=[Depends(verify_auth)])
 @router.post("/api/media/cache_clear", dependencies=[Depends(verify_auth)])
-async def clear_stream_cache():
-    """Clears all local cached media chunks."""
-    cleared = stream_cache_service.clear_cache()
+async def clear_stream_cache(request: Request = None):
+    """Clears local cached media chunks scoped to caller tenant (or all for admin/single-tenant)."""
+    from app.auth import _get_verified_principal
+    principal = _get_verified_principal(request) if request is not None else None
+    scope_uid = None if (principal is None or principal.is_admin) else str(principal.user_id)
+    cleared = stream_cache_service.clear_cache(user_id=scope_uid)
     return {"success": True, "cleared_files": cleared}
 
 
-@router.get("/api/media/buffer/stats")
-async def get_stream_buffer_stats():
+@router.get("/api/media/buffer/stats", dependencies=[Depends(verify_auth)])
+async def get_stream_buffer_stats(request: Request = None):
     """Returns real-time RAM sliding buffer telemetry."""
     return _SLIDING_STREAM_BUFFER.get_stats()
 
@@ -1384,17 +1559,23 @@ async def get_stream_buffer_stats():
 async def get_mobile_playback_info(chat_id: str, message_id: int, request: Request, filename: Optional[str] = None):
     """Returns scoped, expiring playback URLs and an embedded QR image for VLC/mobile clients."""
     from app.config import PROXY_PORT
+    from app.security_utils import sanitize_safe_id
+    client, _principal, _grant, tenant_user_id = await _resolve_streaming_client(request, chat_id, message_id)
+    t_uid_str = str(tenant_user_id) if tenant_user_id else None
     host = request.headers.get("host", f"127.0.0.1:{PROXY_PORT}")
     scheme = request.url.scheme or "http"
     clean_fn = filename or f"video_{message_id}.mp4"
     if clean_fn in ("thumb", "video.mp4") or clean_fn.startswith("tg_media_") or clean_fn.startswith("video_"):
         clean_cid = int(chat_id) if str(chat_id).lstrip("-").isdigit() else chat_id
-        cached_msg = sniffer_service._message_cache.get((clean_cid, message_id)) or sniffer_service._message_cache.get((str(clean_cid), message_id))
+        cached_msg = (
+            sniffer_service._message_cache.get((clean_cid, message_id)) or sniffer_service._message_cache.get((str(clean_cid), message_id))
+            if t_uid_str is None
+            else None
+        )
         if not cached_msg:
             try:
-                client = await TelegramClientManager.get_client()
                 if client and client.is_connected():
-                    cached_msg = await get_streamable_message(client, clean_cid, message_id)
+                    cached_msg = await get_streamable_message(client, clean_cid, message_id, user_id=t_uid_str)
             except Exception:
                 pass
         if cached_msg and getattr(cached_msg, "file", None) and getattr(cached_msg.file, "name", None):
@@ -1402,12 +1583,14 @@ async def get_mobile_playback_info(chat_id: str, message_id: int, request: Reque
 
     import urllib.parse
     import base64
+    ttl_sec = int(playback_grants.ttl_seconds or 14400)
     enc_name = urllib.parse.quote(clean_fn)
-    playback_token = playback_grants.issue(chat_id, message_id)
+    playback_token = playback_grants.issue(chat_id, message_id, ttl_seconds=ttl_sec, tenant_id=t_uid_str)
     token_query = urllib.parse.urlencode({"playback_token": playback_token})
     stream_url = f"{scheme}://{host}/dl/{urllib.parse.quote(str(chat_id), safe='')}/{message_id}/{enc_name}?{token_query}"
     local_stream_url = f"http://127.0.0.1:{PROXY_PORT}/dl/{urllib.parse.quote(str(chat_id), safe='')}/{message_id}/{enc_name}?{token_query}"
-    sub_file = subtitle_service.get_cached_subtitle(clean_fn)
+    scoped_sub_name = f"u_{sanitize_safe_id(t_uid_str)}_{clean_fn}" if t_uid_str else clean_fn
+    sub_file = subtitle_service.get_cached_subtitle(scoped_sub_name)
 
     from app.services.network_service import network_service
     lan_ip = network_service.get_lan_ip()
@@ -1433,22 +1616,24 @@ async def get_mobile_playback_info(chat_id: str, message_id: int, request: Reque
         "lan_stream_url": lan_stream_url,
         "lan_qrcode_url": lan_qrcode_url,
         "lan_qrcode_data_url": qr_data_url,
-        "playback_token_expires_in_seconds": 365 * 24 * 60 * 60
+        "playback_token_expires_in_seconds": ttl_sec,
     }
 
 
 @router.get("/api/media/prewarm/{chat_id}/{message_id}", dependencies=[Depends(verify_auth)])
 @router.post("/api/media/prewarm/{chat_id}/{message_id}", dependencies=[Depends(verify_auth)])
 async def prewarm_media_endpoint(chat_id: str, message_id: int, request: Request):
-    client, _principal, _grant, _tenant_id = await _resolve_streaming_client(request, chat_id, message_id)
+    client, _principal, _grant, tenant_user_id = await _resolve_streaming_client(request, chat_id, message_id)
+    t_uid_str = str(tenant_user_id) if tenant_user_id else None
     clean_chat_id: Union[int, str] = chat_id
     if clean_chat_id != "me":
         try:
             clean_chat_id = int(chat_id)
         except ValueError:
             pass
-    msg = await get_streamable_message(client, clean_chat_id, message_id)
+    msg = await get_streamable_message(client, clean_chat_id, message_id, user_id=t_uid_str)
     if msg:
-        asyncio.create_task(prewarm_media_stream(client, clean_chat_id, message_id, msg))
+        from app.task_utils import spawn_background_task
+        spawn_background_task(prewarm_media_stream(client, clean_chat_id, message_id, msg), name=f"prewarm_api_{message_id}", task_logger=logger)
         return {"status": "ok", "prewarming": True, "chat_id": str(clean_chat_id), "message_id": message_id}
     return {"status": "not_found", "prewarming": False, "chat_id": str(clean_chat_id), "message_id": message_id}

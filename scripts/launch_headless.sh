@@ -34,14 +34,36 @@ VENV_PYTHON="$APP_DIR/venv/bin/python"
 BACKEND_RUN="$APP_DIR/backend/run.py"
 PID_FILE="$APP_DIR/backend/data/tg_power_suite.pid"
 LOG_FILE="$APP_DIR/backend/data/tg_power_suite.log"
+_read_env_var() {
+    local key="$1"
+    local env_file
+    for env_file in "$APP_DIR/.env" "$APP_DIR/backend/.env"; do
+        if [ -f "$env_file" ]; then
+            local val
+            val=$(grep -E "^[[:space:]]*${key}=" "$env_file" 2>/dev/null | tail -n 1 | cut -d= -f2- | sed -e 's/[[:space:]]*#.*$//' -e 's/^[[:space:]]*["'\'']\{0,1\}//' -e 's/["'\'']\{0,1\}[[:space:]]*$//')
+            if [ -n "$val" ]; then
+                echo "$val"
+                return 0
+            fi
+        fi
+    done
+    return 1
+}
+
 ICON_PATH="$APP_DIR/assets/tg-power-suite.png"
-HOST="127.0.0.1"
-PORT="8088"
-HEALTH_URL="http://${HOST}:${PORT}/api/system/health"
+HOST="${HOST:-$(_read_env_var HOST || true)}"
+HOST="${HOST:-127.0.0.1}"
+PORT="${PORT:-$(_read_env_var PORT || true)}"
+PORT="${PORT:-8088}"
+PROBE_HOST="$HOST"
+if [ "$PROBE_HOST" = "0.0.0.0" ] || [ "$PROBE_HOST" = "::" ]; then
+    PROBE_HOST="127.0.0.1"
+fi
+HEALTH_URL="http://${PROBE_HOST}:${PORT}/api/system/health"
 
 # Fall back to alternative icon if primary is absent
 if [ ! -f "$ICON_PATH" ]; then
-    ICON_PATH="$APP_DIR/frontend/assets/icon-192.png"
+    ICON_PATH="$APP_DIR/assets/tray_icon.png"
 fi
 
 # ------------------------------------------------------------------------------
@@ -93,7 +115,22 @@ get_running_pid() {
     fi
 
     local proc_pid
-    proc_pid=$(pgrep -f "backend/run.py" 2>/dev/null | head -n 1 || true)
+    proc_pid=$(TARGET="$BACKEND_RUN" "$VENV_PYTHON" -c "
+import os, pathlib
+target = os.path.realpath(os.environ['TARGET'])
+skip = {os.getpid(), os.getppid()}
+for p in pathlib.Path('/proc').iterdir():
+    if not p.name.isdigit() or int(p.name) in skip:
+        continue
+    try:
+        args = [x.decode('utf-8', 'ignore') for x in (p / 'cmdline').read_bytes().split(b'\x00') if x]
+        if len(args) >= 2 and os.path.basename(args[0]).startswith('python') and os.path.realpath(args[1]) == target:
+            if not any(s in args[2:] for s in ('stop', 'status', 'logs')):
+                print(p.name)
+                break
+    except Exception:
+        pass
+" 2>/dev/null || true)
     if [ -n "$proc_pid" ] && kill -0 "$proc_pid" 2>/dev/null; then
         echo "$proc_pid"
         return 0
@@ -133,7 +170,7 @@ do_start() {
     "$VENV_PYTHON" "$BACKEND_RUN" start --daemon
 
     local ready=0
-    for _ in {1..10}; do
+    for _ in {1..30}; do
         sleep 0.5
         current_pid=$(get_running_pid || true)
         if [ -n "$current_pid" ] && is_healthy; then
@@ -189,18 +226,26 @@ do_stop() {
         kill -9 "$current_pid" 2>/dev/null || true
     fi
 
-    pkill -f "tg-rust-core" 2>/dev/null || true
-    pkill -f "backend/run.py" 2>/dev/null || true
-    pkill -f "scripts/tray_app.py" 2>/dev/null || true
+    if [ -f "$APP_DIR/scripts/tray_app.py" ]; then
+        TRAY_TARGET="$APP_DIR/scripts/tray_app.py"
+        if command -v "$VENV_PYTHON" >/dev/null 2>&1; then
+            TRAY_TARGET="$TRAY_TARGET" "$VENV_PYTHON" -c "
+import os, pathlib, signal
+t = os.path.realpath(os.environ['TRAY_TARGET'])
+for p in pathlib.Path('/proc').iterdir():
+    if not p.name.isdigit():
+        continue
+    try:
+        args = [x.decode('utf-8', 'ignore') for x in (p / 'cmdline').read_bytes().split(b'\x00') if x]
+        if len(args) >= 2 and os.path.realpath(args[1]) == t:
+            os.kill(int(p.name), signal.SIGTERM)
+    except Exception:
+        pass
+" 2>/dev/null || true
+        fi
+    fi
 
     rm -f "$PID_FILE"
-
-    sleep 0.5
-    local remaining
-    remaining=$(pgrep -f "tg-rust-core|backend/run.py" 2>/dev/null || true)
-    if [ -n "$remaining" ]; then
-        echo "$remaining" | xargs -r kill -9 2>/dev/null || true
-    fi
 
     echo "✅ TG Power Suite stopped."
     send_notification \

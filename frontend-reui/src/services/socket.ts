@@ -1,11 +1,21 @@
 import { io, Socket } from 'socket.io-client';
-import type { SnifferFeedItem, TelemetryStats } from '@/types';
+import type { SnifferFeedItem, TelemetryStats, TrackedEpisodeRelease, TrackedSeriesRule } from '@/types';
 import { api } from './api';
 
 type Listener<T> = (data: T) => void;
 
+export interface SeriesEpisodeEvent {
+  detection: TrackedEpisodeRelease;
+  rule: TrackedSeriesRule;
+  is_upgrade: boolean;
+  title: string;
+  message: string;
+}
+
 class SocketService {
   private socket: Socket | null = null;
+  private currentToken = '';
+  private unsubTokenChange: (() => void) | null = null;
   private connectionListeners = new Set<Listener<boolean>>();
   private telemetryListeners = new Set<Listener<TelemetryStats>>();
   private uploadProgressListeners = new Set<Listener<any>>();
@@ -16,13 +26,29 @@ class SocketService {
   private continueWatchingListeners = new Set<Listener<any>>();
   private floodWaitListeners = new Set<Listener<{ active: boolean; seconds: number; message?: string }>>();
   private networkStatusListeners = new Set<Listener<{ online: boolean; reason?: string; ip?: string }>>();
+  private seriesEpisodeListeners = new Set<Listener<SeriesEpisodeEvent>>();
+  private seriesStateListeners = new Set<Listener<any>>();
 
   public isConnected = false;
 
-  init() {
-    if (this.socket) return;
+  init(explicitToken?: string) {
+    if (!this.unsubTokenChange) {
+      this.unsubTokenChange = api.onTokenChange((nextToken) => {
+        if (nextToken !== this.currentToken || !this.isConnected) {
+          this.reconnectWithToken(nextToken);
+        }
+      });
+    }
 
-    const token = api.getStoredToken();
+    const token = explicitToken !== undefined ? explicitToken.trim() : api.getStoredToken();
+    if (this.socket) {
+      if (token !== this.currentToken) {
+        this.reconnectWithToken(token);
+      }
+      return;
+    }
+
+    this.currentToken = token;
 
     this.socket = io({
       path: '/socket.io',
@@ -34,6 +60,15 @@ class SocketService {
       auth: { token, apiKey: token },
       query: token ? { token } : {},
       withCredentials: true,
+    });
+
+    this.socket.io.on('reconnect_attempt', () => {
+      const latestToken = api.getStoredToken();
+      if (this.socket && latestToken !== this.currentToken) {
+        this.currentToken = latestToken;
+        this.socket.auth = { token: latestToken, apiKey: latestToken };
+        this.socket.io.opts.query = latestToken ? { token: latestToken } : {};
+      }
     });
 
     this.socket.on('connect', () => {
@@ -90,6 +125,22 @@ class SocketService {
     this.socket.on('network:status', (data: { online: boolean; reason?: string; ip?: string }) => {
       this.networkStatusListeners.forEach((fn) => fn(data));
     });
+
+    this.socket.on('series_tracker:episode_detected', (data: SeriesEpisodeEvent) => {
+      this.seriesEpisodeListeners.forEach((fn) => fn(data));
+    });
+
+    this.socket.on('series_tracker:episode_upgraded', (data: SeriesEpisodeEvent) => {
+      this.seriesEpisodeListeners.forEach((fn) => fn(data));
+    });
+
+    this.socket.on('series_tracker:rules_updated', (data: any) => {
+      this.seriesStateListeners.forEach((fn) => fn(data));
+    });
+
+    this.socket.on('series_tracker:scan_complete', (data: any) => {
+      this.seriesStateListeners.forEach((fn) => fn(data));
+    });
   }
 
   onConnectionChange(fn: Listener<boolean>): () => void {
@@ -143,18 +194,35 @@ class SocketService {
     return () => this.networkStatusListeners.delete(fn);
   }
 
+  onSeriesEpisode(fn: Listener<SeriesEpisodeEvent>): () => void {
+    this.seriesEpisodeListeners.add(fn);
+    return () => this.seriesEpisodeListeners.delete(fn);
+  }
+
+  onSeriesTrackerUpdate(fn: Listener<any>): () => void {
+    this.seriesStateListeners.add(fn);
+    return () => this.seriesStateListeners.delete(fn);
+  }
+
   requestQueueSnapshot() {
     this.socket?.emit('queue_get');
   }
 
-  reconnectWithToken(_token?: string) {
+  refreshConnection() {
+    this.reconnectWithToken(api.getStoredToken());
+  }
+
+  reconnectWithToken(token?: string) {
     if (this.socket) {
       try {
         this.socket.disconnect();
-      } catch {}
+      } catch (err) {
+        console.debug('Socket disconnect notice:', err);
+      }
       this.socket = null;
+      this.isConnected = false;
     }
-    this.init();
+    this.init(token);
   }
 }
 

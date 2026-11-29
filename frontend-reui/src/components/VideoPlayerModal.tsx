@@ -9,6 +9,7 @@ import {
 } from '@/components/ui/dialog';
 import { Button } from '@/components/ui/button';
 import { cleanFileName, formatBytes, formatDuration } from '@/lib/formatters';
+import { safeCopyToClipboard } from '@/lib/clipboard';
 import {
   AlertCircle,
   Clapperboard,
@@ -58,8 +59,13 @@ interface SubtitleTrackInfo {
 
 const PLAYBACK_RATES = [0.5, 0.75, 1, 1.25, 1.5, 2];
 
-const appendAuthToken = (url: string, token: string): string => {
-  if (!url || !token || token.length === 64) return url;
+const appendAuthToken = (url: string, token: string, grantToken?: string): string => {
+  if (!url) return url;
+  if (grantToken) {
+    const sep = url.includes('?') ? '&' : '?';
+    return `${url}${sep}grant=${encodeURIComponent(grantToken)}`;
+  }
+  if (!token || token.length === 64) return url;
   const sep = url.includes('?') ? '&' : '?';
   return `${url}${sep}token=${encodeURIComponent(token)}`;
 };
@@ -103,6 +109,7 @@ const VideoPlayerSession: React.FC<VideoPlayerSessionProps> = ({
   const [transmuxSeekSec, setTransmuxSeekSec] = useState<number>(() =>
     isMkvContainer && resumeTargetSec > 5 ? Math.floor(resumeTargetSec) : 0
   );
+  const [recoveryNonce, setRecoveryNonce] = useState<number>(0);
   const [audioTrackIdx, setAudioTrackIdx] = useState<number>(0);
   const [subTrackIdx, setSubTrackIdx] = useState<number>(0);
   const [audioTracks, setAudioTracks] = useState<AudioTrackInfo[]>([]);
@@ -144,8 +151,52 @@ const VideoPlayerSession: React.FC<VideoPlayerSessionProps> = ({
       : 0;
 
   const storedToken = api.getStoredToken();
+  const isV3Session = storedToken.length === 64;
+  const targetGrantKey = `${video.chat_id}:${video.message_id}`;
+  const [grantState, setGrantState] = useState<{ key: string; token: string } | null>(null);
+
+  useEffect(() => {
+    if (!isV3Session) {
+      return;
+    }
+    let cancelled = false;
+    api
+      .v3IssueGrant(video.chat_id, video.message_id, 'all')
+      .then((res) => {
+        if (!cancelled) {
+          setGrantState({ key: targetGrantKey, token: res?.token || '' });
+        }
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setGrantState({ key: targetGrantKey, token: '' });
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [video.chat_id, video.message_id, isV3Session, targetGrantKey]);
+
+  const grantToken = isV3Session && grantState?.key === targetGrantKey ? grantState.token : '';
+  const grantReady = !isV3Session || grantState?.key === targetGrantKey;
+
+  const resolveExternalAuthUrl = useCallback(
+    async (rawUrl: string): Promise<string> => {
+      if (grantToken || !isV3Session) {
+        return appendAuthToken(rawUrl, storedToken, grantToken);
+      }
+      const issued = await api
+        .v3IssueGrant(video.chat_id, video.message_id, 'download')
+        .catch(() => null);
+      const resolvedGrant = issued?.token || '';
+      if (resolvedGrant) setGrantState({ key: targetGrantKey, token: resolvedGrant });
+      return appendAuthToken(rawUrl, storedToken, resolvedGrant);
+    },
+    [grantToken, isV3Session, storedToken, targetGrantKey, video.chat_id, video.message_id]
+  );
 
   const streamUrl = useMemo(() => {
+    if (!grantReady) return '';
     const encodedChat = encodeURIComponent(String(video.chat_id));
     if (useTransmux) {
       const base =
@@ -154,21 +205,24 @@ const VideoPlayerSession: React.FC<VideoPlayerSessionProps> = ({
       const params = new URLSearchParams();
       if (audioTrackIdx > 0) params.set('audio', String(audioTrackIdx));
       if (transmuxSeekSec > 0) params.set('ss', String(transmuxSeekSec));
+      if (recoveryNonce > 0) params.set('_r', String(recoveryNonce));
       const qs = params.toString();
       const withParams = qs ? `${base}${base.includes('?') ? '&' : '?'}${qs}` : base;
-      return appendAuthToken(withParams, storedToken);
+      return appendAuthToken(withParams, storedToken, grantToken);
     }
     const directBase = `/dl/${encodedChat}/${video.message_id}/${encodeURIComponent(video.filename)}`;
-    return appendAuthToken(directBase, storedToken);
-  }, [video.chat_id, video.message_id, video.filename, video.stream_transmux_url, useTransmux, audioTrackIdx, transmuxSeekSec, storedToken]);
+    const withRecovery = recoveryNonce > 0 ? `${directBase}?_r=${recoveryNonce}` : directBase;
+    return appendAuthToken(withRecovery, storedToken, grantToken);
+  }, [video.chat_id, video.message_id, video.filename, video.stream_transmux_url, useTransmux, audioTrackIdx, transmuxSeekSec, recoveryNonce, storedToken, grantReady, grantToken]);
 
   const subtitleUrl = useMemo(() => {
+    if (!grantReady) return '';
     const activeSub = subtitleTracks.find((s) => s.index === subTrackIdx);
     const base =
       activeSub?.vtt_url ||
       `/api/media/subtitles/${encodeURIComponent(String(video.chat_id))}/${video.message_id}/${subTrackIdx}.vtt`;
-    return appendAuthToken(base, storedToken);
-  }, [video.chat_id, video.message_id, subTrackIdx, subtitleTracks, storedToken]);
+    return appendAuthToken(base, storedToken, grantToken);
+  }, [video.chat_id, video.message_id, subTrackIdx, subtitleTracks, storedToken, grantReady, grantToken]);
 
   const displayName = cleanFileName(video.filename);
 
@@ -357,18 +411,24 @@ const VideoPlayerSession: React.FC<VideoPlayerSessionProps> = ({
 
     if (!stallRecoveryTimerRef.current) {
       stallRecoveryTimerRef.current = setTimeout(() => {
+        stallRecoveryTimerRef.current = null;
         const cur = videoRef.current;
         if (!cur || cur.paused) return;
         const pos = Math.floor((useTransmux ? transmuxSeekSec : 0) + cur.currentTime);
         showOsd('Recovering stalled stream...');
         if (useTransmux) {
           setTransmuxSeekSec(pos);
+          setRecoveryNonce((n) => n + 1);
         } else {
           cur.load();
           try {
             cur.currentTime = pos;
-          } catch {}
-          cur.play().catch(() => {});
+          } catch (seekErr) {
+            console.debug('Direct stream stall seek deferred:', seekErr);
+          }
+          cur.play().catch((playErr) => {
+            console.debug('Stall recovery autoplay deferred:', playErr);
+          });
         }
       }, 10000);
     }
@@ -388,7 +448,11 @@ const VideoPlayerSession: React.FC<VideoPlayerSessionProps> = ({
     if (onPrevious) onPrevious();
   }, [currentTimeSec, syncProgress, onPrevious]);
 
+  const endedRef = useRef(false);
+  const vlcTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
   const handleEnded = () => {
+    endedRef.current = true;
     clearBufferingTimers();
     api.removeContinueWatching(video.chat_id, video.message_id).catch(() => {});
     if (onNext && hasNext) {
@@ -551,7 +615,10 @@ const VideoPlayerSession: React.FC<VideoPlayerSessionProps> = ({
         await v.requestPictureInPicture();
         showOsd('Picture-in-Picture');
       }
-    } catch {}
+    } catch (pipErr) {
+      console.debug('Picture-in-Picture unavailable:', pipErr);
+      showOsd('Picture-in-Picture unavailable');
+    }
   };
 
   const toggleFitMode = useCallback(() => {
@@ -805,21 +872,21 @@ const VideoPlayerSession: React.FC<VideoPlayerSessionProps> = ({
       if (videoRef.current) {
         try {
           videoRef.current.pause();
-        } catch {}
+        } catch (pauseErr) {
+          console.debug('Video pause on external launch notice:', pauseErr);
+        }
       }
 
-      const fullHttpUrl = appendAuthToken(
-        `${window.location.origin}/dl/${encodeURIComponent(String(video.chat_id))}/${video.message_id}/${encodeURIComponent(video.filename)}`,
-        storedToken
-      );
-
+      const rawDlUrl = `${window.location.origin}/dl/${encodeURIComponent(String(video.chat_id))}/${video.message_id}/${encodeURIComponent(video.filename)}`;
       const isMobile = /Android|iPhone|iPad|iPod/i.test(navigator.userAgent);
       const isRemote = window.location.hostname !== 'localhost' && window.location.hostname !== '127.0.0.1';
 
       if (isMobile || isRemote) {
+        const fullHttpUrl = await resolveExternalAuthUrl(rawDlUrl);
         window.location.href = `vlc://${fullHttpUrl}`;
         showOsd('Opening in VLC App...');
-        setTimeout(() => onOpenChange(false), 1200);
+        if (vlcTimerRef.current) clearTimeout(vlcTimerRef.current);
+        vlcTimerRef.current = setTimeout(() => onOpenChange(false), 1200);
         return;
       }
 
@@ -834,16 +901,14 @@ const VideoPlayerSession: React.FC<VideoPlayerSessionProps> = ({
 
   const handleTriggerFdm = async () => {
     setIsTriggeringFdm(true);
-    const fullUrl = appendAuthToken(
-      `${window.location.origin}/dl/${encodeURIComponent(String(video.chat_id))}/${video.message_id}/${encodeURIComponent(video.filename)}`,
-      storedToken
-    );
+    const rawDlUrl = `${window.location.origin}/dl/${encodeURIComponent(String(video.chat_id))}/${video.message_id}/${encodeURIComponent(video.filename)}`;
     try {
+      const fullUrl = await resolveExternalAuthUrl(rawDlUrl);
       const isMobile = /Android|iPhone|iPad|iPod/i.test(navigator.userAgent);
       const isRemote = window.location.hostname !== 'localhost' && window.location.hostname !== '127.0.0.1';
 
       if (isMobile || isRemote) {
-        await navigator.clipboard.writeText(fullUrl).catch(() => {});
+        await safeCopyToClipboard(fullUrl);
         showOsd('FDM URL Copied');
         return;
       }
@@ -852,11 +917,12 @@ const VideoPlayerSession: React.FC<VideoPlayerSessionProps> = ({
       if (res && res.success) {
         showOsd('Dispatched to FDM');
       } else {
-        await navigator.clipboard.writeText(fullUrl).catch(() => {});
+        await safeCopyToClipboard(fullUrl);
         showOsd('FDM URL Copied');
       }
     } catch {
-      await navigator.clipboard.writeText(fullUrl).catch(() => {});
+      const fallbackUrl = appendAuthToken(rawDlUrl, storedToken, grantToken);
+      await safeCopyToClipboard(fallbackUrl);
       showOsd('FDM Link Copied');
     } finally {
       setIsTriggeringFdm(false);
@@ -866,6 +932,7 @@ const VideoPlayerSession: React.FC<VideoPlayerSessionProps> = ({
   useEffect(() => {
     const v = videoRef.current;
     const flushProgress = () => {
+      if (endedRef.current) return;
       const target = videoRef.current || v;
       if (!target) return;
       const { transmuxSeekSec: seekOffset, useTransmux: isTransmux } = resumeStateRef.current;
@@ -881,13 +948,16 @@ const VideoPlayerSession: React.FC<VideoPlayerSessionProps> = ({
     return () => {
       window.removeEventListener('pagehide', flushProgress);
       window.removeEventListener('beforeunload', flushProgress);
+      if (vlcTimerRef.current) clearTimeout(vlcTimerRef.current);
       flushProgress();
       if (v) {
         try {
           v.pause();
           v.removeAttribute('src');
           v.load();
-        } catch {}
+        } catch (cleanupErr) {
+          console.debug('Video element cleanup notice:', cleanupErr);
+        }
       }
     };
   }, []);
@@ -895,11 +965,12 @@ const VideoPlayerSession: React.FC<VideoPlayerSessionProps> = ({
   const progressPercent = duration > 0 ? Math.min(100, Math.max(0, (currentTimeSec / duration) * 100)) : 0;
   const downloadHref = appendAuthToken(
     `/dl/${encodeURIComponent(String(video.chat_id))}/${video.message_id}/${encodeURIComponent(video.filename)}`,
-    storedToken
+    storedToken,
+    grantToken
   );
 
   return (
-    <DialogContent className="sm:max-w-4xl bg-black/95 border-border/60 p-0 overflow-hidden shadow-2xl">
+    <DialogContent className="sm:max-w-4xl bg-black/95 border-border/60 text-white [&>button]:text-zinc-300 [&>button:hover]:text-white p-0 overflow-hidden shadow-2xl">
       <style>{`
         .cinema-video-player::cue {
           font-size: 17px;
@@ -912,7 +983,7 @@ const VideoPlayerSession: React.FC<VideoPlayerSessionProps> = ({
       `}</style>
 
       {/* Modal Header */}
-      <DialogHeader className="p-3.5 border-b border-white/10 flex flex-row items-center justify-between">
+      <DialogHeader className="p-3.5 pr-11 border-b border-white/10 flex flex-row items-center justify-between gap-2">
         <div className="flex items-center gap-2 min-w-0 pr-4">
           <Clapperboard className="w-4 h-4 text-primary shrink-0" />
           <DialogTitle className="text-sm font-semibold text-white truncate max-w-xl" title={video.filename}>
@@ -985,7 +1056,7 @@ const VideoPlayerSession: React.FC<VideoPlayerSessionProps> = ({
                     console.debug('Failed to launch VLC:', e);
                   }
                 }}
-                className="border-white/20 text-white gap-1.5 text-xs h-8 cursor-pointer"
+                className="border-white/20 bg-white/5 hover:bg-white/10 hover:text-white text-white gap-1.5 text-xs h-8 cursor-pointer"
               >
                 <Tv className="w-3.5 h-3.5 text-amber-400" />
                 <span>Launch VLC</span>
@@ -995,9 +1066,9 @@ const VideoPlayerSession: React.FC<VideoPlayerSessionProps> = ({
         )}
 
         <video
-          key={streamUrl}
+          key={`${video.chat_id}_${video.message_id}`}
           ref={videoRef}
-          src={streamUrl}
+          src={streamUrl || undefined}
           autoPlay
           playsInline
           onClick={togglePlayPause}
@@ -1027,14 +1098,16 @@ const VideoPlayerSession: React.FC<VideoPlayerSessionProps> = ({
             }
           }}
         >
-          <track
-            key={subtitleUrl}
-            label={subtitleTracks.find((s) => s.index === subTrackIdx)?.title || 'Default Subtitles'}
-            kind="subtitles"
-            srcLang={subtitleTracks.find((s) => s.index === subTrackIdx)?.language || 'en'}
-            src={subtitleUrl}
-            default
-          />
+          {subtitleUrl && (
+            <track
+              key={subtitleUrl}
+              label={subtitleTracks.find((s) => s.index === subTrackIdx)?.title || 'Default Subtitles'}
+              kind="subtitles"
+              srcLang={subtitleTracks.find((s) => s.index === subTrackIdx)?.language || 'en'}
+              src={subtitleUrl}
+              default
+            />
+          )}
           Your browser does not support HTML5 video streaming.
         </video>
       </div>
@@ -1089,7 +1162,7 @@ const VideoPlayerSession: React.FC<VideoPlayerSessionProps> = ({
           </div>
 
           <div
-            className="absolute top-1/2 -translate-y-1/2 w-3.5 h-3.5 rounded-full bg-white shadow-md ring-2 ring-primary transition-transform opacity-0 group-hover/timeline:opacity-100 group-hover/timeline:scale-110 pointer-events-none"
+            className="absolute top-1/2 -translate-y-1/2 w-3.5 h-3.5 rounded-full bg-white shadow-md ring-2 ring-primary transition-transform opacity-0 group-hover/timeline:opacity-100 group-focus-visible/timeline:opacity-100 group-hover/timeline:scale-110 pointer-events-none"
             style={{ left: `calc(${progressPercent}% - 7px)` }}
           />
         </div>
@@ -1097,7 +1170,7 @@ const VideoPlayerSession: React.FC<VideoPlayerSessionProps> = ({
 
       {/* Transport Controls Toolbar */}
       <div className="px-4 py-2.5 bg-zinc-950/95 flex flex-wrap items-center justify-between gap-3 text-xs border-t border-white/5 select-none">
-        <div className="flex items-center gap-1.5">
+        <div className="flex flex-wrap items-center gap-1.5">
           {onPrevious && (
             <button
               onClick={handlePrevClick}
@@ -1222,7 +1295,8 @@ const VideoPlayerSession: React.FC<VideoPlayerSessionProps> = ({
           {audioTracks.length > 1 && (
             <button
               onClick={handleCycleAudioTrack}
-              className="px-2 py-1 rounded bg-zinc-900 border border-white/10 hover:bg-zinc-800 text-zinc-200 font-mono text-[11px] flex items-center gap-1 cursor-pointer"
+              aria-label={`Audio Track: ${audioTracks[audioTrackIdx]?.title || 'Default'} (click to switch)`}
+              className="h-8 px-2 rounded-lg bg-zinc-900 border border-white/10 hover:bg-zinc-800 text-zinc-200 font-mono text-[11px] flex items-center gap-1 cursor-pointer"
               title={`Audio Track: ${audioTracks[audioTrackIdx]?.title || 'Default'} (click to switch)`}
             >
               <AudioTrackIcon className="w-3 h-3 text-emerald-400" />
@@ -1232,7 +1306,9 @@ const VideoPlayerSession: React.FC<VideoPlayerSessionProps> = ({
 
           <button
             onClick={subtitleTracks.length > 1 ? handleCycleSubtitleTrack : handleToggleSubtitles}
-            className={`px-2.5 py-1 rounded text-[11px] font-mono font-bold transition-colors cursor-pointer flex items-center gap-1.5 ${
+            aria-label={subtitleTracks.length > 1 ? 'Cycle Subtitle Track' : 'Toggle Subtitles'}
+            aria-pressed={subtitlesEnabled}
+            className={`h-8 px-2.5 rounded-lg text-[11px] font-mono font-bold transition-colors cursor-pointer flex items-center gap-1.5 ${
               subtitlesEnabled
                 ? 'bg-primary text-primary-foreground shadow-sm'
                 : 'bg-zinc-900 border border-white/10 text-zinc-400 hover:text-white'
@@ -1250,7 +1326,8 @@ const VideoPlayerSession: React.FC<VideoPlayerSessionProps> = ({
           <button
             onClick={toggleFitMode}
             aria-label={`Video fit mode: ${fitMode === 'contain' ? 'Fit Window' : 'Fill Screen'}`}
-            className={`px-2.5 py-1 rounded text-[11px] font-mono font-bold transition-colors cursor-pointer flex items-center gap-1 ${
+            aria-pressed={fitMode === 'cover'}
+            className={`h-8 px-2.5 rounded-lg text-[11px] font-mono font-bold transition-colors cursor-pointer flex items-center gap-1 ${
               fitMode === 'cover'
                 ? 'bg-primary text-primary-foreground shadow-sm'
                 : 'bg-zinc-900 border border-white/10 text-zinc-400 hover:text-white'
@@ -1283,7 +1360,8 @@ const VideoPlayerSession: React.FC<VideoPlayerSessionProps> = ({
           <a
             href={downloadHref}
             download={video.filename}
-            className="flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-zinc-900 border border-white/10 hover:bg-zinc-800 text-zinc-300 hover:text-white transition-colors cursor-pointer text-xs"
+            aria-label={`Download ${displayName}`}
+            className="h-8 flex items-center gap-1.5 px-2.5 rounded-lg bg-zinc-900 border border-white/10 hover:bg-zinc-800 text-zinc-300 hover:text-white transition-colors cursor-pointer text-xs"
             title="Download file directly"
           >
             <Download className="w-3.5 h-3.5" />
@@ -1294,7 +1372,7 @@ const VideoPlayerSession: React.FC<VideoPlayerSessionProps> = ({
             onClick={handleTriggerFdm}
             disabled={isTriggeringFdm}
             aria-label="Download with Free Download Manager (FDM)"
-            className="flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-emerald-500/15 border border-emerald-500/30 hover:bg-emerald-500/25 text-emerald-400 hover:text-emerald-300 transition-colors cursor-pointer text-xs font-semibold disabled:opacity-50"
+            className="h-8 flex items-center gap-1.5 px-2.5 rounded-lg bg-emerald-500/15 border border-emerald-500/30 hover:bg-emerald-500/25 text-emerald-400 hover:text-emerald-300 transition-colors cursor-pointer text-xs font-semibold disabled:opacity-50"
             title="Download with Free Download Manager (FDM)"
           >
             <ExternalLink className="w-3.5 h-3.5" />
@@ -1304,7 +1382,7 @@ const VideoPlayerSession: React.FC<VideoPlayerSessionProps> = ({
       </div>
 
       {/* Stream Health & Meta Footer */}
-      <div className="px-4 py-2 bg-zinc-950/90 border-t border-white/10 flex items-center justify-between text-[11px] font-mono text-zinc-400">
+      <div className="px-4 py-2 bg-zinc-950/90 border-t border-white/10 flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono text-zinc-400">
         <div className="flex items-center gap-2">
           <span className={`w-2 h-2 rounded-full ${isBuffering ? 'bg-amber-400' : 'bg-emerald-400'} animate-pulse`} />
           <span className="text-zinc-300 font-semibold">
@@ -1341,14 +1419,18 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
   const triggerElementRef = useRef<HTMLElement | null>(null);
 
   useEffect(() => {
+    let focusTimer: ReturnType<typeof setTimeout> | null = null;
     if (open) {
       triggerElementRef.current = (document.activeElement as HTMLElement) || null;
     } else if (triggerElementRef.current && typeof triggerElementRef.current.focus === 'function') {
       const el = triggerElementRef.current;
-      setTimeout(() => {
+      focusTimer = setTimeout(() => {
         el?.focus();
       }, 50);
     }
+    return () => {
+      if (focusTimer) clearTimeout(focusTimer);
+    };
   }, [open]);
 
   if (!video) return null;

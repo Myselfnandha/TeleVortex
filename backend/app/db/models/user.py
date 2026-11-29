@@ -27,7 +27,7 @@ class AppUser(Base):
         primary_key=True,
         default=uuid.uuid4
     )
-    display_name: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
+    display_name: Mapped[Optional[str]] = mapped_column(String(255), unique=True, index=True, nullable=True)
     status: Mapped[str] = mapped_column(String(50), default="active", nullable=False)
     role: Mapped[str] = mapped_column(String(50), default="user", nullable=False)
     created_at: Mapped[datetime] = mapped_column(

@@ -3,7 +3,10 @@ import type { ChatItem, CinemaVideo } from '@/types';
 import { api } from '@/services/api';
 import { socketService } from '@/services/socket';
 import { useMediaQuery } from '@/lib/useMediaQuery';
+import { readStorage, writeStorage } from '@/lib/clipboard';
 import { DockedTelegramChat } from '@/components/DockedTelegramChat';
+import { ErrorBoundary } from '@/components/ErrorBoundary';
+import { ErrorStateBanner } from '@/components/ErrorStateBanner';
 import { Input } from '@/components/ui/input';
 import { Button } from '@/components/ui/button';
 import { Badge } from '@/components/ui/badge';
@@ -12,7 +15,9 @@ import {
   Bot,
   Check,
   ChevronRight,
+  Compass,
   Hash,
+  Loader2,
   MessageSquare,
   PanelLeftClose,
   Pin,
@@ -38,14 +43,12 @@ const MAX_DOCK_WIDTH = 520;
 const EXPANDED_DOCK_WIDTH = 440;
 
 const readStoredDockWidth = (): number | null => {
-  try {
-    const raw = localStorage.getItem(DOCK_WIDTH_STORAGE_KEY);
-    if (!raw) return null;
-    const parsed = Number(raw);
-    if (Number.isFinite(parsed) && parsed >= MIN_DOCK_WIDTH && parsed <= MAX_DOCK_WIDTH) {
-      return parsed;
-    }
-  } catch {}
+  const raw = readStorage(DOCK_WIDTH_STORAGE_KEY, '');
+  if (!raw) return null;
+  const parsed = Number(raw);
+  if (Number.isFinite(parsed) && parsed >= MIN_DOCK_WIDTH && parsed <= MAX_DOCK_WIDTH) {
+    return parsed;
+  }
   return null;
 };
 
@@ -59,8 +62,12 @@ export const DockedChannelPicker: React.FC<DockedChannelPickerProps> = ({
 }) => {
   const [chats, setChats] = useState<ChatItem[]>([]);
   const [loading, setLoading] = useState(false);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [search, setSearch] = useState('');
   const [filter, setFilter] = useState<'all' | 'channel' | 'user' | 'group' | 'bot' | 'saved' | 'contact'>('all');
+  const [unreadOnly, setUnreadOnly] = useState(false);
+  const [resolvingTarget, setResolvingTarget] = useState(false);
+  const [resolveError, setResolveError] = useState<string | null>(null);
   const [activeConversation, setActiveConversation] = useState<ChatItem | null>(null);
   const [isExpanded, setIsExpanded] = useState(false);
   const [customWidth, setCustomWidth] = useState<number | null>(readStoredDockWidth);
@@ -69,8 +76,16 @@ export const DockedChannelPicker: React.FC<DockedChannelPickerProps> = ({
   const asideRef = useRef<HTMLElement | null>(null);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const triggerElementRef = useRef<HTMLElement | null>(null);
+  const dragCleanupRef = useRef<(() => void) | null>(null);
   const isDesktop = useMediaQuery('(min-width: 1024px)');
   const isMobileOverlay = !isDesktop && Boolean(onClose);
+
+  useEffect(() => {
+    return () => {
+      dragCleanupRef.current?.();
+      dragCleanupRef.current = null;
+    };
+  }, []);
 
   useEffect(() => {
     // Only engage focus trapping/restoration when rendered as mobile/tablet overlay (< 1024px)
@@ -128,10 +143,12 @@ export const DockedChannelPicker: React.FC<DockedChannelPickerProps> = ({
     };
 
     window.addEventListener('keydown', handleKeyDown);
+    let restoreTimer: ReturnType<typeof setTimeout> | null = null;
     return () => {
       clearTimeout(timer);
+      if (restoreTimer) clearTimeout(restoreTimer);
       window.removeEventListener('keydown', handleKeyDown);
-      setTimeout(() => {
+      restoreTimer = setTimeout(() => {
         const btn = (triggerElementRef.current && triggerElementRef.current.isConnected)
           ? triggerElementRef.current
           : document.querySelector<HTMLElement>('button[aria-label="Open Channels & Chats Sidebar"]');
@@ -142,54 +159,73 @@ export const DockedChannelPicker: React.FC<DockedChannelPickerProps> = ({
 
   const loadChats = async (forceRefresh = false) => {
     setLoading(true);
+    setLoadError(null);
     try {
       const data = await api.getChats(forceRefresh);
       setChats(data);
-    } catch (e) {
-      console.debug('Failed to fetch chats:', e);
+    } catch (e: any) {
+      setLoadError(e?.message || 'Failed to load chats.');
     } finally {
       setLoading(false);
     }
   };
 
   useEffect(() => {
-    loadChats(false);
+    let active = true;
+    void (async () => {
+      if (!active) return;
+      setLoading(true);
+      setLoadError(null);
+      try {
+        const data = await api.getChats(false);
+        if (active) setChats(data);
+      } catch (e: any) {
+        if (active) setLoadError(e?.message || 'Failed to load chats.');
+      } finally {
+        if (active) setLoading(false);
+      }
+    })();
 
     const unsubDialogs = socketService.onDialogUpdate((data) => {
       if (data && Array.isArray(data.dialogs) && data.dialogs.length > 0) {
         setChats(data.dialogs);
       } else {
-        loadChats(true);
+        void loadChats(true);
       }
     });
 
     return () => {
+      active = false;
       unsubDialogs();
     };
   }, []);
 
   const persistWidth = useCallback((width: number | null) => {
     setCustomWidth(width);
-    try {
-      if (width === null) {
-        localStorage.removeItem(DOCK_WIDTH_STORAGE_KEY);
-      } else {
-        localStorage.setItem(DOCK_WIDTH_STORAGE_KEY, String(width));
-      }
-    } catch {}
+    if (width === null) {
+      writeStorage(DOCK_WIDTH_STORAGE_KEY, '');
+    } else {
+      writeStorage(DOCK_WIDTH_STORAGE_KEY, String(width));
+    }
   }, []);
+
+  const getMaxAllowedWidth = () => {
+    const rightDockWidth = document.getElementById('continue-watching-dock')?.getBoundingClientRect().width || 0;
+    return Math.max(
+      MIN_DOCK_WIDTH,
+      Math.min(MAX_DOCK_WIDTH, window.innerWidth - rightDockWidth - 420)
+    );
+  };
 
   const handleResizePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
     if (!isDesktop || !asideRef.current) return;
     e.preventDefault();
+    dragCleanupRef.current?.();
     const startX = e.clientX;
     const startWidth = asideRef.current.getBoundingClientRect().width;
     setIsResizing(true);
 
-    const maxAllowedForViewport = Math.max(
-      MIN_DOCK_WIDTH,
-      Math.min(MAX_DOCK_WIDTH, window.innerWidth - 540)
-    );
+    const maxAllowedForViewport = getMaxAllowedWidth();
 
     const handlePointerMove = (moveEvent: PointerEvent) => {
       const delta = moveEvent.clientX - startX;
@@ -199,10 +235,15 @@ export const DockedChannelPicker: React.FC<DockedChannelPickerProps> = ({
       setCustomWidth(nextWidth);
     };
 
-    const handlePointerUp = (upEvent: PointerEvent) => {
+    const cleanupDrag = () => {
       window.removeEventListener('pointermove', handlePointerMove);
       window.removeEventListener('pointerup', handlePointerUp);
       window.removeEventListener('pointercancel', handlePointerUp);
+      dragCleanupRef.current = null;
+    };
+
+    const handlePointerUp = (upEvent: PointerEvent) => {
+      cleanupDrag();
       setIsResizing(false);
 
       const delta = upEvent.clientX - startX;
@@ -212,6 +253,7 @@ export const DockedChannelPicker: React.FC<DockedChannelPickerProps> = ({
       persistWidth(finalWidth);
     };
 
+    dragCleanupRef.current = cleanupDrag;
     window.addEventListener('pointermove', handlePointerMove);
     window.addEventListener('pointerup', handlePointerUp);
     window.addEventListener('pointercancel', handlePointerUp);
@@ -220,7 +262,7 @@ export const DockedChannelPicker: React.FC<DockedChannelPickerProps> = ({
   const handleResizeKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
     if (!isDesktop || !asideRef.current) return;
     const current = customWidth ?? Math.round(asideRef.current.getBoundingClientRect().width);
-    const maxAllowed = Math.max(MIN_DOCK_WIDTH, Math.min(MAX_DOCK_WIDTH, window.innerWidth - 540));
+    const maxAllowed = getMaxAllowedWidth();
     if (e.key === 'ArrowRight') {
       e.preventDefault();
       persistWidth(Math.min(maxAllowed, current + 20));
@@ -240,6 +282,7 @@ export const DockedChannelPicker: React.FC<DockedChannelPickerProps> = ({
       (c.username && c.username.toLowerCase().includes(search.toLowerCase()));
 
     if (!matchesSearch) return false;
+    if (unreadOnly && !(c.unread_count && c.unread_count > 0)) return false;
 
     if (filter === 'all') {
       if (search.trim()) return true;
@@ -255,26 +298,61 @@ export const DockedChannelPicker: React.FC<DockedChannelPickerProps> = ({
     return true;
   });
 
+  const looksLikeTelegramHandle = /^(?:@|https?:\/\/(?:t\.me|telegram\.me)\/|t\.me\/)/i.test(search.trim());
+
   const handleOpenChat = (chat: ChatItem) => {
     onSelect(chat);
     setActiveConversation(chat);
   };
 
+  const handleResolveAndOpen = useCallback(async (query: string, join = false) => {
+    const clean = query.trim();
+    if (!clean) return;
+    setResolvingTarget(true);
+    setResolveError(null);
+    try {
+      const res = await api.resolveChat(clean, join);
+      if (res?.chat) {
+        setChats((prev) => {
+          if (prev.some((c) => String(c.id) === String(res.chat.id))) return prev;
+          return [res.chat, ...prev];
+        });
+        setActiveConversation(res.chat);
+        onSelect(res.chat);
+      }
+    } catch (err: any) {
+      setResolveError(err?.message || `Could not open ${clean}`);
+    } finally {
+      setResolvingTarget(false);
+    }
+  }, [onSelect]);
+
+  const handleChatRead = useCallback((chatId: string | number) => {
+    setChats((prev) =>
+      prev.map((c) => (String(c.id) === String(chatId) ? { ...c, unread_count: 0 } : c))
+    );
+    setActiveConversation((cur) =>
+      cur && String(cur.id) === String(chatId) && cur.unread_count
+        ? { ...cur, unread_count: 0 }
+        : cur
+    );
+  }, []);
+
   const getChatIcon = (type: ChatItem['type']) => {
     switch (type) {
       case 'saved_messages':
-        return <Bookmark className="w-3.5 h-3.5 text-sky-400" />;
+        return <Bookmark className="w-3.5 h-3.5 text-sky-600 dark:text-sky-400" />;
       case 'channel':
-        return <Hash className="w-3.5 h-3.5 text-emerald-400" />;
+        return <Hash className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />;
       case 'supergroup':
       case 'group':
-        return <Users className="w-3.5 h-3.5 text-violet-400" />;
+        return <Users className="w-3.5 h-3.5 text-violet-600 dark:text-violet-400" />;
       case 'bot':
-        return <Bot className="w-3.5 h-3.5 text-cyan-400" />;
+        return <Bot className="w-3.5 h-3.5 text-cyan-600 dark:text-cyan-400" />;
       case 'user':
-        return <MessageSquare className="w-3.5 h-3.5 text-amber-400" />;
+        return <MessageSquare className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400" />;
       case 'contact':
-        return <User className="w-3.5 h-3.5 text-blue-400" />;
+        return <User className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400" />;
       default:
         return <MessageSquare className="w-3.5 h-3.5 text-muted-foreground" />;
     }
@@ -282,8 +360,8 @@ export const DockedChannelPicker: React.FC<DockedChannelPickerProps> = ({
 
   const desktopWidthClasses =
     isExpanded && activeConversation
-      ? 'static z-auto w-[440px] min-w-[340px] max-w-[520px] p-0 bg-transparent shadow-none'
-      : 'static z-auto w-[26%] min-w-[240px] max-w-[360px] p-0 bg-transparent shadow-none';
+      ? 'static z-auto w-[420px] min-w-[320px] max-w-[500px] p-0 bg-transparent shadow-none'
+      : 'static z-auto w-[21%] min-w-[240px] max-w-[310px] p-0 bg-transparent shadow-none';
 
   const desktopInlineStyle: React.CSSProperties | undefined =
     isDesktop && customWidth !== null && !(isExpanded && activeConversation)
@@ -318,45 +396,68 @@ export const DockedChannelPicker: React.FC<DockedChannelPickerProps> = ({
       >
         <div className="relative h-full flex flex-col min-h-0 p-2 rounded-xl border border-border/70 bg-card/85 backdrop-blur-xl shadow-xs space-y-1.5">
           {activeConversation ? (
-            <DockedTelegramChat
-              key={String(activeConversation.id)}
-              chat={activeConversation}
-              onBackToChats={() => setActiveConversation(null)}
-              onClose={onClose}
-              onPlayVideo={onPlayVideo}
-              onPlayVlc={onPlayVlc}
-              isExpanded={isExpanded}
-              onToggleExpand={() => {
-                setIsExpanded((v) => !v);
-                if (!isExpanded && customWidth !== null && customWidth < EXPANDED_DOCK_WIDTH) {
-                  persistWidth(null);
-                }
-              }}
-              showExpandControl={isDesktop}
-            />
+            <ErrorBoundary
+              compact
+              context={`Telegram Chat (${activeConversation.name})`}
+              onReset={() => setActiveConversation(null)}
+            >
+              <DockedTelegramChat
+                key={String(activeConversation.id)}
+                chat={activeConversation}
+                allChats={chats}
+                onBackToChats={() => setActiveConversation(null)}
+                onClose={isMobileOverlay ? onClose : undefined}
+                onPlayVideo={onPlayVideo}
+                onPlayVlc={onPlayVlc}
+                onChatRead={handleChatRead}
+                onOpenTargetChat={(target) => void handleResolveAndOpen(target, false)}
+                isExpanded={isExpanded}
+                onToggleExpand={() => {
+                  setIsExpanded((v) => !v);
+                  if (!isExpanded && customWidth !== null && customWidth < EXPANDED_DOCK_WIDTH) {
+                    persistWidth(null);
+                  }
+                }}
+                showExpandControl={isDesktop}
+              />
+            </ErrorBoundary>
           ) : (
             <>
               {/* Unified Telegram Chats Header */}
               <div className="flex items-center justify-between pb-1.5 border-b border-border/50 shrink-0 px-0.5">
                 <div className="flex items-center gap-1.5 min-w-0">
-                  <Send className="w-3.5 h-3.5 text-sky-400 shrink-0" />
+                  <Send className="w-3.5 h-3.5 text-sky-600 dark:text-sky-400 shrink-0" />
                   <h3 className="text-xs font-semibold text-foreground truncate">Telegram Chats</h3>
                   <Badge variant="outline" className="text-[10px] h-4 px-1.5 border-primary/30 text-primary bg-primary/10 font-mono shrink-0">
                     {filteredChats.length}
                   </Badge>
                 </div>
                 <div className="flex items-center gap-0.5 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => setUnreadOnly((v) => !v)}
+                    aria-pressed={unreadOnly}
+                    title={unreadOnly ? 'Showing unread chats only' : 'Filter unread chats'}
+                    className={`h-7 px-1.5 rounded-md text-[10px] font-semibold transition-colors cursor-pointer ${
+                      unreadOnly
+                        ? 'bg-primary/15 text-primary border border-primary/30'
+                        : 'text-muted-foreground hover:text-foreground hover:bg-muted/60'
+                    }`}
+                  >
+                    Unread
+                  </button>
                   <Button
                     variant="ghost"
                     size="sm"
                     onClick={() => loadChats(true)}
                     disabled={loading}
+                    aria-label="Refresh dialogs"
                     className="h-7 w-7 p-0 text-muted-foreground hover:text-foreground cursor-pointer"
                     title="Refresh dialogs"
                   >
                     <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
                   </Button>
-                  {onClose && (
+                  {isMobileOverlay && onClose && (
                     <button
                       type="button"
                       onClick={onClose}
@@ -374,14 +475,47 @@ export const DockedChannelPicker: React.FC<DockedChannelPickerProps> = ({
                 <Search className="w-3 h-3 absolute left-2 top-1/2 -translate-y-1/2 text-muted-foreground" />
                 <Input
                   ref={searchInputRef}
-                  placeholder="Search chats & channels..."
+                  aria-label="Search chats and channels"
+                  placeholder="Search chats, @user, or t.me link..."
                   value={search}
-                  onChange={(e) => setSearch(e.target.value)}
+                  onChange={(e) => {
+                    setSearch(e.target.value);
+                    if (resolveError) setResolveError(null);
+                  }}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' && looksLikeTelegramHandle) {
+                      e.preventDefault();
+                      void handleResolveAndOpen(search, false);
+                    }
+                  }}
                   className="pl-7 h-7 text-xs bg-background/60"
                 />
               </div>
 
-              <div className="flex items-center gap-1 overflow-x-auto pb-0.5 scrollbar-none shrink-0">
+              {looksLikeTelegramHandle && (
+                <button
+                  type="button"
+                  disabled={resolvingTarget}
+                  onClick={() => void handleResolveAndOpen(search, false)}
+                  className="w-full px-2 py-1.5 rounded-lg bg-sky-500/10 hover:bg-sky-500/20 border border-sky-500/30 text-[11px] font-medium text-sky-600 dark:text-sky-400 flex items-center justify-between gap-2 cursor-pointer shrink-0"
+                >
+                  <span className="flex items-center gap-1.5 truncate">
+                    {resolvingTarget ? (
+                      <Loader2 className="w-3 h-3 animate-spin shrink-0" />
+                    ) : (
+                      <Compass className="w-3 h-3 shrink-0" />
+                    )}
+                    <span className="truncate">Open {search.trim()} in Telegram</span>
+                  </span>
+                  <ChevronRight className="w-3 h-3 shrink-0" />
+                </button>
+              )}
+
+              {resolveError && (
+                <p className="text-[10px] text-destructive px-1 shrink-0">{resolveError}</p>
+              )}
+
+              <div className="flex items-center gap-1 flex-wrap pb-0.5 shrink-0">
                 {(
                   [
                     { id: 'all', label: 'All' },
@@ -394,9 +528,10 @@ export const DockedChannelPicker: React.FC<DockedChannelPickerProps> = ({
                   ] as const
                 ).map((tab) => (
                   <button
+                    type="button"
                     key={tab.id}
                     onClick={() => setFilter(tab.id)}
-                    className={`text-xs px-3 py-1.5 min-h-[36px] rounded-full whitespace-nowrap transition-colors cursor-pointer flex items-center justify-center ${
+                    className={`text-[11px] px-2 py-0.5 min-h-[28px] rounded-full whitespace-nowrap transition-colors cursor-pointer flex items-center justify-center shrink-0 ${
                       filter === tab.id
                         ? 'bg-primary text-primary-foreground font-semibold shadow-xs'
                         : 'bg-muted/50 text-muted-foreground hover:text-foreground hover:bg-muted font-medium'
@@ -407,11 +542,27 @@ export const DockedChannelPicker: React.FC<DockedChannelPickerProps> = ({
                 ))}
               </div>
 
-              <div className="flex-1 min-h-0 overflow-y-auto space-y-1 pr-1 scrollbar-thin">
-                {loading && chats.length === 0 ? (
-                  <div className="p-8 text-center text-xs text-muted-foreground">
-                    <RefreshCw className="w-4 h-4 mx-auto mb-2 animate-spin text-primary" />
-                    Loading channels...
+              <div className="flex-1 min-h-0 overflow-y-auto space-y-1 pr-1 scrollbar-thin cinema-scroll-smooth">
+                {loadError && chats.length === 0 ? (
+                  <div className="p-2">
+                    <ErrorStateBanner
+                      compact
+                      error={{
+                        title: 'Dialogs Unavailable',
+                        message: loadError,
+                        context: 'Telegram Chat Dock',
+                        endpoint: 'GET /api/chats',
+                      }}
+                      onRetry={() => void loadChats(true)}
+                    />
+                  </div>
+                ) : loading && chats.length === 0 ? (
+                  <div className="p-8 text-center text-xs text-muted-foreground space-y-2.5">
+                    <RefreshCw className="w-4 h-4 mx-auto animate-spin text-primary" />
+                    <div className="w-32 h-1 mx-auto rounded-full bg-muted overflow-hidden">
+                      <div className="h-full bg-primary rounded-full tg-progress-indeterminate" />
+                    </div>
+                    <div>Loading channels...</div>
                   </div>
                 ) : filteredChats.length === 0 ? (
                   <div className="p-6 text-center text-xs text-muted-foreground">
@@ -456,7 +607,7 @@ export const DockedChannelPicker: React.FC<DockedChannelPickerProps> = ({
                               </span>
                               {chat.pinned && <Pin className="w-2.5 h-2.5 text-muted-foreground rotate-45 shrink-0" />}
                               {chat.type === 'bot' && (
-                                <Badge variant="outline" className="text-[10px] px-1 py-0 h-3.5 border-cyan-500/40 text-cyan-400 bg-cyan-500/10 font-semibold tracking-wide">
+                                <Badge variant="outline" className="text-[10px] px-1 py-0 h-3.5 border-cyan-500/40 text-cyan-700 dark:text-cyan-400 bg-cyan-500/15 font-semibold tracking-wide">
                                   BOT
                                 </Badge>
                               )}

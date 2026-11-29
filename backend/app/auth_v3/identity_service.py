@@ -1,4 +1,5 @@
 import os
+import asyncio
 import json
 import time
 import uuid
@@ -31,7 +32,7 @@ LOCKOUT_WINDOW_SECONDS = int(os.getenv("LOGIN_LOCKOUT_WINDOW_SECS", "900"))  # 1
 # WebAuthn settings
 WEBAUTHN_RP_ID = os.getenv("WEBAUTHN_RP_ID", "localhost")
 WEBAUTHN_RP_NAME = os.getenv("WEBAUTHN_RP_NAME", "TG Power Suite")
-WEBAUTHN_ORIGIN = os.getenv("WEBAUTHN_ORIGIN", "http://localhost:3000")
+WEBAUTHN_ORIGIN = os.getenv("WEBAUTHN_ORIGIN", "http://localhost:8088")
 ADMIN_BOOTSTRAP_TOKEN = os.getenv("ADMIN_BOOTSTRAP_TOKEN", "").strip()
 
 
@@ -85,12 +86,20 @@ class IdentityService:
         cls._cleanup_rate_limits()
         attempts = cls._failed_attempts.get(key, [])
         valid_attempts = [t for t in attempts if now - t < LOCKOUT_WINDOW_SECONDS]
-        cls._failed_attempts[key] = valid_attempts
+        if valid_attempts:
+            cls._failed_attempts[key] = valid_attempts
+        else:
+            cls._failed_attempts.pop(key, None)
         return len(valid_attempts) >= MAX_FAILED_ATTEMPTS
 
     @classmethod
     def _record_failed_attempt(cls, key: str) -> None:
         now = time.time()
+        if len(cls._failed_attempts) >= 4096 and key not in cls._failed_attempts:
+            cls._cleanup_rate_limits()
+            if len(cls._failed_attempts) >= 4096:
+                oldest_key = min(cls._failed_attempts, key=lambda k: cls._failed_attempts[k][-1] if cls._failed_attempts[k] else 0.0)
+                cls._failed_attempts.pop(oldest_key, None)
         if key not in cls._failed_attempts:
             cls._failed_attempts[key] = []
         cls._failed_attempts[key].append(now)
@@ -112,6 +121,9 @@ class IdentityService:
     @classmethod
     def _save_challenge(cls, user_key: str, challenge: bytes, ttl: int = 300) -> None:
         cls._cleanup_challenges()
+        if len(cls._challenges) >= 10000:
+            oldest = min(cls._challenges, key=lambda k: cls._challenges[k][1])
+            cls._challenges.pop(oldest, None)
         cls._challenges[user_key] = (challenge, time.time() + ttl)
 
     @classmethod
@@ -203,7 +215,9 @@ class IdentityService:
 
         recovery_codes: List[str] = []
         if password:
-            hashed_pwd = cls.hash_password(password)
+            if len(password) < 8:
+                raise ValueError("Password must be at least 8 characters long.")
+            hashed_pwd = await asyncio.to_thread(cls.hash_password, password)
             cred_payload = json.dumps({"hash": hashed_pwd})
             await user_repo.add_credential(user.id, "password_hash", cred_payload)
 
@@ -231,35 +245,36 @@ class IdentityService:
         ip_address: Optional[str] = None,
         user_agent: Optional[str] = None
     ) -> AppUser:
-        rate_key = f"{username}:{ip_address or 'unknown'}"
+        norm_username = (username or "").strip().lower()
+        rate_key = f"{norm_username}:{ip_address or 'unknown'}"
         if cls._is_rate_limited(rate_key):
             raise RateLimitError("Too many failed login attempts. Please try again in 15 minutes.")
 
         user_repo = UserRepository(session)
         audit_repo = AuditRepository(session)
 
-        user = await user_repo.get_by_display_name(username)
+        user = await user_repo.get_by_display_name(username.strip())
         if not user or user.status != "active":
             cls._record_failed_attempt(rate_key)
             await audit_repo.log_event(
                 event_type="auth.failed",
                 ip_address=ip_address,
                 user_agent=user_agent,
-                metadata={"username": username, "reason": "user_not_found_or_disabled"}
+                metadata={"username": norm_username, "reason": "user_not_found_or_disabled"}
             )
             raise AuthenticationError("Invalid username or password.")
 
         credentials = await user_repo.get_credentials(user.id, "password_hash")
         if not credentials:
             cls._record_failed_attempt(rate_key)
-            raise AuthenticationError("Password login not configured for this account.")
+            raise AuthenticationError("Invalid username or password.")
 
         authenticated = False
         for cred in credentials:
             try:
                 data = json.loads(cred.credential_data)
                 hashed = data.get("hash", "")
-                if cls.verify_password(password, hashed):
+                if await asyncio.to_thread(cls.verify_password, password, hashed):
                     authenticated = True
                     break
             except Exception:
@@ -330,6 +345,31 @@ class IdentityService:
         return json.loads(webauthn.options_to_json(options))
 
     @classmethod
+    def _expected_webauthn_origins(cls) -> List[str]:
+        from app.config import CORS_ORIGINS, PORT
+        origins = {
+            WEBAUTHN_ORIGIN,
+            f"http://{WEBAUTHN_RP_ID}",
+            f"https://{WEBAUTHN_RP_ID}",
+            f"http://{WEBAUTHN_RP_ID}:{PORT}",
+            f"https://{WEBAUTHN_RP_ID}:{PORT}",
+            f"http://localhost:{PORT}",
+            f"http://127.0.0.1:{PORT}",
+            "http://localhost:8088",
+            "http://127.0.0.1:8088",
+            "http://localhost:5173",
+            "http://127.0.0.1:5173",
+            "http://localhost:3000",
+            "http://127.0.0.1:3000",
+            "http://localhost:8000",
+            "http://127.0.0.1:8000",
+        }
+        for origin in CORS_ORIGINS:
+            if origin and origin != "*":
+                origins.add(origin.rstrip("/"))
+        return [o for o in origins if o]
+
+    @classmethod
     async def verify_passkey_registration(
         cls,
         session: AsyncSession,
@@ -348,20 +388,11 @@ class IdentityService:
             raise ValueError(f"User {user_id} not found.")
 
         try:
-            expected_origins = [
-                WEBAUTHN_ORIGIN,
-                f"http://{WEBAUTHN_RP_ID}",
-                f"https://{WEBAUTHN_RP_ID}",
-                "http://localhost:3000",
-                "http://127.0.0.1:3000",
-                "http://localhost:8000",
-                "http://127.0.0.1:8000"
-            ]
             verified = webauthn.verify_registration_response(
                 credential=credential_json,
                 expected_challenge=challenge,
                 expected_rp_id=WEBAUTHN_RP_ID,
-                expected_origin=expected_origins,
+                expected_origin=cls._expected_webauthn_origins(),
                 require_user_verification=False
             )
         except Exception as e:
@@ -429,16 +460,23 @@ class IdentityService:
         ip_address: Optional[str] = None,
         user_agent: Optional[str] = None
     ) -> AppUser:
+        norm_username = (username or "").strip().lower()
+        rate_key = f"passkey:{norm_username}:{ip_address or 'unknown'}"
+        if cls._is_rate_limited(rate_key):
+            raise RateLimitError("Too many failed login attempts. Please try again in 15 minutes.")
+
         key = challenge_key or f"login:{username}"
         challenge = cls._consume_challenge(key)
         if not challenge:
-            raise AuthenticationError("Passkey login challenge expired or invalid.")
+            cls._record_failed_attempt(rate_key)
+            raise AuthenticationError("Passkey verification failed.")
 
         user_repo = UserRepository(session)
         audit_repo = AuditRepository(session)
-        user = await user_repo.get_by_display_name(username)
+        user = await user_repo.get_by_display_name(username.strip())
         if not user or user.status != "active":
-            raise AuthenticationError("User not found or disabled.")
+            cls._record_failed_attempt(rate_key)
+            raise AuthenticationError("Passkey verification failed.")
 
         credentials = await user_repo.get_credentials(user.id, "passkey")
         target_cred: Optional[LoginCredential] = None
@@ -446,7 +484,8 @@ class IdentityService:
 
         cred_id_input = credential_json.get("id") or credential_json.get("rawId")
         if not cred_id_input:
-            raise AuthenticationError("Missing credential ID in authentication response.")
+            cls._record_failed_attempt(rate_key)
+            raise AuthenticationError("Passkey verification failed.")
 
         for cred in credentials:
             try:
@@ -460,30 +499,25 @@ class IdentityService:
                 continue
 
         if not target_cred or not target_data:
-            raise AuthenticationError("Matching passkey not registered for this user.")
+            cls._record_failed_attempt(rate_key)
+            raise AuthenticationError("Passkey verification failed.")
 
         try:
-            expected_origins = [
-                WEBAUTHN_ORIGIN,
-                f"http://{WEBAUTHN_RP_ID}",
-                f"https://{WEBAUTHN_RP_ID}",
-                "http://localhost:3000",
-                "http://127.0.0.1:3000",
-                "http://localhost:8000",
-                "http://127.0.0.1:8000"
-            ]
             verified = webauthn.verify_authentication_response(
                 credential=credential_json,
                 expected_challenge=challenge,
                 expected_rp_id=WEBAUTHN_RP_ID,
-                expected_origin=expected_origins,
+                expected_origin=cls._expected_webauthn_origins(),
                 credential_public_key=bytes.fromhex(target_data["public_key"]),
                 credential_current_sign_count=target_data.get("sign_count", 0),
                 require_user_verification=False
             )
         except Exception as e:
+            cls._record_failed_attempt(rate_key)
             logger.warning(f"WebAuthn authentication verification failed: {e}")
             raise AuthenticationError(f"Passkey verification failed: {str(e)}")
+
+        cls._reset_failed_attempts(rate_key)
 
         # Update sign count
         target_data["sign_count"] = verified.new_sign_count

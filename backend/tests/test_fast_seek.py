@@ -1084,7 +1084,8 @@ async def test_stream_engine_in_flight_chunk_deduplication():
     msg_id = 99991
 
     with patch("app.services.stream_engine.sender_pool.borrow") as mock_borrow, \
-         patch("app.services.rust_bridge.rust_bridge.is_healthy", AsyncMock(return_value=False)):
+         patch("app.services.rust_bridge.rust_bridge.is_healthy", AsyncMock(return_value=False)), \
+         patch("app.telegram_client.TelegramClientManager.get_active_streaming_clients", AsyncMock(return_value=[mock_client])):
         mock_borrow.return_value.__aenter__ = AsyncMock(return_value=MagicMock())
         mock_borrow.return_value.__aexit__ = AsyncMock(return_value=None)
 

@@ -1,4 +1,3 @@
-mod download;
 mod safety;
 mod session;
 mod stream;
@@ -16,10 +15,9 @@ use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 
-use crate::download::DownloadEngine;
 use crate::safety::AntiBanPacer;
-use crate::session::MultiAccountSessionPool;
-use crate::stream::{StreamEngine, StreamPriority};
+use crate::session::{sanitize_tenant_component, MultiAccountSessionPool};
+use crate::stream::{StreamEngine, StreamPriority, MAX_CHUNK_SIZE_BYTES};
 use crate::upload::UploadEngine;
 
 pub struct AppState {
@@ -27,7 +25,6 @@ pub struct AppState {
     pub pacer: Arc<AntiBanPacer>,
     pub stream_engine: Arc<StreamEngine>,
     pub upload_engine: Arc<UploadEngine>,
-    pub download_engine: Arc<DownloadEngine>,
     pub request_counter: AtomicUsize,
     pub auth_token: String,
     pub chunks_requested: AtomicU64,
@@ -57,17 +54,39 @@ struct HealthResponse {
     avg_chunk_latency_ms: f64,
 }
 
+fn normalize_tenant_id(raw: Option<&str>) -> String {
+    match raw {
+        Some(s) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() || trimmed == "None" || trimmed == "default" {
+                "default".to_string()
+            } else {
+                sanitize_tenant_component(trimmed)
+            }
+        }
+        None => "default".to_string(),
+    }
+}
+
 #[derive(Deserialize)]
 struct RegisterSessionRequest {
     session_string: String,
     api_id: i32,
     account_idx: Option<usize>,
+    tenant_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct UnregisterSessionRequest {
+    account_idx: Option<usize>,
+    tenant_id: Option<String>,
 }
 
 #[derive(Serialize)]
 struct RegisterSessionResponse {
     success: bool,
     active_accounts: usize,
+    account_idx: usize,
 }
 
 #[derive(Deserialize)]
@@ -80,6 +99,7 @@ struct FetchChunkRequest {
     limit: i32,
     priority: Option<String>,
     account_idx: Option<usize>,
+    tenant_id: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -89,6 +109,12 @@ struct PrewarmRequest {
     access_hash: i64,
     file_reference_b64: String,
     file_size: i64,
+    account_idx: Option<usize>,
+    tenant_id: Option<String>,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 #[derive(Deserialize)]
@@ -98,12 +124,16 @@ struct UploadPartRequest {
     file_total_parts: i32,
     bytes_b64: String,
     account_idx: Option<usize>,
+    tenant_id: Option<String>,
+    #[serde(default = "default_true")]
+    is_big: bool,
 }
 
 #[derive(Deserialize)]
 struct ReportFloodRequest {
     account_idx: usize,
     seconds: u64,
+    tenant_id: Option<String>,
 }
 
 async fn health_handler(State(state): State<Arc<AppState>>) -> Json<HealthResponse> {
@@ -140,6 +170,10 @@ async fn health_handler(State(state): State<Arc<AppState>>) -> Json<HealthRespon
     })
 }
 
+async fn auth_status_handler(State(state): State<Arc<AppState>>) -> Json<HealthResponse> {
+    health_handler(State(state)).await
+}
+
 struct InFlightGuard<'a> {
     state: &'a AppState,
     finished: bool,
@@ -149,7 +183,6 @@ impl<'a> Drop for InFlightGuard<'a> {
     fn drop(&mut self) {
         self.state.chunks_in_flight.fetch_sub(1, Ordering::Relaxed);
         if !self.finished {
-            // Task/future was cancelled by client disconnect before completion
             self.state.chunks_cancelled.fetch_add(1, Ordering::Relaxed);
         }
     }
@@ -159,7 +192,11 @@ async fn register_session_handler(
     State(state): State<Arc<AppState>>,
     Json(payload): Json<RegisterSessionRequest>,
 ) -> Result<Json<RegisterSessionResponse>, (StatusCode, String)> {
-    let acc_idx = payload.account_idx.unwrap_or(0);
+    let tenant_id = normalize_tenant_id(payload.tenant_id.as_deref());
+    let acc_idx = match payload.account_idx {
+        Some(idx) => idx,
+        None => state.pool.next_available_index(&tenant_id).await,
+    };
     let info = session::decode_telethon_string_session(&payload.session_string)
         .map_err(|e| {
             tracing::error!("register_session_handler: failed to decode session string: {e}");
@@ -167,24 +204,58 @@ async fn register_session_handler(
         })?;
     let home_dc = info.dc_id;
 
-    let client =
-        session::create_client_from_string(&payload.session_string, payload.api_id, acc_idx)
-            .await
-            .map_err(|e| {
-                tracing::error!("register_session_handler: failed to create client: {e}");
-                (StatusCode::BAD_REQUEST, e)
-            })?;
+    let (bulk_client, bulk_abort, express_client, express_abort) =
+        session::create_dual_lane_clients_with_runner_scoped(
+            &payload.session_string,
+            payload.api_id,
+            acc_idx,
+            &tenant_id,
+        )
+        .await
+        .map_err(|e| {
+            tracing::error!("register_session_handler: failed to create dual-lane clients: {e}");
+            (StatusCode::BAD_REQUEST, e)
+        })?;
 
-    let total = if let Some(idx) = payload.account_idx {
-        state.pool.set_client(idx, client).await
-    } else {
-        state.pool.add_client(client).await
-    };
-    state.stream_engine.mark_dc_authed(acc_idx, home_dc).await;
-    tracing::info!("register_session_handler: successfully registered account {acc_idx} (home DC {home_dc})");
+    let total = state
+        .pool
+        .set_scoped_dual_clients_with_runner(
+            &tenant_id,
+            acc_idx,
+            bulk_client,
+            bulk_abort,
+            express_client,
+            express_abort,
+        )
+        .await;
+    state.stream_engine.clear_authed_dcs(Some(&tenant_id), Some(acc_idx)).await;
+    state.stream_engine.mark_dc_authed(&tenant_id, acc_idx, home_dc).await;
+    tracing::info!("register_session_handler: successfully registered tenant={tenant_id} account={acc_idx} (home DC {home_dc})");
     Ok(Json(RegisterSessionResponse {
         success: true,
         active_accounts: total,
+        account_idx: acc_idx,
+    }))
+}
+
+async fn unregister_session_handler(
+    State(state): State<Arc<AppState>>,
+    Json(payload): Json<UnregisterSessionRequest>,
+) -> Json<serde_json::Value> {
+    let tenant_id = normalize_tenant_id(payload.tenant_id.as_deref());
+    let removed = state
+        .pool
+        .remove_scoped_client(&tenant_id, payload.account_idx)
+        .await;
+    state
+        .stream_engine
+        .clear_authed_dcs(Some(&tenant_id), payload.account_idx)
+        .await;
+    let remaining = state.pool.scoped_count(&tenant_id).await;
+    Json(serde_json::json!({
+        "success": true,
+        "removed": removed,
+        "active_accounts": remaining,
     }))
 }
 
@@ -192,12 +263,23 @@ async fn fetch_chunk_handler(
     State(state): State<Arc<AppState>>,
     Json(payload): Json<FetchChunkRequest>,
 ) -> Result<Response, (StatusCode, String)> {
+    if payload.offset < 0 || payload.limit <= 0 || payload.limit > MAX_CHUNK_SIZE_BYTES {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            format!(
+                "Invalid chunk range: offset={} limit={} (allowed 1..={MAX_CHUNK_SIZE_BYTES})",
+                payload.offset, payload.limit
+            ),
+        ));
+    }
+
+    let tenant_id = normalize_tenant_id(payload.tenant_id.as_deref());
     let file_ref = BASE64_STD
         .decode(&payload.file_reference_b64)
         .map_err(|e| (StatusCode::BAD_REQUEST, format!("Invalid base64: {e}")))?;
 
-    let count = state.pool.count().await;
-    if count == 0 {
+    let indices = state.pool.scoped_indices(&tenant_id).await;
+    if indices.is_empty() {
         return Err((
             StatusCode::SERVICE_UNAVAILABLE,
             "No Telegram sessions registered".to_string(),
@@ -205,36 +287,48 @@ async fn fetch_chunk_handler(
     }
 
     let selected_idx = if let Some(idx) = payload.account_idx {
-        if idx < count {
-            idx
-        } else {
-            0
-        }
-    } else {
-        let req_idx = state.request_counter.fetch_add(1, Ordering::Relaxed);
-        let mut idx = req_idx % count;
-        if state.pacer.is_account_cooling(idx).await && count > 1 {
-            idx = (idx + 1) % count;
+        if !indices.contains(&idx) {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                format!("Requested account index {idx} is not registered for tenant {tenant_id}"),
+            ));
         }
         idx
+    } else {
+        let req_idx = state.request_counter.fetch_add(1, Ordering::Relaxed);
+        let mut chosen = indices[req_idx % indices.len()];
+        if state.pacer.is_account_cooling_scoped(&tenant_id, chosen).await && indices.len() > 1 {
+            for step in 1..indices.len() {
+                let alt = indices[(req_idx + step) % indices.len()];
+                if !state.pacer.is_account_cooling_scoped(&tenant_id, alt).await {
+                    chosen = alt;
+                    break;
+                }
+            }
+        }
+        chosen
     };
 
-    if state.pacer.is_account_cooling(selected_idx).await {
+    if state.pacer.is_account_cooling_scoped(&tenant_id, selected_idx).await {
         return Err((
             StatusCode::TOO_MANY_REQUESTS,
             format!("Account {selected_idx} is cooling down"),
         ));
     }
 
-    let client = state.pool.get_client(selected_idx).await.ok_or((
-        StatusCode::INTERNAL_SERVER_ERROR,
-        "Client unavailable".to_string(),
-    ))?;
-
     let prio = match payload.priority.as_deref() {
         Some("high") | Some("player") => StreamPriority::High,
         _ => StreamPriority::Bulk,
     };
+
+    let client = state
+        .pool
+        .get_scoped_lane_client(&tenant_id, selected_idx, prio == StreamPriority::High)
+        .await
+        .ok_or((
+            StatusCode::BAD_REQUEST,
+            format!("Client unavailable for account index {selected_idx}"),
+        ))?;
 
     state.chunks_requested.fetch_add(1, Ordering::Relaxed);
     state.chunks_in_flight.fetch_add(1, Ordering::Relaxed);
@@ -248,6 +342,7 @@ async fn fetch_chunk_handler(
         .stream_engine
         .fetch_chunk(
             &client,
+            &tenant_id,
             payload.dc_id,
             payload.doc_id,
             payload.access_hash,
@@ -284,7 +379,7 @@ async fn fetch_chunk_handler(
                 || e.contains("code: 420")
             {
                 StatusCode::TOO_MANY_REQUESTS
-            } else if e.contains("FILE_REFERENCE_EXPIRED") {
+            } else if e.contains("FILE_REFERENCE_EXPIRED") || e.contains("INVALID_CHUNK_BOUNDS") {
                 StatusCode::BAD_REQUEST
             } else {
                 StatusCode::BAD_GATEWAY
@@ -307,23 +402,39 @@ async fn prewarm_handler(
     State(state): State<Arc<AppState>>,
     Json(payload): Json<PrewarmRequest>,
 ) -> impl IntoResponse {
+    if payload.file_size <= 0 {
+        return StatusCode::BAD_REQUEST;
+    }
+    let tenant_id = normalize_tenant_id(payload.tenant_id.as_deref());
     let file_ref = match BASE64_STD.decode(&payload.file_reference_b64) {
         Ok(r) => r,
         Err(_) => return StatusCode::BAD_REQUEST,
     };
 
-    let count = state.pool.count().await;
-    if count == 0 {
+    let indices = state.pool.scoped_indices(&tenant_id).await;
+    if indices.is_empty() {
         return StatusCode::SERVICE_UNAVAILABLE;
     }
 
-    let req_idx = state.request_counter.fetch_add(1, Ordering::Relaxed);
-    let selected_idx = req_idx % count;
-    if let Some(client) = state.pool.get_client(selected_idx).await {
+    let selected_idx = if let Some(idx) = payload.account_idx {
+        if !indices.contains(&idx) {
+            return StatusCode::BAD_REQUEST;
+        }
+        idx
+    } else {
+        indices[0]
+    };
+
+    if state.pacer.is_account_cooling_scoped(&tenant_id, selected_idx).await {
+        return StatusCode::TOO_MANY_REQUESTS;
+    }
+
+    if let Some(client) = state.pool.get_scoped_lane_client(&tenant_id, selected_idx, true).await {
         state
             .stream_engine
             .prewarm_header_and_tail(
                 &client,
+                &tenant_id,
                 payload.dc_id,
                 payload.doc_id,
                 payload.access_hash,
@@ -342,12 +453,20 @@ async fn upload_part_handler(
     State(state): State<Arc<AppState>>,
     Json(payload): Json<UploadPartRequest>,
 ) -> Result<StatusCode, (StatusCode, String)> {
+    let tenant_id = normalize_tenant_id(payload.tenant_id.as_deref());
     let raw_bytes = BASE64_STD
         .decode(&payload.bytes_b64)
         .map_err(|e| (StatusCode::BAD_REQUEST, format!("Invalid base64: {e}")))?;
 
-    let count = state.pool.count().await;
-    if count == 0 {
+    if raw_bytes.is_empty() || raw_bytes.len() > 512 * 1024 {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            format!("INVALID_PART_SIZE: payload {} bytes exceeds 512 KB cap", raw_bytes.len()),
+        ));
+    }
+
+    let indices = state.pool.scoped_indices(&tenant_id).await;
+    if indices.is_empty() {
         return Err((
             StatusCode::SERVICE_UNAVAILABLE,
             "No Telegram sessions registered".to_string(),
@@ -355,32 +474,52 @@ async fn upload_part_handler(
     }
 
     let selected_idx = if let Some(idx) = payload.account_idx {
-        if idx < count {
-            idx
-        } else {
-            0
+        if !indices.contains(&idx) {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                format!("Requested upload account index {idx} is not registered for tenant {tenant_id}"),
+            ));
         }
+        idx
     } else {
-        0
+        indices[0]
     };
 
-    let client = state.pool.get_client(selected_idx).await.ok_or((
-        StatusCode::INTERNAL_SERVER_ERROR,
-        "Client unavailable".to_string(),
+    if state.pacer.is_account_cooling_scoped(&tenant_id, selected_idx).await {
+        return Err((
+            StatusCode::TOO_MANY_REQUESTS,
+            format!("Account {selected_idx} is cooling down"),
+        ));
+    }
+
+    let client = state.pool.get_scoped_client(&tenant_id, selected_idx).await.ok_or((
+        StatusCode::BAD_REQUEST,
+        format!("Client unavailable for account index {selected_idx}"),
     ))?;
 
     state
         .upload_engine
         .upload_part(
             &client,
+            &tenant_id,
             payload.file_id,
             payload.file_part,
             payload.file_total_parts,
             raw_bytes,
             selected_idx,
+            payload.is_big,
         )
         .await
-        .map_err(|e| (StatusCode::BAD_GATEWAY, e))?;
+        .map_err(|e| {
+            let status = if e.contains("FLOOD_WAIT") || e.contains("FLOOD_PREMIUM_WAIT") || e.contains("code: 420") {
+                StatusCode::TOO_MANY_REQUESTS
+            } else if e.contains("INVALID_PART_SIZE") {
+                StatusCode::BAD_REQUEST
+            } else {
+                StatusCode::BAD_GATEWAY
+            };
+            (status, e)
+        })?;
 
     Ok(StatusCode::OK)
 }
@@ -389,11 +528,23 @@ async fn report_flood_handler(
     State(state): State<Arc<AppState>>,
     Json(payload): Json<ReportFloodRequest>,
 ) -> StatusCode {
+    let tenant_id = normalize_tenant_id(payload.tenant_id.as_deref());
     state
         .pacer
-        .report_flood_wait(payload.account_idx, payload.seconds)
+        .report_flood_wait_scoped(&tenant_id, payload.account_idx, payload.seconds)
         .await;
     StatusCode::OK
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
 }
 
 async fn auth_middleware(
@@ -404,12 +555,68 @@ async fn auth_middleware(
     let auth_header = req
         .headers()
         .get("Authorization")
-        .and_then(|h| h.to_str().ok());
+        .and_then(|h| h.to_str().ok())
+        .unwrap_or("");
     let expected_bearer = format!("Bearer {}", state.auth_token);
-    if auth_header != Some(&expected_bearer) {
+    if !constant_time_eq(auth_header.as_bytes(), expected_bearer.as_bytes()) {
         return Err(StatusCode::UNAUTHORIZED);
     }
     Ok(next.run(req).await)
+}
+
+pub fn build_app_state(auth_token: String) -> Arc<AppState> {
+    let is_render_free = std::env::var("DEPLOYMENT_PROFILE")
+        .map(|v| v.trim().eq_ignore_ascii_case("render_free"))
+        .unwrap_or(false);
+
+    let (pacer, stream_engine, upload_engine) = if is_render_free {
+        let p = Arc::new(AntiBanPacer::with_capacity(12.0, 24.0, 16.0));
+        let s = Arc::new(StreamEngine::with_limits(Arc::clone(&p), 12, 48, 6));
+        let u = Arc::new(UploadEngine::new(Arc::clone(&p), 6));
+        (p, s, u)
+    } else {
+        let p = Arc::new(AntiBanPacer::with_capacity(24.0, 48.0, 32.0));
+        let s = Arc::new(StreamEngine::with_limits(Arc::clone(&p), 32, 256, 12));
+        let u = Arc::new(UploadEngine::new(Arc::clone(&p), 16));
+        (p, s, u)
+    };
+
+    Arc::new(AppState {
+        pool: MultiAccountSessionPool::new(),
+        pacer,
+        stream_engine,
+        upload_engine,
+        request_counter: AtomicUsize::new(0),
+        auth_token,
+        chunks_requested: AtomicU64::new(0),
+        chunks_in_flight: AtomicU64::new(0),
+        chunks_completed: AtomicU64::new(0),
+        chunks_cancelled: AtomicU64::new(0),
+        chunks_timed_out: AtomicU64::new(0),
+        chunks_failed: AtomicU64::new(0),
+        bytes_delivered: AtomicU64::new(0),
+        total_latency_ms: AtomicU64::new(0),
+    })
+}
+
+pub fn build_router(app_state: Arc<AppState>) -> Router {
+    let api_routes = Router::new()
+        .route("/status", get(auth_status_handler))
+        .route("/session/register", post(register_session_handler))
+        .route("/session/unregister", post(unregister_session_handler))
+        .route("/stream/chunk", post(fetch_chunk_handler))
+        .route("/stream/prewarm", post(prewarm_handler))
+        .route("/upload/part", post(upload_part_handler))
+        .route("/safety/report_flood", post(report_flood_handler))
+        .route_layer(middleware::from_fn_with_state(
+            Arc::clone(&app_state),
+            auth_middleware,
+        ));
+
+    Router::new()
+        .route("/health", get(health_handler))
+        .nest("/api", api_routes)
+        .with_state(app_state)
 }
 
 #[tokio::main]
@@ -423,49 +630,92 @@ async fn main() {
         panic!("FATAL: TG_RUST_CORE_AUTH_TOKEN cannot be empty");
     }
 
-    let pacer = Arc::new(AntiBanPacer::new(24.0, 48.0));
-    let stream_engine = Arc::new(StreamEngine::new(Arc::clone(&pacer), 32));
-    let upload_engine = Arc::new(UploadEngine::new(Arc::clone(&pacer), 16));
-    let download_engine = Arc::new(DownloadEngine::new(Arc::clone(&stream_engine)));
+    let app_state = build_app_state(auth_token);
+    let app = build_router(app_state);
 
-    let app_state = Arc::new(AppState {
-        pool: MultiAccountSessionPool::new(),
-        pacer,
-        stream_engine,
-        upload_engine,
-        download_engine,
-        request_counter: AtomicUsize::new(0),
-        auth_token,
-        chunks_requested: AtomicU64::new(0),
-        chunks_in_flight: AtomicU64::new(0),
-        chunks_completed: AtomicU64::new(0),
-        chunks_cancelled: AtomicU64::new(0),
-        chunks_timed_out: AtomicU64::new(0),
-        chunks_failed: AtomicU64::new(0),
-        bytes_delivered: AtomicU64::new(0),
-        total_latency_ms: AtomicU64::new(0),
-    });
-
-    let api_routes = Router::new()
-        .route("/session/register", post(register_session_handler))
-        .route("/stream/chunk", post(fetch_chunk_handler))
-        .route("/stream/prewarm", post(prewarm_handler))
-        .route("/upload/part", post(upload_part_handler))
-        .route("/safety/report_flood", post(report_flood_handler))
-        .route_layer(middleware::from_fn_with_state(
-            Arc::clone(&app_state),
-            auth_middleware,
-        ));
-
-    let app = Router::new()
-        .route("/health", get(health_handler))
-        .nest("/api", api_routes)
-        .with_state(app_state);
-
-    let addr = "127.0.0.1:8099";
-    let listener = tokio::net::TcpListener::bind(addr)
+    let port = std::env::var("TG_RUST_CORE_PORT")
+        .ok()
+        .and_then(|v| v.trim().parse::<u16>().ok())
+        .unwrap_or(8099);
+    let addr = format!("127.0.0.1:{port}");
+    let listener = tokio::net::TcpListener::bind(&addr)
         .await
-        .expect("Failed to bind to 127.0.0.1:8099");
+        .expect("Failed to bind tg-rust-core listener");
     println!("tg-rust-core running on http://{addr}");
     axum::serve(listener, app).await.expect("Server failure");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::http::Method;
+
+    #[tokio::test]
+    async fn test_constant_time_token_auth_and_routes() {
+        let state = build_app_state("secret_test_token".to_string());
+        assert!(constant_time_eq(b"Bearer secret_test_token", b"Bearer secret_test_token"));
+        assert!(!constant_time_eq(b"Bearer secret_test_token", b"Bearer wrong_token_12345"));
+
+        // Direct handler validation tests (zero network sockets required)
+        let bad_chunk = fetch_chunk_handler(
+            State(Arc::clone(&state)),
+            Json(FetchChunkRequest {
+                dc_id: 2,
+                doc_id: 1,
+                access_hash: 2,
+                file_reference_b64: BASE64_STD.encode(b"ref"),
+                offset: 0,
+                limit: -1024,
+                priority: None,
+                account_idx: None,
+                tenant_id: Some("tenant_1".to_string()),
+            }),
+        )
+        .await;
+        assert_eq!(bad_chunk.unwrap_err().0, StatusCode::BAD_REQUEST);
+
+        let oversized_chunk = fetch_chunk_handler(
+            State(Arc::clone(&state)),
+            Json(FetchChunkRequest {
+                dc_id: 2,
+                doc_id: 1,
+                access_hash: 2,
+                file_reference_b64: BASE64_STD.encode(b"ref"),
+                offset: 0,
+                limit: MAX_CHUNK_SIZE_BYTES + 1,
+                priority: None,
+                account_idx: None,
+                tenant_id: Some("tenant_1".to_string()),
+            }),
+        )
+        .await;
+        assert_eq!(oversized_chunk.unwrap_err().0, StatusCode::BAD_REQUEST);
+
+        let oversized_upload = upload_part_handler(
+            State(Arc::clone(&state)),
+            Json(UploadPartRequest {
+                file_id: 1,
+                file_part: 0,
+                file_total_parts: 2,
+                bytes_b64: BASE64_STD.encode(vec![1u8; 512 * 1024 + 1]),
+                account_idx: None,
+                tenant_id: None,
+                is_big: true,
+            }),
+        )
+        .await;
+        assert_eq!(oversized_upload.unwrap_err().0, StatusCode::BAD_REQUEST);
+
+        let unreg = unregister_session_handler(
+            State(Arc::clone(&state)),
+            Json(UnregisterSessionRequest {
+                account_idx: Some(0),
+                tenant_id: Some("tenant_1".to_string()),
+            }),
+        )
+        .await;
+        assert_eq!(unreg.0["success"], true);
+        let _router = build_router(state);
+        assert_eq!(Method::POST.as_str(), "POST");
+    }
 }

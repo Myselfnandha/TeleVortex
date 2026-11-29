@@ -1,7 +1,16 @@
 import React, { useState } from 'react';
 import { api } from '@/services/api';
+import { useApp } from '@/context/AppContext';
+import { safeCopyToClipboard } from '@/lib/clipboard';
 import { Button } from '@/components/ui/button';
-import { ShieldCheck, Lock, User, KeyRound, AlertCircle, CheckCircle2, X, Loader2, Copy } from 'lucide-react';
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogHeader,
+  DialogTitle,
+} from '@/components/ui/dialog';
+import { ShieldCheck, Lock, User, AlertCircle, Loader2, Copy } from 'lucide-react';
 
 interface MultiTenantAuthModalProps {
   isOpen: boolean;
@@ -16,6 +25,7 @@ export const MultiTenantAuthModal: React.FC<MultiTenantAuthModalProps> = ({
   onSuccess,
   canClose = true,
 }) => {
+  const { addToast } = useApp();
   const [mode, setMode] = useState<'login' | 'register'>('login');
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
@@ -24,12 +34,11 @@ export const MultiTenantAuthModal: React.FC<MultiTenantAuthModalProps> = ({
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [recoveryCodes, setRecoveryCodes] = useState<string[]>([]);
-  const [approvalCode, setApprovalCode] = useState<string | null>(null);
-
-  if (!isOpen) return null;
+  const [pendingDeviceApproval, setPendingDeviceApproval] = useState<boolean>(false);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (loading) return;
     setLoading(true);
     setError(null);
 
@@ -55,8 +64,8 @@ export const MultiTenantAuthModal: React.FC<MultiTenantAuthModalProps> = ({
           password,
           device_name: deviceName,
         });
-        if (!res.device_verified && res.approval_code) {
-          setApprovalCode(res.approval_code);
+        if (!res.device_verified) {
+          setPendingDeviceApproval(true);
         } else {
           onSuccess();
           if (canClose && onClose) {
@@ -72,53 +81,66 @@ export const MultiTenantAuthModal: React.FC<MultiTenantAuthModalProps> = ({
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 backdrop-blur-md p-4 animate-in fade-in duration-200">
-      <div className="relative w-full max-w-md bg-neutral-900 border border-neutral-800 rounded-2xl shadow-2xl p-6 text-white">
-        <div className="flex items-center justify-between pb-4 border-b border-neutral-800">
-          <div className="flex items-center gap-2">
-            <div className="w-8 h-8 rounded-lg bg-emerald-500/20 text-emerald-400 flex items-center justify-center">
+    <Dialog
+      open={isOpen}
+      onOpenChange={(val) => {
+        if (!val && canClose && onClose) {
+          onClose();
+        }
+      }}
+    >
+      <DialogContent
+        showCloseButton={canClose}
+        onEscapeKeyDown={(e) => {
+          if (!canClose) e.preventDefault();
+        }}
+        onPointerDownOutside={(e) => {
+          if (!canClose) e.preventDefault();
+        }}
+        className="sm:max-w-md bg-card border-border text-card-foreground"
+      >
+        <DialogHeader className="pb-4 border-b border-border">
+          <div className="flex items-center gap-2.5 pr-6">
+            <div className="w-8 h-8 rounded-lg bg-emerald-500/15 text-emerald-600 dark:text-emerald-400 flex items-center justify-center shrink-0">
               <ShieldCheck className="w-4 h-4" />
             </div>
             <div>
-              <h3 className="font-semibold text-lg">
+              <DialogTitle className="font-semibold text-base text-foreground">
                 {recoveryCodes.length > 0
                   ? 'Save Recovery Codes'
-                  : approvalCode
+                  : pendingDeviceApproval
                   ? 'Device Approval Required'
                   : mode === 'login'
                   ? 'Sign In to TG Power Suite'
                   : 'Create Identity'}
-              </h3>
-              <p className="text-xs text-neutral-400">TG Power Suite v3.0 Multi-Tenant Access</p>
+              </DialogTitle>
+              <DialogDescription className="text-xs text-muted-foreground">
+                TG Power Suite v3.0 Multi-Tenant Access
+              </DialogDescription>
             </div>
           </div>
-          {canClose && onClose && (
-            <button
-              onClick={onClose}
-              className="text-neutral-400 hover:text-white p-1 rounded-lg hover:bg-neutral-800"
-            >
-              <X className="w-5 h-5" />
-            </button>
-          )}
-        </div>
+        </DialogHeader>
 
         {/* Recovery codes display */}
         {recoveryCodes.length > 0 && (
-          <div className="my-6 space-y-4">
-            <div className="p-3 bg-amber-500/10 border border-amber-500/30 rounded-xl text-amber-400 text-xs">
+          <div className="my-2 space-y-4">
+            <div className="p-3 bg-amber-500/10 border border-amber-500/30 rounded-xl text-amber-800 dark:text-amber-300 text-xs">
               Save these recovery codes securely. They will never be shown again and can be used to recover your account.
             </div>
-            <div className="grid grid-cols-2 gap-2 bg-neutral-950 p-4 rounded-xl border border-neutral-800 font-mono text-xs text-emerald-400">
+            <div className="grid grid-cols-2 gap-2 bg-muted/40 p-4 rounded-xl border border-border font-mono text-xs text-emerald-700 dark:text-emerald-400">
               {recoveryCodes.map((code, idx) => (
-                <div key={idx} className="p-1.5 bg-neutral-900 rounded text-center border border-neutral-800">
+                <div key={idx} className="p-1.5 bg-background rounded text-center border border-border">
                   {code}
                 </div>
               ))}
             </div>
             <Button
-              className="w-full text-xs"
-              onClick={() => {
-                navigator.clipboard.writeText(recoveryCodes.join('\n'));
+              className="w-full text-xs cursor-pointer"
+              onClick={async () => {
+                const ok = await safeCopyToClipboard(recoveryCodes.join('\n'));
+                if (ok) {
+                  addToast({ type: 'success', title: 'Recovery Codes Copied', message: 'Store them in a safe place.' });
+                }
                 onSuccess();
                 if (canClose && onClose) {
                   onClose();
@@ -126,52 +148,58 @@ export const MultiTenantAuthModal: React.FC<MultiTenantAuthModalProps> = ({
               }}
             >
               <Copy className="w-3.5 h-3.5 mr-1.5" />
-              Copy Codes & Continue
+              Copy Codes &amp; Continue
             </Button>
           </div>
         )}
 
-        {/* Untrusted Device Approval Code */}
-        {approvalCode && recoveryCodes.length === 0 && (
-          <div className="my-6 space-y-4 text-center">
-            <div className="p-4 bg-purple-500/10 border border-purple-500/30 rounded-xl text-purple-300 text-xs text-left">
-              This device is not yet verified. Please approve it from an active trusted session or enter this code:
-            </div>
-            <div className="p-4 bg-neutral-950 rounded-xl border border-neutral-800 text-2xl font-mono tracking-widest text-purple-400 font-bold">
-              {approvalCode}
+        {/* Untrusted Device Pending Approval */}
+        {pendingDeviceApproval && recoveryCodes.length === 0 && (
+          <div className="my-2 space-y-4 text-center">
+            <div className="p-4 bg-purple-500/10 border border-purple-500/30 rounded-xl text-purple-800 dark:text-purple-300 text-xs text-left leading-relaxed">
+              This device is not yet verified. Open an active trusted session (Account Devices) or ask an administrator to approve this device before accessing media streams.
             </div>
             <Button
-              className="w-full text-xs"
+              className="w-full text-xs cursor-pointer"
               onClick={() => {
+                setPendingDeviceApproval(false);
                 onSuccess();
                 if (canClose && onClose) {
                   onClose();
                 }
               }}
             >
-              Got it
+              Continue
             </Button>
           </div>
         )}
 
         {/* Form Body */}
-        {recoveryCodes.length === 0 && !approvalCode && (
-          <form onSubmit={handleSubmit} className="my-5 space-y-3.5">
-            <div className="flex bg-neutral-800 p-1 rounded-xl">
+        {recoveryCodes.length === 0 && !pendingDeviceApproval && (
+          <form onSubmit={handleSubmit} className="my-2 space-y-3.5">
+            <div className="flex bg-muted p-1 rounded-xl">
               <button
                 type="button"
-                onClick={() => setMode('login')}
-                className={`flex-1 py-1.5 text-xs font-medium rounded-lg transition-colors ${
-                  mode === 'login' ? 'bg-neutral-700 text-white shadow' : 'text-neutral-400 hover:text-white'
+                disabled={loading}
+                onClick={() => {
+                  setMode('login');
+                  setError(null);
+                }}
+                className={`flex-1 py-1.5 text-xs font-medium rounded-lg transition-colors cursor-pointer ${
+                  mode === 'login' ? 'bg-card text-foreground shadow-xs' : 'text-muted-foreground hover:text-foreground'
                 }`}
               >
                 Sign In
               </button>
               <button
                 type="button"
-                onClick={() => setMode('register')}
-                className={`flex-1 py-1.5 text-xs font-medium rounded-lg transition-colors ${
-                  mode === 'register' ? 'bg-neutral-700 text-white shadow' : 'text-neutral-400 hover:text-white'
+                disabled={loading}
+                onClick={() => {
+                  setMode('register');
+                  setError(null);
+                }}
+                className={`flex-1 py-1.5 text-xs font-medium rounded-lg transition-colors cursor-pointer ${
+                  mode === 'register' ? 'bg-card text-foreground shadow-xs' : 'text-muted-foreground hover:text-foreground'
                 }`}
               >
                 Register
@@ -179,31 +207,35 @@ export const MultiTenantAuthModal: React.FC<MultiTenantAuthModalProps> = ({
             </div>
 
             <div className="space-y-1">
-              <label className="text-xs text-neutral-400">Username</label>
+              <label htmlFor="v3-auth-username" className="text-xs text-muted-foreground">Username</label>
               <div className="relative">
-                <User className="w-4 h-4 text-neutral-500 absolute left-3 top-3" />
+                <User className="w-4 h-4 text-muted-foreground absolute left-3 top-3" />
                 <input
+                  id="v3-auth-username"
                   type="text"
                   value={username}
                   onChange={(e) => setUsername(e.target.value)}
                   placeholder="Username"
-                  className="w-full bg-neutral-800 border border-neutral-700 rounded-xl pl-9 pr-3 py-2 text-sm text-white focus:outline-none focus:border-emerald-500"
+                  disabled={loading}
+                  className="w-full bg-background border border-input rounded-xl pl-9 pr-3 py-2 text-sm text-foreground focus:outline-none focus:border-primary"
                   required
                 />
               </div>
             </div>
 
             <div className="space-y-1">
-              <label className="text-xs text-neutral-400">Password</label>
+              <label htmlFor="v3-auth-password" className="text-xs text-muted-foreground">Password</label>
               <div className="relative">
-                <Lock className="w-4 h-4 text-neutral-500 absolute left-3 top-3" />
+                <Lock className="w-4 h-4 text-muted-foreground absolute left-3 top-3" />
                 <input
+                  id="v3-auth-password"
                   type="password"
                   value={password}
                   onChange={(e) => setPassword(e.target.value)}
-                  placeholder="Password (min 4 characters)"
-                  minLength={4}
-                  className="w-full bg-neutral-800 border border-neutral-700 rounded-xl pl-9 pr-3 py-2 text-sm text-white focus:outline-none focus:border-emerald-500"
+                  placeholder="Password (min 8 characters)"
+                  minLength={8}
+                  disabled={loading}
+                  className="w-full bg-background border border-input rounded-xl pl-9 pr-3 py-2 text-sm text-foreground focus:outline-none focus:border-primary"
                   required
                 />
               </div>
@@ -212,42 +244,46 @@ export const MultiTenantAuthModal: React.FC<MultiTenantAuthModalProps> = ({
             {mode === 'register' && (
               <>
                 <div className="space-y-1">
-                  <label className="text-xs text-neutral-400">Device Name</label>
+                  <label htmlFor="v3-auth-device" className="text-xs text-muted-foreground">Device Name</label>
                   <input
+                    id="v3-auth-device"
                     type="text"
                     value={deviceName}
                     onChange={(e) => setDeviceName(e.target.value)}
                     placeholder="e.g. My Laptop"
-                    className="w-full bg-neutral-800 border border-neutral-700 rounded-xl px-3 py-2 text-sm text-white focus:outline-none focus:border-emerald-500"
+                    disabled={loading}
+                    className="w-full bg-background border border-input rounded-xl px-3 py-2 text-sm text-foreground focus:outline-none focus:border-primary"
                   />
                 </div>
                 <div className="space-y-1">
-                  <label className="text-xs text-neutral-400">Admin Bootstrap Token (Optional)</label>
+                  <label htmlFor="v3-auth-bootstrap" className="text-xs text-muted-foreground">Admin Bootstrap Token (Optional)</label>
                   <input
+                    id="v3-auth-bootstrap"
                     type="password"
                     value={bootstrapToken}
                     onChange={(e) => setBootstrapToken(e.target.value)}
                     placeholder="Leave empty unless configuring first admin"
-                    className="w-full bg-neutral-800 border border-neutral-700 rounded-xl px-3 py-2 text-sm text-white focus:outline-none focus:border-emerald-500"
+                    disabled={loading}
+                    className="w-full bg-background border border-input rounded-xl px-3 py-2 text-sm text-foreground focus:outline-none focus:border-primary"
                   />
                 </div>
               </>
             )}
 
             {error && (
-              <div className="p-3 bg-rose-500/10 border border-rose-500/30 rounded-xl text-rose-400 text-xs flex items-center gap-2">
+              <div className="p-3 bg-destructive/10 border border-destructive/20 rounded-xl text-destructive text-xs flex items-center gap-2">
                 <AlertCircle className="w-4 h-4 shrink-0" />
                 <span>{error}</span>
               </div>
             )}
 
-            <Button type="submit" disabled={loading} className="w-full text-xs mt-2">
+            <Button type="submit" disabled={loading} className="w-full text-xs mt-2 cursor-pointer">
               {loading && <Loader2 className="w-4 h-4 animate-spin mr-1.5" />}
               {mode === 'login' ? 'Sign In' : 'Create Identity'}
             </Button>
           </form>
         )}
-      </div>
-    </div>
+      </DialogContent>
+    </Dialog>
   );
 };

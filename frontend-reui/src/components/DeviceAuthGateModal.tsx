@@ -1,7 +1,8 @@
-import React, { useState, useEffect } from 'react';
-import { Shield, KeyRound, Eye, EyeOff, CheckCircle2, Lock, AlertCircle, ArrowRight } from 'lucide-react';
+import React, { useState } from 'react';
+import { Shield, KeyRound, Eye, EyeOff, Lock, AlertCircle, ArrowRight } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
+import { Checkbox } from '@/components/ui/checkbox';
 import {
   Dialog,
   DialogContent,
@@ -23,23 +24,15 @@ export const DeviceAuthGateModal: React.FC<DeviceAuthGateModalProps> = ({
   onSuccess,
 }) => {
   const { addToast, refreshAuth } = useApp();
-  const [tokenInput, setTokenInput] = useState('');
+  const [tokenInput, setTokenInput] = useState(() => api.getStoredToken());
   const [showToken, setShowToken] = useState(false);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [rememberDevice, setRememberDevice] = useState(true);
 
-  useEffect(() => {
-    if (isOpen) {
-      const existing = api.getStoredToken();
-      if (existing) {
-        setTokenInput(existing);
-      }
-    }
-  }, [isOpen]);
-
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (loading) return;
     const token = tokenInput.trim();
     if (!token) {
       setError('Please enter your API Security Key');
@@ -106,12 +99,16 @@ export const DeviceAuthGateModal: React.FC<DeviceAuthGateModalProps> = ({
           )}
 
           <div className="space-y-1.5">
-            <label className="text-[11px] font-semibold uppercase tracking-wider text-muted-foreground flex items-center gap-1.5">
+            <label
+              htmlFor="device-gate-token"
+              className="text-[11px] font-semibold uppercase tracking-wider text-muted-foreground flex items-center gap-1.5"
+            >
               <KeyRound className="w-3.5 h-3.5 text-primary" />
               <span>Security Token</span>
             </label>
             <div className="relative">
               <Input
+                id="device-gate-token"
                 type={showToken ? 'text' : 'password'}
                 placeholder="Paste API_AUTH_TOKEN here..."
                 value={tokenInput}
@@ -126,8 +123,8 @@ export const DeviceAuthGateModal: React.FC<DeviceAuthGateModalProps> = ({
               <button
                 type="button"
                 onClick={() => setShowToken(!showToken)}
-                className="absolute right-2.5 top-1/2 -translate-y-1/2 text-muted-foreground hover:text-foreground transition-colors cursor-pointer p-1"
-                tabIndex={-1}
+                aria-label={showToken ? 'Hide security token' : 'Show security token'}
+                className="absolute right-2.5 top-1/2 -translate-y-1/2 text-muted-foreground hover:text-foreground transition-colors cursor-pointer p-1 rounded focus-visible:ring-2 focus-visible:ring-primary focus-visible:outline-none"
               >
                 {showToken ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
               </button>
@@ -135,12 +132,11 @@ export const DeviceAuthGateModal: React.FC<DeviceAuthGateModalProps> = ({
           </div>
 
           <div className="flex items-center justify-between text-xs text-muted-foreground py-0.5">
-            <label className="flex items-center gap-2 cursor-pointer select-none">
-              <input
-                type="checkbox"
+            <label htmlFor="device-gate-remember" className="flex items-center gap-2 cursor-pointer select-none">
+              <Checkbox
+                id="device-gate-remember"
                 checked={rememberDevice}
-                onChange={(e) => setRememberDevice(e.target.checked)}
-                className="rounded border-border accent-primary cursor-pointer w-3.5 h-3.5"
+                onCheckedChange={(checked) => setRememberDevice(checked === true)}
               />
               <span>Remember this device</span>
             </label>
@@ -167,7 +163,7 @@ export const DeviceAuthGateModal: React.FC<DeviceAuthGateModalProps> = ({
           </Button>
 
           <p className="text-[10px] text-center text-muted-foreground/70 leading-relaxed pt-1">
-            Tip: You can also bookmark <code className="text-foreground/80 font-mono">https://your-domain.com/?token=YOUR_KEY</code> to auto-login.
+            Security keys are stored only in session storage and verified via HttpOnly device cookies.
           </p>
         </form>
       </DialogContent>

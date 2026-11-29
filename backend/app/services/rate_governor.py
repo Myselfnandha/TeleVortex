@@ -51,31 +51,36 @@ class RateGovernor:
         self._last_ramp_time: float = time.monotonic()
         self._client_cooldowns: Dict[int, float] = {}
 
-    def configure_for_tier(self, is_premium: bool, secondary_premium: Optional[bool] = None):
-        """Auto-tunes token bucket and AIMD limits based on account tier(s) to maximize throughput and prevent FloodWaits."""
-        tier_state = (bool(is_premium), bool(secondary_premium) if secondary_premium is not None else None)
+    def configure_for_tier(
+        self,
+        is_premium: bool,
+        secondary_premium: Optional[bool] = None,
+        extra_premiums: Optional[list[bool]] = None,
+    ):
+        """Auto-tunes token bucket and AIMD limits based on up to 3 active account tiers."""
+        extras_tuple = tuple(bool(p) for p in (extra_premiums or []))
+        tier_state = (
+            bool(is_premium),
+            bool(secondary_premium) if secondary_premium is not None else None,
+            extras_tuple,
+        )
         if getattr(self, "_current_tier_state", None) == tier_state:
             return
         self._current_tier_state = tier_state
 
+        active_tiers = [bool(is_premium)]
         if secondary_premium is not None:
-            # Multi-Account Turbo Pooling: Combine capacity from both accounts
-            r1 = 24.0 if is_premium else 4.5
-            min1 = 12.0 if is_premium else 1.8
-            max1 = 32.0 if is_premium else 6.5
-            cap1 = 6.0 if is_premium else 1.5
+            active_tiers.append(bool(secondary_premium))
+        active_tiers.extend(extras_tuple)
 
-            r2 = 24.0 if secondary_premium else 4.5
-            min2 = 12.0 if secondary_premium else 1.8
-            max2 = 32.0 if secondary_premium else 6.5
-            cap2 = 6.0 if secondary_premium else 1.5
-
-            self._rate = r1 + r2
-            self._min_rate = min1 + min2
-            self._max_rate = max1 + max2
-            self._capacity = cap1 + cap2
+        if len(active_tiers) > 1:
+            # Multi-Account Turbo Pooling: aggregate per-account capacity (up to 3 accounts)
+            self._rate = sum(24.0 if prem else 4.5 for prem in active_tiers)
+            self._min_rate = sum(12.0 if prem else 1.8 for prem in active_tiers)
+            self._max_rate = sum(32.0 if prem else 6.5 for prem in active_tiers)
+            self._capacity = sum(6.0 if prem else 1.5 for prem in active_tiers)
             logger.info(
-                f"⚡ RateGovernor: Configured for Multi-Account Turbo "
+                f"⚡ RateGovernor: Configured for {len(active_tiers)}-Account Turbo "
                 f"({self._min_rate:.1f}-{self._max_rate:.1f} MB/s ceiling, target: {self._rate:.1f} MB/s, burst cap: {self._capacity:.1f}MB)."
             )
         elif is_premium:
@@ -97,26 +102,28 @@ class RateGovernor:
             return self.is_cooling_down
         cid = id(client)
         until = self._client_cooldowns.get(cid, 0.0)
-        if until > 0 and time.monotonic() < until:
-            return True
+        now = time.monotonic()
+        if until > 0:
+            if now < until:
+                return True
+            self._client_cooldowns.pop(cid, None)
         return False
 
     @property
     def is_cooling_down(self) -> bool:
-        if self._cooldown_until <= 0.0:
-            return False
-        if self._cooldown_until > 1_000_000_000:
-            return time.time() < self._cooldown_until
-        if getattr(self, "_cooldown_until_mono", 0.0) > 0:
-            return time.monotonic() < self._cooldown_until_mono
-        return True
+        mono = getattr(self, "_cooldown_until_mono", 0.0)
+        if mono > 0 and time.monotonic() < mono:
+            return True
+        if self._cooldown_until > 1_000_000_000 and time.time() < self._cooldown_until:
+            return True
+        return False
 
     @property
     def cooldown_seconds_remaining(self) -> int:
         if not self.is_cooling_down:
             return 0
         mono = getattr(self, "_cooldown_until_mono", 0.0)
-        if mono > 0:
+        if mono > 0 and time.monotonic() < mono:
             rem_mono = mono - time.monotonic()
             if rem_mono > 0:
                 return max(0, int(rem_mono))
@@ -128,6 +135,23 @@ class RateGovernor:
     @property
     def reason(self) -> str:
         return self._cooldown_reason if self.is_cooling_down else "Normal"
+
+    def _prune_expired_client_cooldowns(self) -> None:
+        now = time.monotonic()
+        expired = [cid for cid, until in self._client_cooldowns.items() if now >= until]
+        for cid in expired:
+            self._client_cooldowns.pop(cid, None)
+
+    async def stop(self) -> None:
+        task = self._release_task
+        self._release_task = None
+        if task and not task.done():
+            task.cancel()
+            try:
+                await asyncio.gather(task, return_exceptions=True)
+            except Exception:
+                pass
+        self._cooldown_event.set()
 
     @property
     def current_rate_limit_mbs(self) -> float:
@@ -164,15 +188,32 @@ class RateGovernor:
         until_wall = now_wall + cooldown_sec
 
         if client is not None:
+            self._prune_expired_client_cooldowns()
             cid = id(client)
-            self._client_cooldowns[cid] = until_mono
-            if all_clients_in_pool:
+            self._client_cooldowns[cid] = max(self._client_cooldowns.get(cid, 0.0), until_mono)
+            slot = getattr(client, "_turbo_slot", None)
+            if isinstance(slot, int) and slot >= 1:
+                acc_idx = slot - 1
+            elif all_clients_in_pool and client in all_clients_in_pool:
+                acc_idx = all_clients_in_pool.index(client)
+            else:
+                acc_idx = None
+            if acc_idx is not None:
                 try:
-                    if client in all_clients_in_pool:
-                        acc_idx = all_clients_in_pool.index(client)
-                        from app.services.rust_bridge import rust_bridge
-                        loop = asyncio.get_running_loop()
-                        loop.create_task(rust_bridge.report_flood(acc_idx, cooldown_sec))
+                    import uuid as _uuid_mod
+                    from app.services.rust_bridge import rust_bridge
+                    raw_t_uid = getattr(client, "_tenant_user_id", None)
+                    t_uid = (
+                        str(raw_t_uid).strip()
+                        if isinstance(raw_t_uid, (str, _uuid_mod.UUID)) and str(raw_t_uid).strip() not in ("", "default", "None")
+                        else None
+                    )
+                    from app.task_utils import spawn_background_task
+                    spawn_background_task(
+                        rust_bridge.report_flood(acc_idx, cooldown_sec, tenant_id=t_uid),
+                        name=f"rust_report_flood_{acc_idx}",
+                        task_logger=logger,
+                    )
                 except Exception:
                     pass
             if all_clients_in_pool and len(all_clients_in_pool) > 1:
@@ -249,18 +290,28 @@ class RateGovernor:
         return self.cooldown_seconds_remaining
 
     async def wait_if_cooling_down(self, client: Any = None):
-        """Workers call this before executing MTProto requests to pause cleanly if cooldown is active."""
-        while self.is_client_cooling_down(client) if client else self.is_cooling_down:
-            rem = self.client_cooldown_remaining(client) if client else self.cooldown_seconds_remaining
-            rem = max(0.1, float(rem))
-            logger.debug(f"Worker waiting on RateGovernor gate ({rem:.1f}s remaining, client={id(client) if client else 'global'})...")
+        """Workers call this before executing MTProto requests to pause cleanly without busy-spinning."""
+        if client is not None:
+            while self.is_client_cooling_down(client):
+                rem = self.client_cooldown_remaining(client)
+                rem = max(0.1, float(rem))
+                logger.debug(f"Worker waiting on client RateGovernor cooldown ({rem:.1f}s remaining, client={id(client)})...")
+                if not self._cooldown_event.is_set():
+                    try:
+                        await asyncio.wait_for(self._cooldown_event.wait(), timeout=rem)
+                    except asyncio.TimeoutError:
+                        pass
+                else:
+                    # Per-client cooldown isolated from global gate: sleep cleanly instead of spinning
+                    await asyncio.sleep(min(rem, 1.0))
+        while self.is_cooling_down:
+            rem = max(0.1, float(self.cooldown_seconds_remaining))
+            logger.debug(f"Worker waiting on RateGovernor gate ({rem:.1f}s remaining, global)...")
             try:
                 await asyncio.wait_for(self._cooldown_event.wait(), timeout=rem)
             except asyncio.TimeoutError:
                 pass
-            if client and not self.is_client_cooling_down(client):
-                break
-            if not client and not self.is_cooling_down:
+            if not self.is_cooling_down:
                 break
         if not self.is_cooling_down and not self._cooldown_event.is_set():
             self._cooldown_event.set()

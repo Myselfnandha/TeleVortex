@@ -20,7 +20,8 @@ DEFAULT_LIBRARY_DIR = Path.home() / "Videos" / "Telegram_Cinema"
 
 class StreamSaverService:
     def __init__(self):
-        self._enabled = bool(AUTO_SAVE_STREAM)
+        from app.services.app_settings_store import get_bool_setting
+        self._enabled = get_bool_setting("offline_saver_enabled", default=bool(AUTO_SAVE_STREAM))
         self._library_dir = DEFAULT_LIBRARY_DIR
         self._init_dirs()
 
@@ -37,6 +38,13 @@ class StreamSaverService:
 
     def set_enabled(self, enabled: bool):
         self._enabled = bool(enabled)
+        try:
+            from app.services.app_settings_store import set_setting
+            from app.config import save_env_dict
+            set_setting("offline_saver_enabled", self._enabled)
+            save_env_dict({"TG_AUTO_SAVE_STREAM": "true" if self._enabled else "false"})
+        except Exception as e:
+            logger.warning(f"Failed to persist offline_saver setting: {e}")
         logger.info(f"Offline Stream-to-Disk Cacher: {'Enabled' if self._enabled else 'Disabled'}")
 
     def get_organized_path(self, filename: str) -> Path:
@@ -66,10 +74,22 @@ class StreamSaverService:
             target_dir.mkdir(parents=True, exist_ok=True)
             return target_dir / clean_fn
 
-    def _sync_subtitles_to_library(self, filename: str, target_dir: Path):
+    def _scoped_target_dir(self, sub_folder: Path, user_id: Optional[Any] = None) -> Path:
+        if user_id:
+            clean_uid = "".join(c for c in str(user_id) if c.isalnum() or c in "-_") or "tenant"
+            return self._library_dir / f"tenant_{clean_uid}" / sub_folder.relative_to(self._library_dir)
+        return sub_folder
+
+    def _sync_subtitles_to_library(self, filename: str, target_dir: Path, user_id: Optional[Any] = None):
         """Copies any cached subtitles (.srt) to the media directory for instant playback in offline media players."""
         try:
-            cached_sub = subtitle_service.get_cached_subtitle(filename)
+            lookup_name = filename
+            if user_id:
+                clean_uid = "".join(c for c in str(user_id) if c.isalnum() or c in "-_") or "tenant"
+                lookup_name = f"u_{clean_uid}_{filename}"
+            cached_sub = subtitle_service.get_cached_subtitle(lookup_name)
+            if not cached_sub and not user_id:
+                cached_sub = subtitle_service.get_cached_subtitle(filename)
             if cached_sub and cached_sub.exists():
                 clean_stem = "".join([c for c in Path(filename).stem if (c.isalnum() or c in " .-_()")]).strip() or "subtitle"
                 dest_sub = target_dir / f"{clean_stem}.srt"
@@ -80,7 +100,14 @@ class StreamSaverService:
         except Exception as e:
             logger.debug(f"Subtitle sync notice: {e}")
 
-    def save_completed_stream(self, chat_id: str, message_id: int, total_file_size: int, filename: str) -> Optional[Path]:
+    def save_completed_stream(
+        self,
+        chat_id: str,
+        message_id: int,
+        total_file_size: int,
+        filename: str,
+        user_id: Optional[Any] = None,
+    ) -> Optional[Path]:
         """
         Checks if stream is complete and saves an organized copy into the local library.
         Supports both direct cache hardlink/copy and block assembly.
@@ -89,10 +116,14 @@ class StreamSaverService:
             return None
 
         target_file = self.get_organized_path(filename)
+        if user_id:
+            scoped_dir = self._scoped_target_dir(target_file.parent, user_id=user_id)
+            scoped_dir.mkdir(parents=True, exist_ok=True)
+            target_file = scoped_dir / target_file.name
         target_dir = target_file.parent
 
         # 1. If complete cached file was already assembled by stream_cache_service
-        cached_file = stream_cache_service.get_cached_file(str(chat_id), message_id)
+        cached_file = stream_cache_service.get_cached_file(str(chat_id), message_id, user_id=user_id)
         if cached_file and cached_file.exists() and cached_file.stat().st_size == total_file_size:
             if not (target_file.exists() and target_file.stat().st_size == total_file_size):
                 try:
@@ -105,30 +136,30 @@ class StreamSaverService:
                 except Exception as e:
                     logger.warning(f"Could not link/copy cached file to library: {e}")
                     return None
-            self._sync_subtitles_to_library(filename, target_dir)
+            self._sync_subtitles_to_library(filename, target_dir, user_id=user_id)
             return target_file
 
         # 2. Check if all discrete 10MB blocks exist on disk
         total_blocks = (total_file_size + BLOCK_SIZE - 1) // BLOCK_SIZE
         for i in range(total_blocks):
             expected = min(BLOCK_SIZE, total_file_size - (i * BLOCK_SIZE))
-            if not stream_cache_service.has_block(str(chat_id), message_id, i, expected):
+            if not stream_cache_service.has_block(str(chat_id), message_id, i, expected, user_id=user_id):
                 return None
 
         if target_file.exists() and target_file.stat().st_size == total_file_size:
-            self._sync_subtitles_to_library(filename, target_dir)
+            self._sync_subtitles_to_library(filename, target_dir, user_id=user_id)
             return target_file
 
         tmp_target = target_file.with_suffix(".saving")
         try:
             with open(tmp_target, "wb") as out_f:
                 for i in range(total_blocks):
-                    block_file = stream_cache_service.get_block_path(str(chat_id), message_id, i)
+                    block_file = stream_cache_service.get_block_path(str(chat_id), message_id, i, user_id=user_id)
                     with open(block_file, "rb") as bf:
                         shutil.copyfileobj(bf, out_f, length=1024 * 1024)
             tmp_target.rename(target_file)
             logger.info(f"🎬 Saved offline copy to library: {target_file}")
-            self._sync_subtitles_to_library(filename, target_dir)
+            self._sync_subtitles_to_library(filename, target_dir, user_id=user_id)
             return target_file
         except Exception as e:
             logger.warning(f"Could not save offline stream to library: {e}")

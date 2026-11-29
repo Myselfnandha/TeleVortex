@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useState } from 'react';
 import type { UploadHistoryItem } from '@/types';
 import { api } from '@/services/api';
 import { cleanFileName, formatBytes } from '@/lib/formatters';
+import { safeCopyToClipboard } from '@/lib/clipboard';
 import { useApp } from '@/context/AppContext';
 import {
   createColumnHelper,
@@ -17,17 +18,16 @@ import { DataGridPagination } from '@/components/reui/data-grid/data-grid-pagina
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Badge } from '@/components/ui/badge';
+import { InlineSelect } from '@/components/ui/inline-select';
 import { Skeleton } from '@/components/ui/skeleton';
 import {
   AlertTriangle,
   ArrowDownUp,
   Clock,
   Copy,
-  Download,
   FileSpreadsheet,
   FileText,
   RefreshCw,
-  RotateCcw,
   Search,
   Trash2,
 } from 'lucide-react';
@@ -35,33 +35,46 @@ import {
 const columnHelper = createColumnHelper<DataGridFeatures, UploadHistoryItem>();
 
 export const HistoryView: React.FC<{ isDocked?: boolean }> = ({ isDocked = false }) => {
-  const { addToast, setUploadQueue } = useApp();
+  const { addToast, v3User } = useApp();
   const [history, setHistory] = useState<UploadHistoryItem[]>([]);
   const [loading, setLoading] = useState(false);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [clearing, setClearing] = useState(false);
+  const [confirmClear, setConfirmClear] = useState(false);
   const [globalFilter, setGlobalFilter] = useState('');
   const [statusFilter, setStatusFilter] = useState<string>('all');
   const [sortBy, setSortBy] = useState<'date_desc' | 'date_asc' | 'size_desc' | 'name'>('date_desc');
 
   const loadHistory = async () => {
     setLoading(true);
+    setLoadError(null);
     try {
       const data = await api.getHistory();
       setHistory(data || []);
     } catch (e: any) {
-      console.debug('Failed to load history:', e);
+      setLoadError(e?.message || 'Failed to load transfer history.');
     } finally {
       setLoading(false);
     }
   };
 
   useEffect(() => {
-    loadHistory();
+    let active = true;
+    const timer = setTimeout(() => {
+      if (active) {
+        void loadHistory();
+      }
+    }, 0);
+    return () => {
+      active = false;
+      clearTimeout(timer);
+    };
   }, []);
 
   const handleClearHistory = async () => {
-    if (!window.confirm('Are you sure you want to permanently clear transfer history?')) {
-      return;
-    }
+    if (clearing) return;
+    setClearing(true);
+    setConfirmClear(false);
     try {
       const res = await api.clearHistory();
       setHistory([]);
@@ -72,20 +85,28 @@ export const HistoryView: React.FC<{ isDocked?: boolean }> = ({ isDocked = false
       });
     } catch (err: any) {
       addToast({ type: 'error', title: 'Error', message: err.message });
+    } finally {
+      setClearing(false);
     }
+  };
+
+  const escapeCsvCell = (value: unknown): string => {
+    const str = String(value ?? '');
+    const neutralized = /^[=+\-@\t\r]/.test(str) ? `'${str}` : str;
+    return `"${neutralized.replace(/"/g, '""')}"`;
   };
 
   const handleExportCsv = () => {
     if (history.length === 0) return;
     const headers = ['ID', 'Filename', 'File Size (Bytes)', 'Destination', 'Status', 'Date', 'Error'];
     const rows = history.map((item) => [
-      `"${item.id}"`,
-      `"${item.filename.replace(/"/g, '""')}"`,
+      escapeCsvCell(item.id),
+      escapeCsvCell(item.filename),
       item.file_size,
-      `"${(item.chat_name || item.chat_id).replace(/"/g, '""')}"`,
-      item.status,
-      `"${item.created_at}"`,
-      `"${(item.error_message || '').replace(/"/g, '""')}"`,
+      escapeCsvCell(item.chat_name || item.chat_id),
+      escapeCsvCell(item.status),
+      escapeCsvCell(item.created_at),
+      escapeCsvCell(item.error_message || ''),
     ]);
 
     const csvContent = [headers.join(','), ...rows.map((r) => r.join(','))].join('\n');
@@ -97,6 +118,7 @@ export const HistoryView: React.FC<{ isDocked?: boolean }> = ({ isDocked = false
     document.body.appendChild(link);
     link.click();
     link.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
 
     addToast({
       type: 'success',
@@ -222,16 +244,27 @@ export const HistoryView: React.FC<{ isDocked?: boolean }> = ({ isDocked = false
                     variant="ghost"
                     size="icon"
                     className="w-7 h-7 text-muted-foreground hover:text-foreground cursor-pointer"
-                    onClick={() => {
-                      const url = `${window.location.origin}/dl/${encodeURIComponent(item.chat_id)}/${item.message_id}/${encodeURIComponent(item.filename)}`;
-                      navigator.clipboard.writeText(url);
+                    onClick={async () => {
+                      if (!item.message_id) return;
+                      const url = await api.buildMediaAccessUrl(
+                        'dl',
+                        item.chat_id,
+                        item.message_id,
+                        item.filename,
+                        Boolean(v3User),
+                        'download',
+                      );
+                      const ok = await safeCopyToClipboard(url);
                       addToast({
-                        type: 'success',
-                        title: 'Link Copied',
-                        message: 'Direct transfer link copied to clipboard.',
+                        type: ok ? 'success' : 'error',
+                        title: ok ? 'Link Copied' : 'Copy Failed',
+                        message: ok
+                          ? 'Direct transfer link copied to clipboard.'
+                          : 'Could not access clipboard.',
                       });
                     }}
                     title="Copy Direct Link"
+                    aria-label={`Copy link for ${cleanFileName(item.filename)}`}
                   >
                     <Copy className="w-3.5 h-3.5" />
                   </Button>
@@ -241,7 +274,7 @@ export const HistoryView: React.FC<{ isDocked?: boolean }> = ({ isDocked = false
           },
         }),
       ]),
-    [addToast]
+    [addToast, v3User]
   );
 
   const table = useTable({
@@ -263,13 +296,50 @@ export const HistoryView: React.FC<{ isDocked?: boolean }> = ({ isDocked = false
               className="pl-7.5 h-7 text-xs bg-muted/30"
             />
           </div>
-          <Button variant="ghost" size="icon" onClick={loadHistory} className="h-7 w-7 shrink-0 cursor-pointer">
+          <Button
+            variant="ghost"
+            size="icon"
+            onClick={loadHistory}
+            disabled={loading}
+            aria-label="Refresh history"
+            className="h-7 w-7 shrink-0 cursor-pointer"
+          >
             <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
           </Button>
           {history.length > 0 && (
-            <Button variant="ghost" size="icon" onClick={handleClearHistory} className="h-7 w-7 text-destructive shrink-0 cursor-pointer" title="Clear All History">
-              <Trash2 className="w-3.5 h-3.5" />
-            </Button>
+            confirmClear ? (
+              <div className="flex items-center gap-1 shrink-0">
+                <Button
+                  variant="destructive"
+                  size="sm"
+                  onClick={handleClearHistory}
+                  disabled={clearing}
+                  className="h-7 px-2 text-[10px] cursor-pointer"
+                >
+                  Confirm
+                </Button>
+                <Button
+                  variant="outline"
+                  size="sm"
+                  onClick={() => setConfirmClear(false)}
+                  disabled={clearing}
+                  className="h-7 px-1.5 text-[10px] cursor-pointer"
+                >
+                  Cancel
+                </Button>
+              </div>
+            ) : (
+              <Button
+                variant="ghost"
+                size="icon"
+                onClick={() => setConfirmClear(true)}
+                aria-label="Clear all history"
+                className="h-7 w-7 text-destructive shrink-0 cursor-pointer"
+                title="Clear All History"
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+              </Button>
+            )
           )}
         </div>
 
@@ -282,8 +352,10 @@ export const HistoryView: React.FC<{ isDocked?: boolean }> = ({ isDocked = false
             ] as const
           ).map((tab) => (
             <button
+              type="button"
               key={tab.id}
               onClick={() => setStatusFilter(tab.id)}
+              aria-pressed={statusFilter === tab.id}
               className={`text-[11px] px-2 py-0.5 rounded-full transition-colors cursor-pointer shrink-0 ${
                 statusFilter === tab.id
                   ? 'bg-primary text-primary-foreground font-semibold shadow-2xs'
@@ -299,7 +371,17 @@ export const HistoryView: React.FC<{ isDocked?: boolean }> = ({ isDocked = false
         </div>
 
         <div className="flex-1 min-h-0 overflow-y-auto space-y-1.5 pr-0.5 scrollbar-thin">
-          {loading && history.length === 0 ? (
+          {loadError ? (
+            <div className="p-3 rounded-xl border border-destructive/25 bg-destructive/10 text-destructive text-xs flex flex-col gap-2">
+              <div className="flex items-center gap-1.5">
+                <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                <span>{loadError}</span>
+              </div>
+              <Button size="sm" variant="outline" onClick={loadHistory} className="h-7 text-xs self-start cursor-pointer">
+                Retry
+              </Button>
+            </div>
+          ) : loading && history.length === 0 ? (
             <div className="space-y-2 p-2">
               <Skeleton className="h-12 w-full rounded-xl" />
               <Skeleton className="h-12 w-full rounded-xl" />
@@ -331,7 +413,7 @@ export const HistoryView: React.FC<{ isDocked?: boolean }> = ({ isDocked = false
                     <Badge
                       variant={isDone ? 'outline' : isFailed ? 'destructive' : 'secondary'}
                       className={`text-[9px] px-1.5 py-0 shrink-0 ${
-                        isDone ? 'bg-emerald-500/10 text-emerald-400 border-emerald-500/20' : ''
+                        isDone ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-400 border-emerald-500/30' : ''
                       }`}
                     >
                       {item.status}
@@ -380,7 +462,7 @@ export const HistoryView: React.FC<{ isDocked?: boolean }> = ({ isDocked = false
               disabled={history.length === 0}
               className="h-9 text-xs gap-1.5 cursor-pointer"
             >
-              <FileSpreadsheet className="w-3.5 h-3.5 text-emerald-400" />
+              <FileSpreadsheet className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
               <span>Export CSV</span>
             </Button>
             <Button
@@ -394,15 +476,38 @@ export const HistoryView: React.FC<{ isDocked?: boolean }> = ({ isDocked = false
               Refresh
             </Button>
             {history.length > 0 && (
-              <Button
-                variant="destructive"
-                size="sm"
-                onClick={handleClearHistory}
-                className="h-9 text-xs gap-1.5 cursor-pointer"
-              >
-                <Trash2 className="w-3.5 h-3.5" />
-                <span>Clear History</span>
-              </Button>
+              confirmClear ? (
+                <div className="flex items-center gap-1.5">
+                  <Button
+                    variant="destructive"
+                    size="sm"
+                    onClick={handleClearHistory}
+                    disabled={clearing}
+                    className="h-9 text-xs cursor-pointer"
+                  >
+                    {clearing ? 'Clearing...' : 'Confirm Clear'}
+                  </Button>
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    onClick={() => setConfirmClear(false)}
+                    disabled={clearing}
+                    className="h-9 text-xs cursor-pointer"
+                  >
+                    Cancel
+                  </Button>
+                </div>
+              ) : (
+                <Button
+                  variant="destructive"
+                  size="sm"
+                  onClick={() => setConfirmClear(true)}
+                  className="h-9 text-xs gap-1.5 cursor-pointer"
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                  <span>Clear History</span>
+                </Button>
+              )
             )}
           </div>
         </div>
@@ -418,9 +523,11 @@ export const HistoryView: React.FC<{ isDocked?: boolean }> = ({ isDocked = false
               ] as const
             ).map((tab) => (
               <button
+                type="button"
                 key={tab.id}
                 onClick={() => setStatusFilter(tab.id)}
-                className={`text-xs px-3 py-1.5 rounded-lg transition-colors cursor-pointer ${
+                aria-pressed={statusFilter === tab.id}
+                className={`text-xs px-3 py-1.5 rounded-lg transition-colors cursor-pointer shrink-0 ${
                   statusFilter === tab.id
                     ? 'bg-primary text-primary-foreground font-semibold shadow-sm'
                     : 'bg-muted/40 text-muted-foreground hover:text-foreground hover:bg-muted'
@@ -431,20 +538,21 @@ export const HistoryView: React.FC<{ isDocked?: boolean }> = ({ isDocked = false
             ))}
           </div>
 
-          <div className="flex items-center gap-2">
+          <div className="flex items-center gap-2 flex-wrap sm:flex-nowrap">
             {/* Sort Dropdown */}
-            <div className="flex items-center gap-1.5 px-2.5 py-1 rounded-lg border border-border bg-background text-xs">
-              <ArrowDownUp className="w-3.5 h-3.5 text-muted-foreground" />
-              <select
+            <div className="flex items-center gap-1.5 px-2.5 h-8 rounded-lg border border-border bg-background text-xs">
+              <ArrowDownUp className="w-3.5 h-3.5 text-muted-foreground shrink-0" />
+              <InlineSelect
+                ariaLabel="Sort transfer history"
                 value={sortBy}
-                onChange={(e) => setSortBy(e.target.value as any)}
-                className="bg-transparent text-xs font-medium focus:outline-none cursor-pointer"
-              >
-                <option value="date_desc" className="bg-card text-foreground">Newest First</option>
-                <option value="date_asc" className="bg-card text-foreground">Oldest First</option>
-                <option value="size_desc" className="bg-card text-foreground">Largest Size</option>
-                <option value="name" className="bg-card text-foreground">Filename (A-Z)</option>
-              </select>
+                onValueChange={(val) => setSortBy(val)}
+                options={[
+                  { value: 'date_desc', label: 'Newest First' },
+                  { value: 'date_asc', label: 'Oldest First' },
+                  { value: 'size_desc', label: 'Largest Size' },
+                  { value: 'name', label: 'Filename (A-Z)' },
+                ]}
+              />
             </div>
 
             <div className="relative w-full sm:w-60">
@@ -462,7 +570,19 @@ export const HistoryView: React.FC<{ isDocked?: boolean }> = ({ isDocked = false
 
       {/* ReUI DataGrid Container */}
       <div className="rounded-2xl border border-border/70 bg-card/85 backdrop-blur-md overflow-hidden shadow-sm">
-        {loading && history.length === 0 ? (
+        {loadError ? (
+          <div className="p-8 text-center space-y-3">
+            <div className="inline-flex items-center gap-2 px-3 py-2 rounded-xl bg-destructive/10 border border-destructive/20 text-destructive text-xs">
+              <AlertTriangle className="w-4 h-4 shrink-0" />
+              <span>{loadError}</span>
+            </div>
+            <div>
+              <Button size="sm" variant="outline" onClick={loadHistory} className="text-xs cursor-pointer">
+                Retry
+              </Button>
+            </div>
+          </div>
+        ) : loading && history.length === 0 ? (
           <div className="p-8 space-y-3">
             {Array.from({ length: 5 }).map((_, i) => (
               <Skeleton key={i} className="h-10 w-full rounded-lg" />

@@ -46,8 +46,12 @@ async def test_sync_tier_limits_lifecycle():
     orig_sec = TelegramClientManager._secondary_client
     orig_sec_ready = TelegramClientManager._is_secondary_ready
     orig_sec_me = TelegramClientManager._cached_secondary_me
+    orig_extra = dict(TelegramClientManager._extra_clients)
+    orig_extra_me = dict(TelegramClientManager._cached_extra_me)
 
     try:
+        TelegramClientManager._extra_clients.clear()
+        TelegramClientManager._cached_extra_me.clear()
         TelegramClientManager._client = MagicMock()
         TelegramClientManager._is_ready = True
         TelegramClientManager._cached_me = {"id": 101, "is_premium": True}
@@ -96,6 +100,10 @@ async def test_sync_tier_limits_lifecycle():
         TelegramClientManager._secondary_client = orig_sec
         TelegramClientManager._is_secondary_ready = orig_sec_ready
         TelegramClientManager._cached_secondary_me = orig_sec_me
+        TelegramClientManager._extra_clients.clear()
+        TelegramClientManager._extra_clients.update(orig_extra)
+        TelegramClientManager._cached_extra_me.clear()
+        TelegramClientManager._cached_extra_me.update(orig_extra_me)
         TelegramClientManager.sync_tier_limits()
 
 
@@ -195,11 +203,17 @@ async def test_keepalive_20s_no_semaphore_over_release():
 async def test_autonomous_secondary_streaming_clients():
     orig_client = TelegramClientManager._client
     orig_ready = TelegramClientManager._is_ready
+    orig_me = TelegramClientManager._cached_me
     orig_sec = TelegramClientManager._secondary_client
     orig_sec_ready = TelegramClientManager._is_secondary_ready
+    orig_sec_me = TelegramClientManager._cached_secondary_me
+    orig_extra = dict(TelegramClientManager._extra_clients)
+    orig_extra_me = dict(TelegramClientManager._cached_extra_me)
     orig_env_sec = os.environ.get("TG_SESSION_STRING_2")
 
     try:
+        TelegramClientManager._extra_clients.clear()
+        TelegramClientManager._cached_extra_me.clear()
         cur_loop = asyncio.get_running_loop()
         primary = MagicMock(loop=cur_loop)
         primary.is_connected = MagicMock(return_value=True)
@@ -230,8 +244,14 @@ async def test_autonomous_secondary_streaming_clients():
             os.environ.pop("TG_SESSION_STRING_2", None)
         TelegramClientManager._client = orig_client
         TelegramClientManager._is_ready = orig_ready
+        TelegramClientManager._cached_me = orig_me
         TelegramClientManager._secondary_client = orig_sec
         TelegramClientManager._is_secondary_ready = orig_sec_ready
+        TelegramClientManager._cached_secondary_me = orig_sec_me
+        TelegramClientManager._extra_clients.clear()
+        TelegramClientManager._extra_clients.update(orig_extra)
+        TelegramClientManager._cached_extra_me.clear()
+        TelegramClientManager._cached_extra_me.update(orig_extra_me)
 
 
 @pytest.mark.asyncio
@@ -239,8 +259,18 @@ async def test_get_me_info_populates_premium():
     orig_client = TelegramClientManager._client
     orig_ready = TelegramClientManager._is_ready
     orig_me = TelegramClientManager._cached_me
+    orig_sec = TelegramClientManager._secondary_client
+    orig_sec_ready = TelegramClientManager._is_secondary_ready
+    orig_sec_me = TelegramClientManager._cached_secondary_me
+    orig_extra = dict(TelegramClientManager._extra_clients)
+    orig_extra_me = dict(TelegramClientManager._cached_extra_me)
 
     try:
+        TelegramClientManager._secondary_client = None
+        TelegramClientManager._is_secondary_ready = False
+        TelegramClientManager._cached_secondary_me = None
+        TelegramClientManager._extra_clients.clear()
+        TelegramClientManager._cached_extra_me.clear()
         cur_loop = asyncio.get_running_loop()
         client = MagicMock(loop=cur_loop)
         client.is_connected = MagicMock(return_value=True)
@@ -267,4 +297,11 @@ async def test_get_me_info_populates_premium():
         TelegramClientManager._client = orig_client
         TelegramClientManager._is_ready = orig_ready
         TelegramClientManager._cached_me = orig_me
+        TelegramClientManager._secondary_client = orig_sec
+        TelegramClientManager._is_secondary_ready = orig_sec_ready
+        TelegramClientManager._cached_secondary_me = orig_sec_me
+        TelegramClientManager._extra_clients.clear()
+        TelegramClientManager._extra_clients.update(orig_extra)
+        TelegramClientManager._cached_extra_me.clear()
+        TelegramClientManager._cached_extra_me.update(orig_extra_me)
         TelegramClientManager.sync_tier_limits()

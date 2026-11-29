@@ -30,9 +30,13 @@ class UserRepository(BaseRepository[AppUser]):
         return user
 
     async def get_by_display_name(self, display_name: str) -> Optional[AppUser]:
-        stmt = select(AppUser).where(func.lower(AppUser.display_name) == func.lower(display_name))
+        stmt = (
+            select(AppUser)
+            .where(func.lower(AppUser.display_name) == func.lower(display_name))
+            .order_by(AppUser.created_at.asc())
+        )
         res = await self.session.execute(stmt)
-        return res.scalar_one_or_none()
+        return res.scalars().first()
 
     async def count_users(self) -> int:
         stmt = select(func.count(AppUser.id))

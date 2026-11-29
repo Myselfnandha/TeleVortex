@@ -8,7 +8,11 @@ export const ToastContainer: React.FC = () => {
   if (toasts.length === 0) return null;
 
   return (
-    <div className="fixed bottom-4 right-4 z-50 flex flex-col gap-2 max-w-md w-full pointer-events-none p-4">
+    <div
+      role="status"
+      aria-live="polite"
+      className="fixed bottom-4 inset-x-4 sm:inset-x-auto sm:right-4 z-[60] flex flex-col gap-2 sm:w-full sm:max-w-md pointer-events-none"
+    >
       {toasts.map((toast) => {
         let icon = <Info className="w-5 h-5 text-sky-500 shrink-0" />;
         let borderColor = 'border-sky-500/30';
@@ -36,8 +40,10 @@ export const ToastContainer: React.FC = () => {
               <div className="text-xs text-muted-foreground leading-relaxed break-words">{toast.message}</div>
             </div>
             <button
+              type="button"
               onClick={() => removeToast(toast.id)}
-              className="text-muted-foreground hover:text-foreground transition-colors p-1 rounded-md"
+              aria-label="Dismiss notification"
+              className="text-muted-foreground hover:text-foreground transition-colors p-1 rounded-md cursor-pointer focus-visible:ring-2 focus-visible:ring-primary focus-visible:outline-none"
             >
               <X className="w-4 h-4" />
             </button>

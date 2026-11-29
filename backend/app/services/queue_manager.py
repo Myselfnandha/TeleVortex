@@ -65,7 +65,8 @@ class UploadItem:
         send_as: str = "auto",
         client_sid: Optional[str] = None,
         is_temp_file: bool = True,
-        scheduled_at: Optional[float] = None
+        scheduled_at: Optional[float] = None,
+        user_id: Optional[str] = None
     ):
         self.id = task_id
         self.file_path = file_path
@@ -80,6 +81,7 @@ class UploadItem:
         self.client_sid = client_sid
         self.is_temp_file = is_temp_file
         self.scheduled_at = scheduled_at
+        self.user_id: Optional[str] = str(user_id) if user_id else None
 
         self.status = UploadStatus.SCHEDULED if (scheduled_at and scheduled_at > time.time()) else UploadStatus.QUEUED
         self.progress = 0.0
@@ -108,7 +110,19 @@ class QueueManager:
         self._workers: List[asyncio.Task] = []
         self._scheduler_task: Optional[asyncio.Task] = None
         self._is_running = False
+        self._active_task_ids: set[str] = set()
+        self._in_worker_ids: set[str] = set()
+        self._queued_task_ids: set[str] = set()
         self.night_mode = NightModeManager()
+        try:
+            from app.services.app_settings_store import get_setting
+            saved_nm = get_setting("upload_night_mode", default=None)
+            if isinstance(saved_nm, dict):
+                self.night_mode.enabled = bool(saved_nm.get("enabled", False))
+                self.night_mode.start_time = str(saved_nm.get("start_time", "01:00"))
+                self.night_mode.end_time = str(saved_nm.get("end_time", "06:00"))
+        except Exception as e:
+            logger.warning(f"Failed to load persisted night mode config: {e}")
         self.progress_emitter: Optional[Callable[[UploadItem], Any]] = None
         self.db_logger: Optional[Callable[[UploadItem], Any]] = None
 
@@ -152,7 +166,10 @@ class QueueManager:
                             item.status = UploadStatus.QUEUED
                             item.scheduled_at = None
                             item.pause_event.set()
-                            await self.queue.put(item)
+                            in_worker = task_id in getattr(self, "_in_worker_ids", set())
+                            if not in_worker and task_id not in self._queued_task_ids and task_id not in self._active_task_ids:
+                                self._queued_task_ids.add(item.id)
+                                await self.queue.put(item)
                             self._notify_update(item)
             except Exception as e:
                 logger.debug(f"Scheduler tick error: {e}")
@@ -168,6 +185,7 @@ class QueueManager:
             self._notify_update(item)
             return item.id
 
+        self._queued_task_ids.add(item.id)
         await self.queue.put(item)
         logger.info(f"Enqueued upload task: {item.id} ({item.display_filename})")
         self._notify_update(item)
@@ -176,8 +194,13 @@ class QueueManager:
     def get_task(self, task_id: str) -> Optional[UploadItem]:
         return self.tasks.get(task_id)
 
-    def get_all_tasks(self) -> List[UploadItem]:
-        return list(self.tasks.values())
+    def get_all_tasks(self, user_id: Optional[str] = None) -> List[UploadItem]:
+        """Returns upload tasks, optionally filtered strictly to a single tenant user_id."""
+        items = list(self.tasks.values())
+        if user_id is not None:
+            uid = str(user_id)
+            items = [t for t in items if str(getattr(t, "user_id", "") or "") == uid]
+        return sorted(items, key=lambda x: x.created_at, reverse=True)
 
     def schedule_task(self, task_id: str, scheduled_at: float) -> bool:
         item = self.tasks.get(task_id)
@@ -193,9 +216,16 @@ class QueueManager:
         item = self.tasks.get(task_id)
         if item and item.status in (UploadStatus.SCHEDULED, UploadStatus.PAUSED):
             item.scheduled_at = None
-            item.status = UploadStatus.QUEUED
             item.pause_event.set()
-            await self.queue.put(item)
+            in_active = task_id in getattr(self, "_active_task_ids", set())
+            in_worker = task_id in getattr(self, "_in_worker_ids", set())
+            in_queued = task_id in getattr(self, "_queued_task_ids", set())
+            if not in_active and not in_worker and not in_queued:
+                item.status = UploadStatus.QUEUED
+                self._queued_task_ids.add(task_id)
+                await self.queue.put(item)
+            else:
+                item.status = UploadStatus.UPLOADING if (in_active or in_worker) else UploadStatus.QUEUED
             logger.info(f"Task {task_id} manually started via 'Start Now'")
             self._notify_update(item)
             return True
@@ -205,6 +235,11 @@ class QueueManager:
         self.night_mode.enabled = enabled
         self.night_mode.start_time = start_time
         self.night_mode.end_time = end_time
+        try:
+            from app.services.app_settings_store import set_setting
+            set_setting("upload_night_mode", self.night_mode.to_dict())
+        except Exception as e:
+            logger.warning(f"Failed to persist night mode config: {e}")
         logger.info(f"Night Mode config updated: Enabled={enabled}, Window={start_time}-{end_time}")
         return self.night_mode.to_dict()
 
@@ -214,6 +249,7 @@ class QueueManager:
     def pause_task(self, task_id: str) -> bool:
         item = self.tasks.get(task_id)
         if item and item.status in (UploadStatus.UPLOADING, UploadStatus.SPLITTING, UploadStatus.QUEUED, UploadStatus.SCHEDULED):
+            item._pre_pause_status = item.status
             item.pause_event.clear()
             item.status = UploadStatus.PAUSED
             logger.info(f"Paused task: {task_id}")
@@ -225,7 +261,19 @@ class QueueManager:
         item = self.tasks.get(task_id)
         if item and item.status == UploadStatus.PAUSED:
             item.pause_event.set()
-            item.status = UploadStatus.UPLOADING
+            is_active = task_id in getattr(self, "_active_task_ids", set())
+            is_in_worker = task_id in getattr(self, "_in_worker_ids", set())
+            is_queued = task_id in getattr(self, "_queued_task_ids", set())
+            if not is_active and not is_in_worker and not is_queued:
+                item.scheduled_at = None
+                item.status = UploadStatus.QUEUED
+                self._queued_task_ids.add(task_id)
+                self.queue.put_nowait(item)
+            else:
+                prev = getattr(item, "_pre_pause_status", None)
+                item.status = prev if prev in (UploadStatus.UPLOADING, UploadStatus.SPLITTING, UploadStatus.QUEUED) else (
+                    UploadStatus.UPLOADING if is_active else UploadStatus.QUEUED
+                )
             logger.info(f"Resumed task: {task_id}")
             self._notify_update(item)
             return True
@@ -285,9 +333,39 @@ class QueueManager:
             try:
                 res = self.progress_emitter(item)
                 if asyncio.iscoroutine(res):
-                    asyncio.create_task(res)
+                    from app.task_utils import spawn_background_task
+                    spawn_background_task(res, name=f"upload_notify_{item.id}", task_logger=logger)
             except Exception as e:
                 logger.debug(f"Error notifying progress: {e}")
+
+    async def _resolve_client_for_item(self, item: UploadItem, worker_id: int) -> Any:
+        item_uid = getattr(item, "user_id", None)
+        if item_uid and str(item_uid).strip() not in ("", "default", "None"):
+            try:
+                parsed_uid = uuid.UUID(str(item_uid))
+                from app.auth_v3.models import Principal
+                from app.telegram.client_manager import multi_tenant_manager
+                tenant_principal = Principal(
+                    user_id=parsed_uid,
+                    session_id=uuid.uuid4(),
+                    device_id=None,
+                    role="user",
+                    display_name="QueueWorker",
+                )
+                return await multi_tenant_manager.get_client(tenant_principal)
+            except Exception as tenant_err:
+                raise UploadFailedError(f"Tenant Telegram account unavailable for upload: {tenant_err}") from tenant_err
+
+        is_saved_messages = str(item.chat_id).strip().lower() in ("me", "self")
+        if is_saved_messages:
+            return await TelegramClientManager.get_client()
+        active_clients = await TelegramClientManager.get_active_streaming_clients()
+        if active_clients:
+            from app.services.rate_governor import rate_governor
+            healthy_clients = [c for c in active_clients if not rate_governor.is_client_cooling_down(c)]
+            pool = healthy_clients or active_clients
+            return pool[worker_id % len(pool)]
+        return await TelegramClientManager.get_client()
 
     async def _worker_loop(self, worker_id: int):
         from app.services.rate_governor import rate_governor
@@ -298,45 +376,77 @@ class QueueManager:
             except asyncio.CancelledError:
                 break
 
-            if item.cancel_event.is_set():
-                item.status = UploadStatus.CANCELLED
-                self.queue.task_done()
-                self._notify_update(item)
-                continue
-
-            # Check if Telegram FloodWait cooldown is active
-            await rate_governor.wait_if_cooling_down()
-
-            # If Night Mode is enabled and we are outside the night window, wait gracefully
-            while self._is_running and self.night_mode.enabled and not self.night_mode.is_in_night_window():
-                if item.cancel_event.is_set():
-                    break
-                logger.info(f"Night Mode active: Task {item.id} waiting for night window ({self.night_mode.start_time} - {self.night_mode.end_time})...")
-                await asyncio.sleep(15)
-
+            self._queued_task_ids.discard(item.id)
+            self._in_worker_ids.add(item.id)
             try:
-                active_clients = await TelegramClientManager.get_active_streaming_clients()
-                assigned_client = active_clients[worker_id % len(active_clients)] if active_clients else await TelegramClientManager.get_client()
-                await self._process_upload(item, client=assigned_client)
-            except UploadCancelledError:
-                logger.info(f"Task {item.id} cancelled by user.")
-                item.status = UploadStatus.CANCELLED
-                item.error_message = "Cancelled by user"
-                self._notify_update(item)
-            except Exception as e:
-                logger.error(f"Error processing task {item.id}: {e}", exc_info=True)
-                item.status = UploadStatus.FAILED
-                item.error_message = str(e)
-                self._notify_update(item)
-            finally:
-                self.queue.task_done()
-                if self.db_logger:
+                if item.cancel_event.is_set():
+                    item.status = UploadStatus.CANCELLED
+                    self._notify_update(item)
+                    continue
+
+                if item.status == UploadStatus.SCHEDULED:
+                    self._notify_update(item)
+                    continue
+
+                if not item.pause_event.is_set():
+                    await item.pause_event.wait()
+                    if item.cancel_event.is_set():
+                        item.status = UploadStatus.CANCELLED
+                        self._notify_update(item)
+                        continue
+                    if item.status == UploadStatus.SCHEDULED:
+                        self._notify_update(item)
+                        continue
+
+                # Check if Telegram FloodWait cooldown is active
+                await rate_governor.wait_if_cooling_down()
+
+                # If Night Mode is enabled and we are outside the night window, wait gracefully
+                while self._is_running and self.night_mode.enabled and not self.night_mode.is_in_night_window():
+                    if item.cancel_event.is_set():
+                        break
+                    logger.info(f"Night Mode active: Task {item.id} waiting for night window ({self.night_mode.start_time} - {self.night_mode.end_time})...")
+                    await asyncio.sleep(15)
+
+                self._active_task_ids.add(item.id)
+                try:
+                    assigned_client = await self._resolve_client_for_item(item, worker_id)
+                    await self._process_upload(item, client=assigned_client)
+                except (UploadCancelledError, asyncio.CancelledError) as cancel_exc:
+                    # Re-raise worker cancellation ONLY if the queue manager is shutting down
+                    if isinstance(cancel_exc, asyncio.CancelledError) and not self._is_running:
+                        raise
+                    logger.info(f"Task {item.id} cancelled by user.")
+                    item.status = UploadStatus.CANCELLED
+                    item.error_message = "Cancelled by user"
+                    self._notify_update(item)
                     try:
-                        res = self.db_logger(item)
-                        if asyncio.iscoroutine(res):
-                            await res
-                    except Exception as e:
-                        logger.error(f"Failed to log task to DB: {e}")
+                        from app.services.folder_watcher import folder_watcher
+                        await asyncio.to_thread(folder_watcher.on_file_failed, str(item.file_path))
+                    except Exception:
+                        pass
+                except Exception as e:
+                    logger.error(f"Error processing task {item.id}: {e}", exc_info=True)
+                    item.status = UploadStatus.FAILED
+                    item.error_message = str(e)
+                    self._notify_update(item)
+                    try:
+                        from app.services.folder_watcher import folder_watcher
+                        await asyncio.to_thread(folder_watcher.on_file_failed, str(item.file_path))
+                    except Exception:
+                        pass
+                finally:
+                    self._active_task_ids.discard(item.id)
+                    if self.db_logger:
+                        try:
+                            res = self.db_logger(item)
+                            if asyncio.iscoroutine(res):
+                                await res
+                        except Exception as e:
+                            logger.error(f"Failed to log task to DB: {e}")
+            finally:
+                self._in_worker_ids.discard(item.id)
+                self.queue.task_done()
 
     async def _process_upload(self, item: UploadItem, client: Optional[Any] = None):
         try:
@@ -351,9 +461,19 @@ class QueueManager:
             file_size = item.file_path.stat().st_size
             item.file_size = file_size
 
-            # Dynamic split threshold based on Telegram account tier (4GB for Premium, 2GB for standard)
-            cached_user = TelegramClientManager._cached_me or {}
-            is_premium = cached_user.get("is_premium", False)
+            # Dynamic split threshold matching the assigned client's actual account tier
+            primary_client = getattr(TelegramClientManager, "_client", None)
+            if client is None or client is primary_client:
+                cached_user = TelegramClientManager._cached_me or {}
+            elif client is getattr(TelegramClientManager, "_secondary_client", None):
+                cached_user = getattr(TelegramClientManager, "_cached_secondary_me", None) or {}
+            else:
+                cached_user = {}
+                for idx, ex_c in getattr(TelegramClientManager, "_extra_clients", {}).items():
+                    if ex_c is client:
+                        cached_user = getattr(TelegramClientManager, "_cached_extra_me", {}).get(idx) or {}
+                        break
+            is_premium = bool(cached_user.get("is_premium", False))
             active_split_threshold = int(3.95 * 1024 * 1024 * 1024) if is_premium else SPLIT_THRESHOLD
 
             # Check if file needs multi-part sequence slicing (> active_split_threshold)
@@ -450,7 +570,7 @@ class QueueManager:
             try:
                 from app.services.folder_watcher import folder_watcher
                 first_msg_id = item.message_ids[0] if item.message_ids else 0
-                folder_watcher.on_file_uploaded(str(item.file_path), str(item.chat_id), first_msg_id)
+                await asyncio.to_thread(folder_watcher.on_file_uploaded, str(item.file_path), str(item.chat_id), first_msg_id)
             except Exception as we:
                 logger.debug(f"Folder watcher notify notice: {we}")
 

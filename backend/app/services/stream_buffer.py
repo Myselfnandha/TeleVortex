@@ -1,3 +1,4 @@
+import os
 import time
 import asyncio
 import logging
@@ -19,12 +20,13 @@ class StreamSlidingBuffer:
        backward seek segments simultaneously in RAM, allowing instant scrubbing without
        re-downloading from Telegram MTProto.
     """
-    TOTAL_GLOBAL_RAM_BUDGET = 256 * 1024 * 1024  # 256MB global RAM ceiling across all streams
+    _IS_RENDER_FREE = __import__("os").getenv("DEPLOYMENT_PROFILE", "").lower() == "render_free"
+    TOTAL_GLOBAL_RAM_BUDGET = (64 if _IS_RENDER_FREE else 256) * 1024 * 1024
     MAX_GLOBAL_RAM_BUDGET = TOTAL_GLOBAL_RAM_BUDGET
-    MAX_RING_SIZE = 192 * 1024 * 1024  # 192MB per active stream window across segments
-    MAX_ENTRIES = 8                    # Max concurrent streams cached
-    HEADER_SIZE = 16 * 1024 * 1024     # 16MB header cache per video (instant playback start)
-    TAIL_SIZE = 16 * 1024 * 1024       # 16MB tail metadata cache (instant cues/moov)
+    MAX_RING_SIZE = (48 if _IS_RENDER_FREE else 192) * 1024 * 1024
+    MAX_ENTRIES = 4 if _IS_RENDER_FREE else 8
+    HEADER_SIZE = (8 if _IS_RENDER_FREE else 16) * 1024 * 1024
+    TAIL_SIZE = (8 if _IS_RENDER_FREE else 16) * 1024 * 1024
     EVICT_AGE = 300                    # Evict entries idle >300s (5 minutes)
 
     @staticmethod
@@ -37,7 +39,28 @@ class StreamSlidingBuffer:
         return s
 
     @classmethod
-    def _cid_candidates(cls, chat_id: Union[str, int]) -> List[str]:
+    def _clean_tenant_id(cls, tenant_id: Any = None, client: Any = None) -> Optional[str]:
+        import uuid as _uuid
+        val = tenant_id if isinstance(tenant_id, (str, _uuid.UUID)) else None
+        if val is None and client is not None:
+            cand = getattr(client, "_tenant_user_id", None)
+            if isinstance(cand, (str, _uuid.UUID)):
+                val = cand
+        if val is None:
+            return None
+        s = str(val).strip()
+        return None if s in ("", "default", "None") else s
+
+    @classmethod
+    def _scoped_cid(cls, chat_id: Union[str, int], tenant_id: Optional[Any] = None) -> str:
+        canon = cls._canonical_cid(chat_id)
+        t_clean = cls._clean_tenant_id(tenant_id)
+        if t_clean:
+            return f"t_{t_clean}::{canon}"
+        return canon
+
+    @classmethod
+    def _cid_candidates(cls, chat_id: Union[str, int], tenant_id: Optional[Any] = None) -> List[str]:
         s = str(chat_id)
         canon = cls._canonical_cid(chat_id)
         cands = [canon]
@@ -55,6 +78,9 @@ class StreamSlidingBuffer:
             raw = s[1:]
             if raw not in cands:
                 cands.append(raw)
+        t_clean = cls._clean_tenant_id(tenant_id)
+        if t_clean:
+            return [f"t_{t_clean}::{c}" for c in cands]
         return cands
 
     def __init__(self):
@@ -66,25 +92,25 @@ class StreamSlidingBuffer:
         self._last_access: Dict[Tuple[str, int], float] = {}
         self._retained_until: Dict[Tuple[str, int], Dict[int, float]] = {}
 
-    def retain_chunk(self, chat_id: Union[str, int], message_id: int, offset: int, ttl: float = 30.0):
+    def retain_chunk(self, chat_id: Union[str, int], message_id: int, offset: int, ttl: float = 30.0, tenant_id: Optional[Any] = None):
         with self._lock:
-            key = (self._canonical_cid(chat_id), message_id)
+            key = (self._scoped_cid(chat_id, tenant_id=tenant_id), message_id)
             if key not in self._retained_until:
                 self._retained_until[key] = {}
             self._retained_until[key][offset] = time.time() + ttl
 
-    def retain_chunks(self, chat_id: Union[str, int], message_id: int, offsets: List[int], ttl: float = 30.0):
+    def retain_chunks(self, chat_id: Union[str, int], message_id: int, offsets: List[int], ttl: float = 30.0, tenant_id: Optional[Any] = None):
         with self._lock:
-            key = (self._canonical_cid(chat_id), message_id)
+            key = (self._scoped_cid(chat_id, tenant_id=tenant_id), message_id)
             if key not in self._retained_until:
                 self._retained_until[key] = {}
             now = time.time()
             for off in offsets:
                 self._retained_until[key][off] = now + ttl
 
-    def is_chunk_retained(self, chat_id: Union[str, int], message_id: int, offset: int) -> bool:
+    def is_chunk_retained(self, chat_id: Union[str, int], message_id: int, offset: int, tenant_id: Optional[Any] = None) -> bool:
         with self._lock:
-            for cid in self._cid_candidates(chat_id):
+            for cid in self._cid_candidates(chat_id, tenant_id=tenant_id):
                 key = (cid, message_id)
                 m = self._retained_until.get(key)
                 if m:
@@ -196,26 +222,29 @@ class StreamSlidingBuffer:
 
         self._enforce_global_budget(current_key)
 
-    def push(self, chat_id: Union[str, int], message_id: int, offset: int, data: bytes):
+    def push(self, chat_id: Union[str, int], message_id: int, offset: int, data: bytes, tenant_id: Optional[Any] = None):
         if not data:
             return
         with self._lock:
-            key = (self._canonical_cid(chat_id), message_id)
+            key = (self._scoped_cid(chat_id, tenant_id=tenant_id), message_id)
             self._push_for_key(key, offset, data)
 
     def _push_for_key(self, key: Tuple[str, int], offset: int, data: bytes):
         now = time.time()
         self._last_access[key] = now
 
+        # Extend contiguous header cache only without sparse zero-byte holes
         if offset < self.HEADER_SIZE:
-            if key not in self._headers:
-                self._headers[key] = bytearray()
-            h = self._headers[key]
-            needed_len = min(self.HEADER_SIZE, offset + len(data))
-            if len(h) < needed_len:
-                h.extend(b"\x00" * (needed_len - len(h)))
-            copy_len = min(len(data), self.HEADER_SIZE - offset)
-            h[offset : offset + copy_len] = data[:copy_len]
+            h = self._headers.get(key)
+            if offset == 0 or (h is not None and offset <= len(h)):
+                if h is None:
+                    h = bytearray()
+                    self._headers[key] = h
+                needed_len = min(self.HEADER_SIZE, offset + len(data))
+                if len(h) < needed_len:
+                    h.extend(b"\x00" * (needed_len - len(h)))
+                copy_len = min(len(data), self.HEADER_SIZE - offset)
+                h[offset : offset + copy_len] = data[:copy_len]
 
         # 2. Update multi-segment scrubbing buffer
         if key not in self._segments:
@@ -313,11 +342,11 @@ class StreamSlidingBuffer:
             }
         self._enforce_global_budget(key)
 
-    def push_tail(self, chat_id: Union[str, int], message_id: int, offset: int, data: bytes):
+    def push_tail(self, chat_id: Union[str, int], message_id: int, offset: int, data: bytes, tenant_id: Optional[Any] = None):
         if not data:
             return
         with self._lock:
-            key = (self._canonical_cid(chat_id), message_id)
+            key = (self._scoped_cid(chat_id, tenant_id=tenant_id), message_id)
             self._push_tail_for_key(key, offset, data)
 
     def _push_tail_for_key(self, key: Tuple[str, int], offset: int, data: bytes):
@@ -344,10 +373,18 @@ class StreamSlidingBuffer:
                 self._tails[key] = {"start": offset, "data": bytearray(data), "last_active": now}
         self._enforce_global_budget(key)
 
-    def get_slice(self, chat_id: Union[str, int], message_id: int, start: int, length: int) -> Optional[bytes]:
+    def get_tail_entry(self, chat_id: Union[str, int], message_id: int, tenant_id: Optional[Any] = None) -> Optional[dict]:
+        with self._lock:
+            for cid in self._cid_candidates(chat_id, tenant_id=tenant_id):
+                entry = self._tails.get((cid, message_id))
+                if entry:
+                    return entry
+            return None
+
+    def get_slice(self, chat_id: Union[str, int], message_id: int, start: int, length: int, tenant_id: Optional[Any] = None) -> Optional[bytes]:
         with self._lock:
             candidate_keys = []
-            for cid in self._cid_candidates(chat_id):
+            for cid in self._cid_candidates(chat_id, tenant_id=tenant_id):
                 k = (cid, message_id)
                 if k not in candidate_keys:
                     candidate_keys.append(k)
@@ -466,10 +503,10 @@ class StreamSlidingBuffer:
 
         return None
 
-    async def prewarm_tail(self, client: Any, chat_id: Union[str, int], message_id: int, message: Optional[Any], file_size: int):
+    async def prewarm_tail(self, client: Any, chat_id: Union[str, int], message_id: int, message: Optional[Any], file_size: int, tenant_id: Optional[Any] = None):
         """Fetches the container tail (up to last 1MB in parallel) so index probes are instant RAM hits."""
-        key = (str(chat_id), message_id)
-        if key in self._tails or file_size <= 2 * 1024 * 1024:
+        t_uid = tenant_id if tenant_id is not None else getattr(client, "_tenant_user_id", None)
+        if self.get_tail_entry(chat_id, message_id, tenant_id=t_uid) or file_size <= 2 * 1024 * 1024:
             return
         chunk_size = 512 * 1024
         tail_chunk_idx = (file_size - 1) // chunk_size
@@ -499,8 +536,8 @@ class StreamSlidingBuffer:
                         logger.debug(f"Tail fallback notice: {c_err}")
                 data = getattr(res, "bytes", None) or (bytes(res) if isinstance(res, (bytes, bytearray)) else b"")
                 if data:
-                    self.push_tail(str(chat_id), message_id, offset, data)
-                    self.push(str(chat_id), message_id, offset, data)
+                    self.push_tail(str(chat_id), message_id, offset, data, tenant_id=t_uid)
+                    self.push(str(chat_id), message_id, offset, data, tenant_id=t_uid)
 
             tail_tasks = [_fetch_tail_part(tail_start)]
             if tail_chunk_idx > 0 and (tail_start - chunk_size) > 0:
@@ -510,13 +547,14 @@ class StreamSlidingBuffer:
         except Exception as e:
             logger.debug(f"Tail prewarm notice: {e}")
 
-    async def prewarm_media(self, client: Any, chat_id: Union[str, int], message_id: int, file_size: int = 0):
+    async def prewarm_media(self, client: Any, chat_id: Union[str, int], message_id: int, file_size: int = 0, tenant_id: Optional[Any] = None):
         """Pre-warms initial header (up to 1MB in parallel) and tail (up to 1MB in parallel) into RAM buffer upon media launch."""
-        if any((cid, message_id) in self._headers for cid in self._cid_candidates(chat_id)):
+        t_uid = self._clean_tenant_id(tenant_id, client=client)
+        if any((cid, message_id) in self._headers for cid in self._cid_candidates(chat_id, tenant_id=t_uid)):
             return
         try:
             from app.services.cinema_catalog import cinema_catalog
-            msg = await cinema_catalog.get_streamable_message(client, chat_id, message_id)
+            msg = await cinema_catalog.get_streamable_message(client, chat_id, message_id, user_id=t_uid)
             if not msg or not getattr(msg, "media", None):
                 return
             file_info = utils._get_file_info(msg.media)
@@ -545,7 +583,7 @@ class StreamSlidingBuffer:
                         logger.debug(f"Header fallback notice: {c_err}")
                 data = getattr(res, "bytes", None) or (bytes(res) if isinstance(res, (bytes, bytearray)) else b"")
                 if data:
-                    self.push(str(chat_id), message_id, offset, data)
+                    self.push(str(chat_id), message_id, offset, data, tenant_id=t_uid)
 
             tasks = [_fetch_hdr_chunk(0)]
             if actual_file_size > 512 * 1024:
@@ -554,8 +592,8 @@ class StreamSlidingBuffer:
             logger.info(f"BUFFER [{chat_id}:{message_id}] Initial header pre-warmed (up to 1MB ready for instant start)")
 
             # Fetch tail if file > 2MB
-            if actual_file_size > 2 * 1024 * 1024 and not any((cid, message_id) in self._tails for cid in self._cid_candidates(chat_id)):
-                await self.prewarm_tail(client, chat_id, message_id, msg, actual_file_size)
+            if actual_file_size > 2 * 1024 * 1024 and not self.get_tail_entry(chat_id, message_id, tenant_id=t_uid):
+                await self.prewarm_tail(client, chat_id, message_id, msg, actual_file_size, tenant_id=t_uid)
         except Exception as e:
             logger.debug(f"Media prewarm notice: {e}")
 
@@ -578,6 +616,7 @@ class StreamSlidingBuffer:
             self._headers.clear()
             self._tails.clear()
             self._last_access.clear()
+            self._retained_until.clear()
 
 
 stream_buffer = StreamSlidingBuffer()

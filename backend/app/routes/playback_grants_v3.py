@@ -3,7 +3,7 @@ from typing import Optional, List, Dict, Any
 from fastapi import APIRouter, Depends, HTTPException, status, Query
 from pydantic import BaseModel, Field
 
-from app.auth_v3.session_service import get_current_principal, Principal
+from app.auth_v3.session_service import require_verified_device as get_current_principal, Principal
 from app.services.playback_grants import playback_grant_service, normalize_chat_id
 
 router = APIRouter(prefix="/api/v3/media/grants", tags=["playback_grants_v3"])

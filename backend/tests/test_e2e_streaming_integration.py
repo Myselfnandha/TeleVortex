@@ -203,7 +203,7 @@ async def test_e2e_streaming_pipeline_tenant_isolation_and_correctness(monkeypat
         fake_message.file.mime_type = "video/mp4"
         fake_message.media = fake_media
 
-        async def mock_get_message(client, chat_id, message_id, force_refresh=False):
+        async def mock_get_message(client, chat_id, message_id, force_refresh=False, user_id=None):
             return fake_message
 
         # TestClient HTTP calls

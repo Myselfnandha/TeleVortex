@@ -17,18 +17,25 @@ from app.services.stream_cache import stream_cache_service, BLOCK_SIZE
 logger = logging.getLogger("fast_stream_engine")
 
 # 1MB slices for ultra-responsive parallel downloads
+_IS_RENDER_FREE = os.getenv("DEPLOYMENT_PROFILE", "").lower() == "render_free"
 SLICE_SIZE = 1024 * 1024  # 1 MB
-MAX_MEM_CACHE_PER_MEDIA = 64 * 1024 * 1024  # 64 MB memory ring buffer per video (instant backward/forward seeks)
-LOOKAHEAD_SLICES = 8  # 8 MB lookahead window ahead of playback
-CONCURRENT_WORKERS = 3  # 3 balanced parallel MTProto downloaders (avoids server-side resets)
+MAX_MEM_CACHE_PER_MEDIA = (24 if _IS_RENDER_FREE else 64) * 1024 * 1024  # Memory ring buffer per video
+LOOKAHEAD_SLICES = 4 if _IS_RENDER_FREE else 8
+CONCURRENT_WORKERS = 2 if _IS_RENDER_FREE else 3
 
 
 class MediaStreamSession:
-    def __init__(self, chat_id: str, message_id: int, file_size: int, filename: str):
+    def __init__(self, chat_id: str, message_id: int, file_size: int, filename: str, tenant_id: Optional[Any] = None):
+        import uuid as _uuid_mod
         self.chat_id = str(chat_id)
         self.message_id = message_id
         self.file_size = file_size
         self.filename = filename
+        self.tenant_id = (
+            str(tenant_id).strip()
+            if isinstance(tenant_id, (str, _uuid_mod.UUID)) and str(tenant_id).strip() not in ("", "default", "None")
+            else None
+        )
         self.total_slices = max(1, (file_size + SLICE_SIZE - 1) // SLICE_SIZE)
 
         # In-memory slice cache: slice_idx -> bytes
@@ -54,7 +61,7 @@ class MediaStreamSession:
         offset_in_block = start % BLOCK_SIZE
         slice_len = end - start + 1
         data = stream_cache_service.read_block_slice(
-            self.chat_id, self.message_id, block_idx, offset_in_block, slice_len
+            self.chat_id, self.message_id, block_idx, offset_in_block, slice_len, user_id=self.tenant_id
         )
         if data and len(data) == slice_len:
             self.memory_slices[slice_idx] = data
@@ -95,7 +102,7 @@ class FastStreamEngine:
     """
 
     def __init__(self):
-        self._sessions: Dict[Tuple[str, int], MediaStreamSession] = {}
+        self._sessions: Dict[Tuple[str, str, int], MediaStreamSession] = {}
         self._lock = asyncio.Lock()
         self._cleanup_task: Optional[asyncio.Task] = None
 
@@ -133,12 +140,18 @@ class FastStreamEngine:
         self._sessions.clear()
 
     def get_or_create_session(
-        self, chat_id: str, message_id: int, file_size: int, filename: str
+        self, chat_id: str, message_id: int, file_size: int, filename: str, tenant_id: Optional[Any] = None
     ) -> MediaStreamSession:
+        import uuid as _uuid_mod
         self._ensure_cleanup_task()
-        key = (str(chat_id), message_id)
+        t_clean = (
+            str(tenant_id).strip()
+            if isinstance(tenant_id, (str, _uuid_mod.UUID)) and str(tenant_id).strip() not in ("", "default", "None")
+            else "default"
+        )
+        key = (t_clean, str(chat_id), message_id)
         if key not in self._sessions:
-            self._sessions[key] = MediaStreamSession(chat_id, message_id, file_size, filename)
+            self._sessions[key] = MediaStreamSession(chat_id, message_id, file_size, filename, tenant_id=None if t_clean == "default" else t_clean)
         session = self._sessions[key]
         session.last_active_time = time.time()
         return session
@@ -171,13 +184,14 @@ class FastStreamEngine:
                 pass
 
     async def _fetch_single_chunk(
-        self, client, sender, file_loc, offset: int, limit: int = 1024 * 1024
+        self, client, sender, file_loc, offset: int, limit: int = 1024 * 1024, tenant_id: Optional[Any] = None
     ) -> bytes:
         """Executes a single GetFileRequest with RateGovernor pacing, sender re-acquisition on reset, and FloodWait backoff."""
         doc_id = getattr(file_loc, "id", None)
         access_hash = getattr(file_loc, "access_hash", None)
         file_ref = getattr(file_loc, "file_reference", None)
         dc_id = getattr(file_loc, "dc_id", None) or getattr(getattr(client, "session", None), "dc_id", 4)
+        eff_tenant = tenant_id if tenant_id is not None else getattr(client, "_tenant_user_id", None)
         if doc_id and access_hash and file_ref:
             try:
                 from app.services.rust_bridge import rust_bridge
@@ -189,7 +203,8 @@ class FastStreamEngine:
                         file_reference=file_ref,
                         offset=offset,
                         limit=limit,
-                        priority="bulk"
+                        priority="bulk",
+                        tenant_id=str(eff_tenant) if eff_tenant else None,
                     )
                     if rust_data and len(rust_data) > 0:
                         return rust_data
@@ -267,6 +282,8 @@ class FastStreamEngine:
         chunk_unit = 512 * 1024  # 512KB — sweet spot for throughput vs latency
         bytes_written = 0
         curr_offset = start
+        slice_stage = bytearray()
+        stage_slice_idx: Optional[int] = None
 
         self._ensure_cleanup_task()
         try:
@@ -285,11 +302,32 @@ class FastStreamEngine:
                 if len(raw_chunk) > remaining:
                     raw_chunk = raw_chunk[:remaining]
 
-                # Cache in session memory for zero-latency backward seek
+                # Assemble full aligned SLICE_SIZE chunks (chunk_unit may be < SLICE_SIZE)
                 if session and raw_chunk:
-                    s_idx = curr_offset // SLICE_SIZE
-                    if curr_offset % SLICE_SIZE == 0 and len(raw_chunk) >= SLICE_SIZE:
-                        session.store_slice(s_idx, raw_chunk[:SLICE_SIZE])
+                    pos = 0
+                    raw_len = len(raw_chunk)
+                    while pos < raw_len:
+                        abs_pos = curr_offset + pos
+                        s_idx = abs_pos // SLICE_SIZE
+                        offset_in_slice = abs_pos % SLICE_SIZE
+                        if stage_slice_idx is None:
+                            if offset_in_slice == 0:
+                                stage_slice_idx = s_idx
+                                slice_stage.clear()
+                            else:
+                                pos += min(SLICE_SIZE - offset_in_slice, raw_len - pos)
+                                continue
+                        elif s_idx != stage_slice_idx:
+                            slice_stage.clear()
+                            stage_slice_idx = None
+                            continue
+                        take = min(SLICE_SIZE - len(slice_stage), raw_len - pos)
+                        slice_stage.extend(raw_chunk[pos : pos + take])
+                        pos += take
+                        if len(slice_stage) == SLICE_SIZE:
+                            session.store_slice(stage_slice_idx, bytes(slice_stage))
+                            slice_stage.clear()
+                            stage_slice_idx = None
 
                 yield raw_chunk
                 bytes_written += len(raw_chunk)
@@ -313,7 +351,7 @@ class FastStreamEngine:
 
 
     async def _download_range_bytes(
-        self, client, message, offset: int, length: int
+        self, client, message, offset: int, length: int, tenant_id: Optional[Any] = None
     ) -> bytes:
         """
         Safely downloads a byte range from Telegram MTProto.
@@ -321,6 +359,7 @@ class FastStreamEngine:
         """
         if length <= 0:
             return b""
+        eff_tenant = tenant_id if tenant_id is not None else getattr(client, "_tenant_user_id", None)
 
         # Attempt direct high-speed 1MB fetch via MTProto
         try:
@@ -334,7 +373,9 @@ class FastStreamEngine:
                 sender, is_exported = await self._acquire_sender(client, file_info.dc_id)
                 try:
                     if total_needed <= align_unit:
-                        raw = await self._fetch_single_chunk(client, sender, file_info.location, aligned_start, align_unit)
+                        raw = await self._fetch_single_chunk(
+                            client, sender, file_info.location, aligned_start, align_unit, tenant_id=eff_tenant
+                        )
                         if discard_front > 0:
                             raw = raw[discard_front:]
                         return raw[:length]
@@ -391,12 +432,13 @@ class FastStreamEngine:
         return full_data[:length]
 
     async def prebuffer_media(
-        self, client, message, chat_id: str, message_id: int, file_size: int, filename: str
+        self, client, message, chat_id: str, message_id: int, file_size: int, filename: str, tenant_id: Optional[Any] = None
     ):
         """
         Instantly and concurrently pulls the first 20MB (head) + last 5MB (tail MOOV/EBML atom) into RAM.
         """
-        session = self.get_or_create_session(chat_id, message_id, file_size, filename)
+        eff_tenant = tenant_id if tenant_id is not None else getattr(client, "_tenant_user_id", None)
+        session = self.get_or_create_session(chat_id, message_id, file_size, filename, tenant_id=eff_tenant)
 
         # Target slices: Head (0..19) and Tail (last 5 slices)
         head_count = min(20, session.total_slices)
@@ -525,7 +567,8 @@ class FastStreamEngine:
             finally:
                 session._lookahead_active = False
 
-        asyncio.create_task(worker_pool())
+        from app.task_utils import spawn_background_task
+        spawn_background_task(worker_pool(), name=f"fast_stream_lookahead_{chat_id}_{message_id}", task_logger=logger)
 
     async def stream_byte_range(
         self,
@@ -537,13 +580,15 @@ class FastStreamEngine:
         filename: str,
         start_byte: int,
         end_byte: int,
+        tenant_id: Optional[Any] = None,
     ) -> AsyncGenerator[bytes, None]:
         """
         Streams requested byte range to VLC with maximum efficiency:
         1. Instantly yields any already-buffered slices from memory.
         2. Streams remaining unbuffered bytes via the high-throughput parallel MTProto pipeline.
         """
-        session = self.get_or_create_session(chat_id, message_id, file_size, filename)
+        eff_tenant = tenant_id if tenant_id is not None else getattr(client, "_tenant_user_id", None)
+        session = self.get_or_create_session(chat_id, message_id, file_size, filename, tenant_id=eff_tenant)
         start_slice = start_byte // SLICE_SIZE
         end_slice = end_byte // SLICE_SIZE
 

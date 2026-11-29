@@ -16,10 +16,13 @@ export function useMediaQuery(query: string): boolean {
       return;
     }
     const mql = window.matchMedia(query);
-    setMatches(mql.matches);
     const onChange = (e: MediaQueryListEvent) => setMatches(e.matches);
+    const rafId = window.requestAnimationFrame(() => setMatches(mql.matches));
     mql.addEventListener('change', onChange);
-    return () => mql.removeEventListener('change', onChange);
+    return () => {
+      window.cancelAnimationFrame(rafId);
+      mql.removeEventListener('change', onChange);
+    };
   }, [query]);
 
   return matches;

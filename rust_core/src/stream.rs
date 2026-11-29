@@ -15,11 +15,15 @@ pub enum StreamPriority {
 
 #[derive(Hash, PartialEq, Eq, Clone, Debug)]
 pub struct ChunkKey {
+    pub tenant_id: String,
     pub dc_id: i32,
     pub doc_id: i64,
     pub offset: i64,
     pub limit: i32,
 }
+
+pub const CACHE_PAGE_SIZE: i64 = 512 * 1024;
+pub const MAX_CHUNK_SIZE_BYTES: i32 = 4 * 1024 * 1024;
 
 pub struct ChunkRingCache {
     entries: RwLock<HashMap<ChunkKey, Bytes>>,
@@ -36,17 +40,15 @@ impl ChunkRingCache {
         }
     }
 
-    pub async fn get(&self, key: &ChunkKey) -> Option<Bytes> {
-        let map = self.entries.read().await;
-        map.get(key).cloned()
-    }
-
-    pub async fn insert(&self, key: ChunkKey, data: Bytes) {
-        let mut map = self.entries.write().await;
-        let mut keys = self.keys.write().await;
-
+    async fn insert_single(
+        map: &mut HashMap<ChunkKey, Bytes>,
+        keys: &mut VecDeque<ChunkKey>,
+        max_entries: usize,
+        key: ChunkKey,
+        data: Bytes,
+    ) {
         if !map.contains_key(&key) {
-            if map.len() >= self.max_entries {
+            if map.len() >= max_entries {
                 if let Some(oldest) = keys.pop_front() {
                     map.remove(&oldest);
                 }
@@ -55,47 +57,189 @@ impl ChunkRingCache {
         }
         map.insert(key, data);
     }
+
+    pub async fn get(&self, key: &ChunkKey) -> Option<Bytes> {
+        let map = self.entries.read().await;
+        if let Some(exact) = map.get(key) {
+            return Some(exact.clone());
+        }
+        if key.offset < 0 || key.limit <= 0 || key.limit > MAX_CHUNK_SIZE_BYTES {
+            return None;
+        }
+        let page_sz = CACHE_PAGE_SIZE;
+        let first_page = key.offset - (key.offset % page_sz);
+        let end_offset = key.offset + key.limit as i64;
+        let mut assembled = bytes::BytesMut::with_capacity(key.limit as usize);
+        let mut cur_page = first_page;
+        while cur_page < end_offset {
+            let p_key = ChunkKey {
+                tenant_id: key.tenant_id.clone(),
+                dc_id: key.dc_id,
+                doc_id: key.doc_id,
+                offset: cur_page,
+                limit: page_sz as i32,
+            };
+            let page_bytes = map.get(&p_key)?;
+            let slice_start = (key.offset.max(cur_page) - cur_page) as usize;
+            let page_end = cur_page + page_bytes.len() as i64;
+            let slice_end = (end_offset.min(page_end) - cur_page) as usize;
+            if slice_start > slice_end || slice_end > page_bytes.len() {
+                return None;
+            }
+            assembled.extend_from_slice(&page_bytes[slice_start..slice_end]);
+            if (page_bytes.len() as i64) < page_sz {
+                if page_end < end_offset {
+                    return None;
+                }
+                break;
+            }
+            cur_page += page_sz;
+        }
+        if assembled.len() == key.limit as usize {
+            Some(assembled.freeze())
+        } else {
+            None
+        }
+    }
+
+    pub async fn insert(&self, key: ChunkKey, data: Bytes) {
+        if data.is_empty() {
+            return;
+        }
+        let mut map = self.entries.write().await;
+        let mut keys = self.keys.write().await;
+
+        let page_sz = CACHE_PAGE_SIZE as usize;
+        if key.offset % CACHE_PAGE_SIZE == 0
+            && data.len() == key.limit as usize
+            && data.len() >= page_sz
+            && data.len() % page_sz == 0
+        {
+            let pages = data.len() / page_sz;
+            for p_idx in 0..pages {
+                let p_off = key.offset + (p_idx * page_sz) as i64;
+                let p_key = ChunkKey {
+                    tenant_id: key.tenant_id.clone(),
+                    dc_id: key.dc_id,
+                    doc_id: key.doc_id,
+                    offset: p_off,
+                    limit: page_sz as i32,
+                };
+                let slice = data.slice((p_idx * page_sz)..((p_idx + 1) * page_sz));
+                Self::insert_single(&mut map, &mut keys, self.max_entries, p_key, slice).await;
+            }
+            return;
+        }
+        Self::insert_single(&mut map, &mut keys, self.max_entries, key, data).await;
+    }
 }
+
+type AuthedDcKey = (String, usize, i32, bool);
+type AccountSemaphoreMap = HashMap<(String, usize), Arc<Semaphore>>;
+type AuthLockMap = HashMap<AuthedDcKey, Arc<tokio::sync::Mutex<()>>>;
 
 pub struct StreamEngine {
     cache: Arc<ChunkRingCache>,
     bulk_semaphore: Arc<Semaphore>,
-    account_semaphores: Arc<RwLock<HashMap<usize, Arc<Semaphore>>>>,
+    per_account_limit: usize,
+    account_semaphores: Arc<RwLock<AccountSemaphoreMap>>,
+    express_semaphores: Arc<RwLock<AccountSemaphoreMap>>,
     pacer: Arc<AntiBanPacer>,
-    authed_dcs: Arc<RwLock<std::collections::HashSet<(usize, i32)>>>,
-    auth_lock: Arc<tokio::sync::Mutex<()>>,
+    authed_dcs: Arc<RwLock<std::collections::HashSet<AuthedDcKey>>>,
+    auth_locks: Arc<RwLock<AuthLockMap>>,
 }
 
 impl StreamEngine {
+    #[allow(dead_code)]
     pub fn new(pacer: Arc<AntiBanPacer>, max_bulk_connections: usize) -> Self {
+        Self::with_limits(pacer, max_bulk_connections, 256, 12)
+    }
+
+    pub fn with_limits(
+        pacer: Arc<AntiBanPacer>,
+        max_bulk_connections: usize,
+        cache_entries: usize,
+        per_account_limit: usize,
+    ) -> Self {
         Self {
-            cache: Arc::new(ChunkRingCache::new(128)),
-            bulk_semaphore: Arc::new(Semaphore::new(max_bulk_connections)),
+            cache: Arc::new(ChunkRingCache::new(cache_entries.max(8))),
+            bulk_semaphore: Arc::new(Semaphore::new(max_bulk_connections.max(1))),
+            per_account_limit: per_account_limit.max(1),
             account_semaphores: Arc::new(RwLock::new(HashMap::new())),
+            express_semaphores: Arc::new(RwLock::new(HashMap::new())),
             pacer,
             authed_dcs: Arc::new(RwLock::new(std::collections::HashSet::new())),
-            auth_lock: Arc::new(tokio::sync::Mutex::new(())),
+            auth_locks: Arc::new(RwLock::new(HashMap::new())),
         }
     }
 
-    async fn get_account_semaphore(&self, account_idx: usize) -> Arc<Semaphore> {
+    async fn get_auth_lock(&self, key: &AuthedDcKey) -> Arc<tokio::sync::Mutex<()>> {
         {
-            let map = self.account_semaphores.read().await;
-            if let Some(sem) = map.get(&account_idx) {
+            let map = self.auth_locks.read().await;
+            if let Some(lock) = map.get(key) {
+                return Arc::clone(lock);
+            }
+        }
+        let mut map = self.auth_locks.write().await;
+        if map.len() > 256 {
+            map.clear();
+        }
+        Arc::clone(
+            map.entry(key.clone())
+                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
+        )
+    }
+
+    async fn get_lane_semaphore(
+        sem_map: &RwLock<AccountSemaphoreMap>,
+        tenant_id: &str,
+        account_idx: usize,
+        limit: usize,
+    ) -> Arc<Semaphore> {
+        let key = (tenant_id.to_string(), account_idx);
+        {
+            let map = sem_map.read().await;
+            if let Some(sem) = map.get(&key) {
                 return Arc::clone(sem);
             }
         }
-        let mut map = self.account_semaphores.write().await;
+        let mut map = sem_map.write().await;
         Arc::clone(
-            map.entry(account_idx)
-                .or_insert_with(|| Arc::new(Semaphore::new(12))),
+            map.entry(key)
+                .or_insert_with(|| Arc::new(Semaphore::new(limit))),
         )
+    }
+
+    async fn get_account_semaphore(
+        &self,
+        tenant_id: &str,
+        account_idx: usize,
+        priority: StreamPriority,
+    ) -> Arc<Semaphore> {
+        if priority == StreamPriority::High {
+            Self::get_lane_semaphore(
+                &self.express_semaphores,
+                tenant_id,
+                account_idx,
+                self.per_account_limit.max(16),
+            )
+            .await
+        } else {
+            Self::get_lane_semaphore(
+                &self.account_semaphores,
+                tenant_id,
+                account_idx,
+                self.per_account_limit,
+            )
+            .await
+        }
     }
 
     async fn copy_auth_to_dc(
         &self,
         client: &Client,
         dc_id: i32,
+        tenant_id: &str,
         account_idx: usize,
     ) -> Result<(), String> {
         let exp = tl::functions::auth::ExportAuthorization { dc_id };
@@ -120,7 +264,7 @@ impl StreamEngine {
                                 .take_while(|c| c.is_ascii_digit())
                                 .collect::<String>();
                             if let Ok(secs) = num_str.parse::<u64>() {
-                                self.pacer.report_flood_wait(account_idx, secs).await;
+                                self.pacer.report_flood_wait_scoped(tenant_id, account_idx, secs).await;
                             }
                         }
                     }
@@ -145,9 +289,7 @@ impl StreamEngine {
                     Ok(Ok(_)) => Ok(()),
                     Ok(Err(e)) => {
                         let err_str = format!("{e:?}");
-                        if err_str.contains("DC_ID_INVALID")
-                            || err_str.contains("AUTH_BYTES_INVALID")
-                        {
+                        if err_str.contains("DC_ID_INVALID") {
                             Ok(())
                         } else {
                             Err(format!("ImportAuthorization error: {e:?}"))
@@ -159,23 +301,27 @@ impl StreamEngine {
         }
     }
 
-    pub async fn mark_dc_authed(&self, account_idx: usize, dc_id: i32) {
+    pub async fn mark_dc_authed(&self, tenant_id: &str, account_idx: usize, dc_id: i32) {
         let mut set = self.authed_dcs.write().await;
-        set.insert((account_idx, dc_id));
+        set.insert((tenant_id.to_string(), account_idx, dc_id, false));
+        set.insert((tenant_id.to_string(), account_idx, dc_id, true));
     }
 
-    pub async fn clear_authed_dcs(&self, account_idx: Option<usize>) {
+    pub async fn clear_authed_dcs(&self, tenant_id: Option<&str>, account_idx: Option<usize>) {
         let mut set = self.authed_dcs.write().await;
-        if let Some(idx) = account_idx {
-            set.retain(|(acc, _)| *acc != idx);
-        } else {
-            set.clear();
+        match (tenant_id, account_idx) {
+            (Some(t), Some(idx)) => set.retain(|(tid, acc, _, _)| !(tid == t && *acc == idx)),
+            (Some(t), None) => set.retain(|(tid, _, _, _)| tid != t),
+            (None, Some(idx)) => set.retain(|(_, acc, _, _)| *acc != idx),
+            (None, None) => set.clear(),
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn fetch_single_subchunk(
         &self,
         client: &Client,
+        tenant_id: &str,
         dc_id: i32,
         doc_id: i64,
         access_hash: i64,
@@ -185,8 +331,17 @@ impl StreamEngine {
         priority: StreamPriority,
         account_idx: usize,
     ) -> Result<Bytes, String> {
+        if offset < 0 || limit <= 0 || limit > MAX_CHUNK_SIZE_BYTES {
+            return Err(format!("INVALID_CHUNK_BOUNDS: offset={offset}, limit={limit}"));
+        }
+
+        let is_express = priority == StreamPriority::High;
+        self.pacer
+            .wait_for_slot_scoped(tenant_id, account_idx, limit as usize, is_express)
+            .await;
+
         let _account_permit = self
-            .get_account_semaphore(account_idx)
+            .get_account_semaphore(tenant_id, account_idx, priority)
             .await
             .acquire_owned()
             .await
@@ -203,14 +358,6 @@ impl StreamEngine {
             None
         };
 
-        self.pacer
-            .wait_for_slot(
-                account_idx,
-                limit as usize,
-                priority == StreamPriority::High,
-            )
-            .await;
-
         let req = tl::functions::upload::GetFile {
             precise: true,
             cdn_supported: false,
@@ -226,36 +373,41 @@ impl StreamEngine {
             limit,
         };
 
-        if !self.authed_dcs.read().await.contains(&(account_idx, dc_id)) {
-            let _guard = self.auth_lock.lock().await;
-            if !self.authed_dcs.read().await.contains(&(account_idx, dc_id)) {
-                self.copy_auth_to_dc(client, dc_id, account_idx).await?;
-                self.authed_dcs.write().await.insert((account_idx, dc_id));
+        let dc_key = (tenant_id.to_string(), account_idx, dc_id, is_express);
+        if !self.authed_dcs.read().await.contains(&dc_key) {
+            let lock = self.get_auth_lock(&dc_key).await;
+            let _guard = lock.lock().await;
+            if !self.authed_dcs.read().await.contains(&dc_key) {
+                self.copy_auth_to_dc(client, dc_id, tenant_id, account_idx).await?;
+                self.authed_dcs.write().await.insert(dc_key.clone());
             }
         }
 
+        let rpc_timeout_secs = if is_express { 10 } else { 20 };
         let invoke_fut = client.invoke_in_dc(dc_id, &req);
-        let invoke_res = tokio::time::timeout(std::time::Duration::from_secs(25), invoke_fut)
-            .await
-            .map_err(|_| "MTProto GetFile timed out after 25s".to_string())?;
+        let invoke_res =
+            tokio::time::timeout(std::time::Duration::from_secs(rpc_timeout_secs), invoke_fut)
+                .await
+                .map_err(|_| format!("MTProto GetFile timed out after {rpc_timeout_secs}s"))?;
 
         let result = match invoke_res {
             Ok(file) => file,
             Err(e) => {
                 let err_str = format!("{e:?}");
                 if err_str.contains("AUTH_KEY_UNREGISTERED") {
-                    let _guard = self.auth_lock.lock().await;
-                    if let Err(e_copy) = self.copy_auth_to_dc(client, dc_id, account_idx).await {
-                        return Err(e_copy);
-                    }
-                    self.authed_dcs.write().await.insert((account_idx, dc_id));
+                    let lock = self.get_auth_lock(&dc_key).await;
+                    let _guard = lock.lock().await;
+                    self.copy_auth_to_dc(client, dc_id, tenant_id, account_idx).await?;
+                    self.authed_dcs.write().await.insert(dc_key);
                     drop(_guard);
                     tokio::time::timeout(
-                        std::time::Duration::from_secs(25),
+                        std::time::Duration::from_secs(rpc_timeout_secs),
                         client.invoke_in_dc(dc_id, &req),
                     )
                     .await
-                    .map_err(|_| "MTProto GetFile retry timed out after 25s".to_string())?
+                    .map_err(|_| {
+                        format!("MTProto GetFile retry timed out after {rpc_timeout_secs}s")
+                    })?
                     .map_err(|e2| format!("MTProto GetFile retry error: {e2:?}"))?
                 } else if err_str.contains("FLOOD_WAIT") || err_str.contains("FLOOD_PREMIUM_WAIT") {
                     let mut wait_secs = 2u64;
@@ -268,7 +420,7 @@ impl StreamEngine {
                             wait_secs = secs;
                         }
                     }
-                    self.pacer.report_flood_wait(account_idx, wait_secs).await;
+                    self.pacer.report_flood_wait_scoped(tenant_id, account_idx, wait_secs).await;
                     return Err(format!("FLOOD_WAIT_{wait_secs}: {err_str}"));
                 } else {
                     return Err(format!("MTProto GetFile error: {e:?}"));
@@ -284,9 +436,11 @@ impl StreamEngine {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub async fn fetch_chunk(
         &self,
         client: &Client,
+        tenant_id: &str,
         dc_id: i32,
         doc_id: i64,
         access_hash: i64,
@@ -296,7 +450,12 @@ impl StreamEngine {
         priority: StreamPriority,
         account_idx: usize,
     ) -> Result<Bytes, String> {
+        if offset < 0 || limit <= 0 || limit > MAX_CHUNK_SIZE_BYTES {
+            return Err(format!("INVALID_CHUNK_BOUNDS: offset={offset}, limit={limit}"));
+        }
+
         let key = ChunkKey {
+            tenant_id: tenant_id.to_string(),
             dc_id,
             doc_id,
             offset,
@@ -307,10 +466,15 @@ impl StreamEngine {
             return Ok(cached);
         }
 
-        let max_sub_chunk = 512 * 1024;
+        let max_sub_chunk = if priority == StreamPriority::Bulk {
+            1024 * 1024
+        } else {
+            512 * 1024
+        };
         let result = if limit <= max_sub_chunk {
             self.fetch_single_subchunk(
                 client,
+                tenant_id,
                 dc_id,
                 doc_id,
                 access_hash,
@@ -323,12 +487,15 @@ impl StreamEngine {
             .await?
         } else {
             let mut sub_tasks = Vec::new();
+            let mut sub_limits = Vec::new();
             let mut cur_offset = offset;
             let mut remaining = limit;
             while remaining > 0 {
                 let cur_limit = remaining.min(max_sub_chunk);
+                sub_limits.push(cur_limit);
                 sub_tasks.push(self.fetch_single_subchunk(
                     client,
+                    tenant_id,
                     dc_id,
                     doc_id,
                     access_hash,
@@ -342,21 +509,38 @@ impl StreamEngine {
                 remaining -= cur_limit;
             }
             let sub_results = futures::future::try_join_all(sub_tasks).await?;
+            let total_parts = sub_results.len();
             let mut combined = bytes::BytesMut::with_capacity(limit as usize);
-            for sub in sub_results {
+            for (idx, sub) in sub_results.into_iter().enumerate() {
+                if idx + 1 < total_parts && sub.len() < sub_limits[idx] as usize {
+                    return Err(format!(
+                        "INCOMPLETE_SUBCHUNK: expected {} bytes at part {}, got {}",
+                        sub_limits[idx],
+                        idx,
+                        sub.len()
+                    ));
+                }
                 combined.extend_from_slice(&sub);
             }
             combined.freeze()
         };
 
-        self.pacer.report_success(result.len());
+        if result.is_empty() {
+            return Err("EMPTY_CHUNK_READ: MTProto returned 0 bytes".to_string());
+        }
+
+        self.pacer
+            .report_success_scoped(tenant_id, account_idx, result.len())
+            .await;
         self.cache.insert(key, result.clone()).await;
         Ok(result)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub async fn prewarm_header_and_tail(
         &self,
         client: &Client,
+        tenant_id: &str,
         dc_id: i32,
         doc_id: i64,
         access_hash: i64,
@@ -364,15 +548,20 @@ impl StreamEngine {
         file_size: i64,
         account_idx: usize,
     ) {
+        if file_size <= 0 {
+            return;
+        }
         let chunk_size = 512 * 1024;
         let c1 = client.clone();
         let ref1 = file_reference.clone();
+        let t1 = tenant_id.to_string();
         let s = self.clone_ref();
 
         tokio::spawn(async move {
             let _ = s
                 .fetch_chunk(
                     &c1,
+                    &t1,
                     dc_id,
                     doc_id,
                     access_hash,
@@ -386,15 +575,18 @@ impl StreamEngine {
         });
 
         if file_size > chunk_size as i64 {
-            let tail_offset = (file_size - chunk_size as i64).max(0);
+            let raw_tail = (file_size - chunk_size as i64).max(0);
+            let tail_offset = raw_tail - (raw_tail % 4096);
             let c2 = client.clone();
             let ref2 = file_reference;
+            let t2 = tenant_id.to_string();
             let s2 = self.clone_ref();
 
             tokio::spawn(async move {
                 let _ = s2
                     .fetch_chunk(
                         &c2,
+                        &t2,
                         dc_id,
                         doc_id,
                         access_hash,
@@ -413,10 +605,52 @@ impl StreamEngine {
         Self {
             cache: Arc::clone(&self.cache),
             bulk_semaphore: Arc::clone(&self.bulk_semaphore),
+            per_account_limit: self.per_account_limit,
             account_semaphores: Arc::clone(&self.account_semaphores),
+            express_semaphores: Arc::clone(&self.express_semaphores),
             pacer: Arc::clone(&self.pacer),
             authed_dcs: Arc::clone(&self.authed_dcs),
-            auth_lock: Arc::clone(&self.auth_lock),
+            auth_locks: Arc::clone(&self.auth_locks),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn test_chunk_ring_cache_512kb_paging_and_subslice() {
+        let cache = ChunkRingCache::new(16);
+        let one_mb = 1024 * 1024usize;
+        let half_mb = 512 * 1024usize;
+        let mut payload = vec![0u8; one_mb];
+        for (idx, b) in payload.iter_mut().enumerate() {
+            *b = (idx / half_mb) as u8 + 1;
+        }
+        let full_key = ChunkKey {
+            tenant_id: "default".to_string(),
+            dc_id: 5,
+            doc_id: 42,
+            offset: 0,
+            limit: one_mb as i32,
+        };
+        cache.insert(full_key.clone(), Bytes::from(payload)).await;
+
+        let reassembled = cache.get(&full_key).await.expect("1MB should reassemble from two 512KB pages");
+        assert_eq!(reassembled.len(), one_mb);
+        assert_eq!(reassembled[0], 1);
+        assert_eq!(reassembled[half_mb], 2);
+
+        let sub_key = ChunkKey {
+            tenant_id: "default".to_string(),
+            dc_id: 5,
+            doc_id: 42,
+            offset: half_mb as i64 + 4096,
+            limit: 65536,
+        };
+        let sub = cache.get(&sub_key).await.expect("64KB probe inside page 1 must hit cache");
+        assert_eq!(sub.len(), 65536);
+        assert!(sub.iter().all(|&b| b == 2));
     }
 }

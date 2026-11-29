@@ -26,11 +26,13 @@ services:
       - key: ADAPTIVE_MULTI_TURBO_ENABLED
         value: "true"
       - key: RUST_MULTI_TENANT_ENABLED
-        value: "false"
+        value: "true"
       - key: DATABASE_URL
         sync: false
       - key: SESSION_VAULT_MASTER_KEY
         sync: false
+      - key: PLAYBACK_SIGNING_SECRET
+        generateValue: true
       - key: ADMIN_BOOTSTRAP_TOKEN
         generateValue: true
       - key: TG_API_ID

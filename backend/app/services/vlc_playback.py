@@ -11,16 +11,17 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, Optional, Set, Tuple, Union
+from app.security_utils import canonical_chat_id
 
 logger = logging.getLogger("vlc_playback")
 
-DEFAULT_PLAYBACK_TTL_SECONDS = int(os.getenv("PLAYBACK_GRANT_TTL_SECONDS", "86400"))  # 24 hours
+DEFAULT_PLAYBACK_TTL_SECONDS = int(os.getenv("PLAYBACK_GRANT_TTL_SECONDS", "14400"))  # 4 hours
 
 
 def _is_production() -> bool:
     env = os.getenv("ENVIRONMENT", "").lower()
     profile = os.getenv("DEPLOYMENT_PROFILE", "").lower()
-    return env in ("production", "prod") or profile == "production"
+    return env in ("production", "prod") or profile in ("production", "render_free")
 
 
 def _get_signing_secret() -> bytes:
@@ -100,12 +101,7 @@ class PlaybackGrantStore:
             self._load_durable_revocations()
 
     def _norm_chat(self, chat_id: Union[str, int]) -> str:
-        s = str(chat_id).strip()
-        if s.startswith("-100"):
-            return s[4:]
-        if s.startswith("-"):
-            return s[1:]
-        return s
+        return canonical_chat_id(chat_id)
 
     def _load_durable_revocations(self) -> None:
         f = self.persistence_file
@@ -200,17 +196,17 @@ class PlaybackGrantStore:
 
         return token
 
-    def allows(
+    def verify(
         self,
         token: str,
         chat_id: Union[str, int],
         message_id: int,
-        tenant_id: Optional[str] = None
-    ) -> bool:
+        tenant_id: Optional[str] = None,
+    ) -> Optional[PlaybackGrant]:
         if not token or not isinstance(token, str):
-            return False
+            return None
         if self.ttl_seconds == 0:
-            return False
+            return None
 
         if self.persistence_file:
             self._load_durable_revocations()
@@ -223,25 +219,25 @@ class PlaybackGrantStore:
         # 1. In-memory registry lookup
         with self._lock:
             if token in self._revoked_tokens:
-                return False
+                return None
             revoked_at = self._revoked_media.get((norm_target, target_mid))
 
             grant = self._grants.get(token)
             if grant:
                 if grant.revoked:
-                    return False
+                    return None
                 if revoked_at is not None and grant.created_at <= revoked_at:
-                    return False
+                    return None
                 if grant.expires_at is not None and grant.expires_at <= now:
                     self._grants.pop(token, None)
-                    return False
+                    return None
                 norm_grant = self._norm_chat(grant.chat_id)
                 if norm_grant == norm_target and grant.message_id == target_mid:
                     # Enforce tenant isolation if grant is bound to a specific tenant
                     if grant.tenant_id and expected_tid and grant.tenant_id != expected_tid:
-                        return False
-                    return True
-                return False
+                        return None
+                    return grant
+                return None
 
         # 2. Cryptographic capability token verification (handles post-restart active tokens)
         parts = token.split(".")
@@ -257,14 +253,14 @@ class PlaybackGrantStore:
                 t_mid = int(t_mid_str)
                 t_exp = int(t_exp_str)
             except ValueError:
-                return False
+                return None
 
             if t_exp <= now:
-                return False
+                return None
             if t_chat != norm_target or t_mid != target_mid:
-                return False
+                return None
             if t_tid and expected_tid and t_tid != expected_tid:
-                return False
+                return None
 
             if t_tid:
                 expected_payload = f"{t_chat}:{t_mid}:{t_exp}:{t_gid}:{t_tid}".encode("utf-8")
@@ -273,20 +269,37 @@ class PlaybackGrantStore:
 
             expected_sig = hmac.new(self.secret, expected_payload, hashlib.sha256).hexdigest()[:32]
             if not hmac.compare_digest(t_sig, expected_sig):
-                return False
+                return None
 
             with self._lock:
                 if t_gid in self._revoked_tokens or token in self._revoked_tokens:
-                    return False
+                    return None
                 revoked_at = self._revoked_media.get((norm_target, target_mid))
                 if revoked_at is not None:
                     # Token was issued prior to media revocation
                     token_issued_at = float(t_exp) - float(self.ttl_seconds or DEFAULT_PLAYBACK_TTL_SECONDS)
                     if token_issued_at <= (revoked_at + 1.0):
-                        return False
-            return True
+                        return None
+            return PlaybackGrant(
+                chat_id=t_chat,
+                message_id=t_mid,
+                expires_at=float(t_exp),
+                grant_id=t_gid,
+                created_at=float(t_exp) - float(self.ttl_seconds or DEFAULT_PLAYBACK_TTL_SECONDS),
+                revoked=False,
+                tenant_id=t_tid or None,
+            )
 
-        return False
+        return None
+
+    def allows(
+        self,
+        token: str,
+        chat_id: Union[str, int],
+        message_id: int,
+        tenant_id: Optional[str] = None
+    ) -> bool:
+        return self.verify(token, chat_id, message_id, tenant_id=tenant_id) is not None
 
     def revoke(self, token: str) -> bool:
         """Explicitly revoke an active grant token with durable persistence."""

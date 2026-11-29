@@ -3,11 +3,17 @@ import logging
 import os
 import time
 import uuid
+from urllib.parse import urljoin
 import aiofiles
 import httpx
 from pathlib import Path
 from typing import Dict, List, Optional, Callable, Any
 from app.config import DOWNLOADS_DIR
+from app.security_utils import (
+    sanitize_safe_filename,
+    safe_resolve_under,
+    validate_public_http_url,
+)
 
 logger = logging.getLogger("download_manager")
 
@@ -32,13 +38,15 @@ class DownloadTask:
         source_url: str,
         filename: str,
         file_path: Path,
-        file_size: int = 0
+        file_size: int = 0,
+        user_id: Optional[str] = None
     ):
         self.id = task_id
         self.url = source_url
         self.filename = filename
         self.file_path = file_path
         self.file_size = file_size
+        self.user_id: Optional[str] = str(user_id) if user_id else None
         self.downloaded_bytes = 0
         self.progress = 0.0
         self.speed = 0.0
@@ -54,6 +62,7 @@ class DownloadTask:
     def to_dict(self) -> dict:
         return {
             "id": self.id,
+            "user_id": self.user_id,
             "url": self.url,
             "filename": self.filename,
             "file_size": self.file_size,
@@ -120,19 +129,27 @@ class DownloadManager:
                 break
         self._queue = asyncio.Queue()
 
-    async def add_url_download(self, url: str, custom_filename: Optional[str] = None) -> DownloadTask:
+    async def add_url_download(
+        self,
+        url: str,
+        custom_filename: Optional[str] = None,
+        user_id: Optional[str] = None,
+    ) -> DownloadTask:
+        validated_url = await validate_public_http_url(url)
         task_id = f"dl_{uuid.uuid4().hex[:10]}"
-        
-        # Derive initial filename from URL
-        inferred_name = url.split("?")[0].split("/")[-1].strip() or f"download_{task_id}.bin"
-        filename = custom_filename.strip() if custom_filename and custom_filename.strip() else inferred_name
-        file_path = DOWNLOADS_DIR / f"{task_id}_{filename}"
+
+        # Derive sanitized single-segment filename and guarantee path stays within DOWNLOADS_DIR
+        inferred_name = validated_url.split("?")[0].split("/")[-1].strip() or f"download_{task_id}.bin"
+        raw_filename = custom_filename.strip() if custom_filename and custom_filename.strip() else inferred_name
+        filename = sanitize_safe_filename(raw_filename, fallback=f"download_{task_id}.bin")
+        file_path = safe_resolve_under(DOWNLOADS_DIR, f"{task_id}_{filename}")
 
         task = DownloadTask(
             task_id=task_id,
-            source_url=url,
+            source_url=validated_url,
             filename=filename,
-            file_path=file_path
+            file_path=file_path,
+            user_id=user_id,
         )
         self.tasks[task_id] = task
         self._notify(task)
@@ -166,8 +183,11 @@ class DownloadManager:
                     pass
             self._notify(task)
 
-    def get_all_tasks(self) -> List[dict]:
-        return [t.to_dict() for t in self.tasks.values()]
+    def get_all_tasks(self, user_id: Optional[str] = None) -> List[dict]:
+        if user_id is None:
+            return [t.to_dict() for t in self.tasks.values()]
+        uid = str(user_id)
+        return [t.to_dict() for t in self.tasks.values() if str(getattr(t, "user_id", "") or "") == uid]
 
     async def _worker_loop(self):
         while self._is_running:
@@ -214,56 +234,109 @@ class DownloadManager:
 
         try:
             timeout = httpx.Timeout(connect=30.0, read=120.0, write=30.0, pool=None)
-            async with httpx.AsyncClient(timeout=timeout, follow_redirects=True) as client:
-                async with client.stream("GET", task.url, headers=headers) as resp:
-                    if resp.status_code not in (200, 206):
-                        raise Exception(f"HTTP Server returned error status {resp.status_code}")
+            async with httpx.AsyncClient(timeout=timeout, follow_redirects=False) as client:
+                max_redirects = 5
+                # Re-validate redirects cleanly without keeping intermediate response streams open,
+                # and re-open range requests after pause so network sockets don't stall across pause waits.
+                while True:
+                    if not task.pause_event.is_set():
+                        task.status = DownloadStatus.PAUSED
+                        self._notify(task)
+                        await task.pause_event.wait()
+                        if task.cancel_event.is_set():
+                            raise DownloadCancelledError("Download cancelled by user.")
+                        task.status = DownloadStatus.DOWNLOADING
+                        self._notify(task)
 
-                    content_length = resp.headers.get("Content-Length")
-                    if content_length and content_length.isdigit():
-                        task.file_size = resume_offset + int(content_length)
+                    resume_offset = task.file_path.stat().st_size if task.file_path.exists() else 0
+                    req_headers = {"Range": f"bytes={resume_offset}-"} if resume_offset > 0 else {}
+                    current_url = await validate_public_http_url(task.url)
 
-                    mode = "ab" if (resp.status_code == 206 and resume_offset > 0) else "wb"
-                    if mode == "wb":
-                        resume_offset = 0
+                    # Resolve redirect chain cleanly before opening final body stream, validating every hop
+                    final_url = current_url
+                    for _ in range(max_redirects + 1):
+                        await validate_public_http_url(final_url)
+                        async with client.stream("GET", final_url, headers=req_headers) as probe_resp:
+                            # Reject DNS rebinding / non-public peer if exposed by underlying stream
+                            try:
+                                stream = probe_resp.extensions.get("network_stream")
+                                if stream is not None and hasattr(stream, "get_extra_info"):
+                                    peer_info = stream.get_extra_info("peername")
+                                    if peer_info and isinstance(peer_info, tuple):
+                                        from app.security_utils import _is_public_ip_address
+                                        if not _is_public_ip_address(str(peer_info[0])):
+                                            raise ValueError(f"Blocked non-public resolved peer IP: {peer_info[0]}")
+                            except ValueError:
+                                raise
+                            except Exception:
+                                pass
 
-                    task.downloaded_bytes = resume_offset
+                            if probe_resp.status_code in (301, 302, 303, 307, 308):
+                                location = probe_resp.headers.get("location")
+                                if not location:
+                                    raise Exception("Redirect response missing Location header")
+                                final_url = await validate_public_http_url(urljoin(final_url, location))
+                                continue
 
-                    async with aiofiles.open(task.file_path, mode) as f:
-                        async for chunk in resp.aiter_bytes(chunk_size=256 * 1024):
-                            if task.cancel_event.is_set():
-                                raise DownloadCancelledError("Download cancelled by user.")
+                            if probe_resp.status_code not in (200, 206):
+                                raise Exception(f"HTTP Server returned error status {probe_resp.status_code}")
 
-                            if not task.pause_event.is_set():
-                                task.status = DownloadStatus.PAUSED
-                                self._notify(task)
-                                await task.pause_event.wait()
-                                if task.cancel_event.is_set():
-                                    raise DownloadCancelledError("Download cancelled by user.")
-                                task.status = DownloadStatus.DOWNLOADING
-                                self._notify(task)
+                            mode = "ab" if (probe_resp.status_code == 206 and resume_offset > 0) else "wb"
+                            if mode == "wb":
+                                resume_offset = 0
 
-                            await f.write(chunk)
-                            task.downloaded_bytes += len(chunk)
+                            content_length = probe_resp.headers.get("Content-Length")
+                            if content_length and content_length.isdigit():
+                                task.file_size = resume_offset + int(content_length)
 
-                            now = time.time()
-                            if (now - last_emit) >= 0.3:
-                                if task.file_size > 0:
-                                    task.progress = min(99.9, round((task.downloaded_bytes / task.file_size) * 100, 1))
+                            task.downloaded_bytes = resume_offset
+                            last_bytes = resume_offset
 
-                                elapsed = now - last_time
-                                if elapsed >= 0.5:
-                                    delta = task.downloaded_bytes - last_bytes
-                                    task.speed = max(0.0, delta / elapsed)
-                                    if task.file_size > task.downloaded_bytes and task.speed > 0:
-                                        task.eta = (task.file_size - task.downloaded_bytes) / task.speed
-                                    else:
-                                        task.eta = 0
-                                    last_time = now
-                                    last_bytes = task.downloaded_bytes
+                            paused_mid_stream = False
+                            async with aiofiles.open(task.file_path, mode) as f:
+                                async for chunk in probe_resp.aiter_bytes(chunk_size=256 * 1024):
+                                    if task.cancel_event.is_set():
+                                        raise DownloadCancelledError("Download cancelled by user.")
 
-                                last_emit = now
-                                self._notify(task)
+                                    if not task.pause_event.is_set():
+                                        await f.flush()
+                                        paused_mid_stream = True
+                                        break
+
+                                    await f.write(chunk)
+                                    task.downloaded_bytes += len(chunk)
+
+                                    now = time.time()
+                                    if (now - last_emit) >= 0.3:
+                                        if task.file_size > 0:
+                                            task.progress = min(99.9, round((task.downloaded_bytes / task.file_size) * 100, 1))
+
+                                        elapsed = now - last_time
+                                        if elapsed >= 0.5:
+                                            delta = task.downloaded_bytes - last_bytes
+                                            task.speed = max(0.0, delta / elapsed)
+                                            if task.file_size > task.downloaded_bytes and task.speed > 0:
+                                                task.eta = (task.file_size - task.downloaded_bytes) / task.speed
+                                            else:
+                                                task.eta = 0
+                                            last_time = now
+                                            last_bytes = task.downloaded_bytes
+
+                                        last_emit = now
+                                        self._notify(task)
+
+                            if paused_mid_stream:
+                                # Break out of redirect loop to close socket & wait on pause_event
+                                break
+                            # Completed full body transfer cleanly
+                            paused_mid_stream = False
+                            break
+                    else:
+                        raise Exception("Exceeded maximum safe redirect hops")
+
+                    if paused_mid_stream:
+                        continue
+                    break
 
             task.status = DownloadStatus.COMPLETED
             task.progress = 100.0

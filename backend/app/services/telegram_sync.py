@@ -179,11 +179,8 @@ class TelegramSyncService:
                 self._attached = True
                 logger.info(f"Telegram real-time sync service attached to MTProto client (User ID: {self._my_id}).")
 
-        try:
-            loop = asyncio.get_running_loop()
-            loop.create_task(_init_listener())
-        except RuntimeError:
-            pass
+        from app.task_utils import spawn_background_task
+        spawn_background_task(_init_listener(), name="telegram_sync_init", task_logger=logger)
 
     async def _handle_new_message(self, event: Any, is_edit: bool = False):
         """Processes incoming live messages and syncs Cinema catalog and chat dialogs."""

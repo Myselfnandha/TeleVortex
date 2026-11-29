@@ -54,6 +54,7 @@ class MultiTenantTelegramManager:
         # In-memory connection cache: {account_id: ManagedClient}
         self._active_clients: Dict[uuid.UUID, ManagedClient] = {}
         self._lock = asyncio.Lock()
+        self._account_locks: Dict[uuid.UUID, asyncio.Lock] = {}
         self._idle_sweeper_task: Optional[asyncio.Task] = None
 
     async def start(self) -> None:
@@ -63,8 +64,14 @@ class MultiTenantTelegramManager:
 
     async def stop(self) -> None:
         """Disconnects all managed clients cleanly on server shutdown."""
-        if self._idle_sweeper_task and not self._idle_sweeper_task.done():
-            self._idle_sweeper_task.cancel()
+        sweeper = self._idle_sweeper_task
+        self._idle_sweeper_task = None
+        if sweeper and not sweeper.done():
+            sweeper.cancel()
+            try:
+                await asyncio.gather(sweeper, return_exceptions=True)
+            except Exception:
+                pass
 
         async with self._lock:
             for account_id, managed in list(self._active_clients.items()):
@@ -119,10 +126,10 @@ class MultiTenantTelegramManager:
         Strictly enforces tenant ownership boundaries.
         """
         session_maker = get_sessionmaker()
+        # Load account metadata & encrypted session outside network I/O to avoid holding DB connections open
         async with session_maker() as db_session:
             tg_repo = TelegramAccountRepository(db_session)
             vault_repo = SessionVaultRepository(db_session)
-            audit_repo = AuditRepository(db_session)
 
             # Resolve account
             account: Optional[TelegramAccount] = None
@@ -144,41 +151,65 @@ class MultiTenantTelegramManager:
             if account.status == "unlinked":
                 raise AccountNotLinkedError(f"Telegram account {account.id} is unlinked.")
 
-            # Check cached active client
-            async with self._lock:
-                if account.id in self._active_clients:
-                    managed = self._active_clients[account.id]
-                    if managed.client.is_connected():
-                        managed.last_accessed_at = time.time()
-                        return managed.client
-                    else:
-                        # Attempt single-flight recovery via ACRM before discarding
-                        from app.services.connection_recovery import (
-                            connection_recovery_manager,
-                            RecoveryScope,
-                            RecoveryReason,
-                            ConnectionState
-                        )
-                        scope = RecoveryScope(
-                            tenant_id=str(principal.user_id),
-                            account_id=str(account.id),
-                            dc_id=getattr(managed.client.session, "dc_id", 5) or 5,
-                            transport="telethon"
-                        )
-                        st = await connection_recovery_manager.recover_connection(
-                            scope=scope,
-                            reason=RecoveryReason.SOCKET_RESET,
-                            client=managed.client,
-                            on_reconnect_coro=managed.client.connect
-                        )
-                        if st == ConnectionState.CONNECTED and managed.client.is_connected():
-                            managed.last_accessed_at = time.time()
-                            return managed.client
-                        # Stale connection in cache could not be recovered, discard and recreate
-                        self._active_clients.pop(account.id, None)
+            all_user_accounts = await tg_repo.list_user_accounts(principal.user_id)
+            eligible_sorted = sorted(
+                [a for a in all_user_accounts if a.status in ("linked", "active")],
+                key=lambda a: (0 if a.role == "primary" else 1, getattr(a, "created_at", 0) or 0, str(a.id)),
+            )
+            acc_idx = next((idx for idx, a in enumerate(eligible_sorted) if a.id == account.id), 0 if account.role == "primary" else 1)
 
-            # Lazy initialization: load session string from encrypted vault
+            # Fast check under global map lock before loading vault session
+            async with self._lock:
+                managed = self._active_clients.get(account.id)
+                if managed and managed.client.is_connected():
+                    managed.last_accessed_at = time.time()
+                    setattr(managed.client, "_tenant_user_id", str(principal.user_id))
+                    setattr(managed.client, "_tenant_account_id", str(account.id))
+                    setattr(managed.client, "_turbo_slot", acc_idx + 1)
+                    return managed.client
+                acc_lock = self._account_locks.setdefault(account.id, asyncio.Lock())
+
             session_str = await vault_repo.load_session(principal.user_id, account.id)
+
+        async with acc_lock:
+            async with self._lock:
+                managed = self._active_clients.get(account.id)
+            if managed is not None:
+                if managed.client.is_connected():
+                    managed.last_accessed_at = time.time()
+                    setattr(managed.client, "_tenant_user_id", str(principal.user_id))
+                    setattr(managed.client, "_tenant_account_id", str(account.id))
+                    setattr(managed.client, "_turbo_slot", acc_idx + 1)
+                    return managed.client
+                # Run single-flight recovery outside the global _lock so other tenants aren't blocked
+                from app.services.connection_recovery import (
+                    connection_recovery_manager,
+                    RecoveryScope,
+                    RecoveryReason,
+                    ConnectionState
+                )
+                scope = RecoveryScope(
+                    tenant_id=str(principal.user_id),
+                    account_id=str(account.id),
+                    dc_id=getattr(managed.client.session, "dc_id", 5) or 5,
+                    transport="telethon"
+                )
+
+                async def _reconnect_managed() -> bool:
+                    await managed.client.connect()
+                    return bool(managed.client.is_connected())
+
+                st = await connection_recovery_manager.recover_connection(
+                    scope=scope,
+                    reason=RecoveryReason.SOCKET_RESET,
+                    client=managed.client,
+                    on_reconnect_coro=_reconnect_managed
+                )
+                if st == ConnectionState.CONNECTED and managed.client.is_connected():
+                    managed.last_accessed_at = time.time()
+                    return managed.client
+                async with self._lock:
+                    self._active_clients.pop(account.id, None)
 
             client = TelegramClient(
                 StringSession(session_str),
@@ -188,6 +219,9 @@ class MultiTenantTelegramManager:
                 system_version="Linux Multi-Tenant",
                 app_version="3.0.0"
             )
+            setattr(client, "_tenant_user_id", str(principal.user_id))
+            setattr(client, "_tenant_account_id", str(account.id))
+            setattr(client, "_turbo_slot", acc_idx + 1)
 
             try:
                 await client.connect()
@@ -195,23 +229,25 @@ class MultiTenantTelegramManager:
                 if not is_auth:
                     raise RelinkRequiredError("Telegram user authorization check failed.")
             except (AuthKeyUnregisteredError, SessionRevokedError, UserDeactivatedError, RelinkRequiredError) as e:
-                # Mark account as relink_required in database
+                # Mark account as relink_required in a short-lived DB transaction
                 logger.warning(f"Telegram authorization revoked for account {account.id}: {e}")
-                await tg_repo.update_status(account.id, principal.user_id, "relink_required")
-                await audit_repo.log_event(
-                    event_type="telegram.auth_revoked",
-                    user_id=principal.user_id,
-                    telegram_account_id=account.id,
-                    metadata={"reason": str(e)}
-                )
-                await db_session.commit()
+                async with session_maker() as err_db:
+                    err_tg_repo = TelegramAccountRepository(err_db)
+                    err_audit_repo = AuditRepository(err_db)
+                    await err_tg_repo.update_status(account.id, principal.user_id, "relink_required")
+                    await err_audit_repo.log_event(
+                        event_type="telegram.auth_revoked",
+                        user_id=principal.user_id,
+                        telegram_account_id=account.id,
+                        metadata={"reason": str(e)}
+                    )
+                    await err_db.commit()
                 if client.is_connected():
                     await client.disconnect()
                 raise RelinkRequiredError(
                     "Telegram session has expired or was revoked. Please relink your Telegram account."
                 )
 
-            # Cache connected client
             now = time.time()
             managed = ManagedClient(
                 account_id=account.id,
@@ -223,6 +259,31 @@ class MultiTenantTelegramManager:
             )
             async with self._lock:
                 self._active_clients[account.id] = managed
+
+            if account.role == "primary":
+                try:
+                    from app.services.series_tracker import series_tracker
+                    series_tracker.attach_to_client(client, user_id=str(principal.user_id))
+                except Exception as st_err:
+                    logger.debug(f"SeriesTracker attach notice: {st_err}")
+
+            try:
+                from app.config import RUST_MULTI_TENANT_ENABLED
+                if RUST_MULTI_TENANT_ENABLED:
+                    from app.services.rust_bridge import rust_bridge
+                    from app.task_utils import spawn_background_task
+                    spawn_background_task(
+                        rust_bridge.register_tenant_client(
+                            user_id=str(principal.user_id),
+                            tg_client=client,
+                            account_idx=acc_idx,
+                            dc_id=getattr(getattr(client, "session", None), "dc_id", 5) or 5,
+                        ),
+                        name=f"rust_reg_tenant_{principal.user_id}_{acc_idx}",
+                        task_logger=logger,
+                    )
+            except Exception as rb_err:
+                logger.debug(f"Rust tenant registration notice: {rb_err}")
 
             logger.info(f"Connected and cached Telegram client for account {account.id} (user {principal.user_id})")
             return client
@@ -253,11 +314,20 @@ class MultiTenantTelegramManager:
         remote_revoked = False
         active_client = None
 
-        # Disconnect active client if present
+        # Disconnect active client if present and unregister from Rust core
         async with self._lock:
             if account_id in self._active_clients:
                 managed = self._active_clients.pop(account_id)
                 active_client = managed.client
+        try:
+            from app.config import RUST_MULTI_TENANT_ENABLED
+            if RUST_MULTI_TENANT_ENABLED:
+                from app.services.rust_bridge import rust_bridge
+                slot = getattr(active_client, "_turbo_slot", None) if active_client is not None else None
+                acc_idx = (slot - 1) if (isinstance(slot, int) and slot >= 1) else None
+                await rust_bridge.unregister_session(account_idx=acc_idx, tenant_id=str(principal.user_id))
+        except Exception:
+            pass
 
         session_maker = get_sessionmaker()
         async with session_maker() as db_session:

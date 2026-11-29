@@ -7,6 +7,8 @@ import { AuthModal } from '@/components/AuthModal';
 import { DeviceAuthGateModal } from '@/components/DeviceAuthGateModal';
 import { MultiTenantAuthModal } from '@/components/v3/MultiTenantAuthModal';
 import { ToastContainer } from '@/components/ToastContainer';
+import { ErrorBoundary } from '@/components/ErrorBoundary';
+import { ErrorStateBanner } from '@/components/ErrorStateBanner';
 import { Loader2, ShieldCheck, User } from 'lucide-react';
 import { api } from '@/services/api';
 import { socketService } from '@/services/socket';
@@ -21,12 +23,18 @@ const ViewLoadingFallback: React.FC = () => (
   <div
     role="status"
     aria-live="polite"
-    className="w-full min-h-[50vh] flex flex-col items-center justify-center gap-3 p-8"
+    className="w-full min-h-[50vh] flex flex-col items-center justify-center gap-3.5 p-8 relative"
   >
+    <div className="fixed top-0 left-0 right-0 h-0.5 bg-primary/15 overflow-hidden z-50 pointer-events-none">
+      <div className="h-full bg-gradient-to-r from-primary via-sky-400 to-primary rounded-full tg-progress-indeterminate" />
+    </div>
     <div className="relative flex items-center justify-center">
       <div className="w-10 h-10 rounded-2xl bg-primary/10 border border-primary/20 animate-pulse flex items-center justify-center">
         <Loader2 className="w-5 h-5 text-primary animate-spin" />
       </div>
+    </div>
+    <div className="w-48 h-1.5 rounded-full bg-muted overflow-hidden border border-border/40" role="progressbar" aria-label="Loading view">
+      <div className="h-full bg-gradient-to-r from-primary via-sky-400 to-primary rounded-full tg-progress-indeterminate" />
     </div>
     <p className="text-xs font-mono text-muted-foreground animate-pulse">Loading view...</p>
   </div>
@@ -42,17 +50,30 @@ const MainLayout: React.FC = () => {
     setMultiTenantModalOpen,
     refreshV3User,
     isAuthLoading,
+    authError,
   } = useApp();
   const [isDeviceGateOpen, setIsDeviceGateOpen] = useState(false);
+  const [bootProgress, setBootProgress] = useState(18);
   const hasWorkspaceAccess = Boolean(v3User) || isLocalNoAuth;
 
   useEffect(() => {
-    // If authenticated with v3 or running in authorized local loopback mode, legacy device gate is not needed
+    if (!isAuthLoading) return;
+    const timer = window.setInterval(() => {
+      setBootProgress((prev) => {
+        if (prev >= 92) return prev;
+        const step = prev < 50 ? 9 : prev < 75 ? 5 : 2;
+        return Math.min(92, prev + step);
+      });
+    }, 180);
+    return () => window.clearInterval(timer);
+  }, [isAuthLoading]);
+
+  useEffect(() => {
     if (v3User || isLocalNoAuth) {
-      setIsDeviceGateOpen(false);
       return;
     }
 
+    let cancelled = false;
     const checkDeviceAuth = async () => {
       try {
         const storedToken = api.getStoredToken();
@@ -60,7 +81,7 @@ const MainLayout: React.FC = () => {
         if (storedToken && storedToken.length !== 64) {
           try {
             const loginRes = await api.deviceLogin(storedToken);
-            if (loginRes.success) {
+            if (!cancelled && loginRes.success) {
               socketService.reconnectWithToken(storedToken);
               setIsDeviceGateOpen(false);
               return;
@@ -71,32 +92,67 @@ const MainLayout: React.FC = () => {
         }
 
         const status = await api.getDeviceAuthStatus();
-        if (status.auth_required && !status.authenticated) {
+        if (!cancelled && status.auth_required && !status.authenticated && !status.has_v3_session) {
           setIsDeviceGateOpen(true);
         }
       } catch {
-        // If 401 or network error, let listener handle it
+        // Wait for auth listener if 401
       }
     };
     checkDeviceAuth();
 
-    // 2. Listen for 401s across the application only for non-v3
     const unsubAuth = api.onAuthRequired(() => {
-      if (!v3User && !isLocalNoAuth) {
+      if (!v3User && !isLocalNoAuth && !isMultiTenantModalOpen) {
         setIsDeviceGateOpen(true);
       }
     });
 
     return () => {
+      cancelled = true;
       unsubAuth();
     };
-  }, [v3User, isLocalNoAuth]);
+  }, [v3User, isLocalNoAuth, isMultiTenantModalOpen]);
 
   if (isAuthLoading) {
+    const bootStage =
+      bootProgress < 40
+        ? 'Connecting to backend...'
+        : bootProgress < 75
+        ? 'Restoring Telegram session & Multi-Turbo pool...'
+        : 'Preparing workspace...';
     return (
-      <div className="h-screen w-screen bg-background text-foreground flex flex-col items-center justify-center gap-3">
-        <Loader2 className="w-8 h-8 text-primary animate-spin" />
-        <p className="text-xs font-mono text-muted-foreground animate-pulse">Initializing TG Power Suite...</p>
+      <div className="h-screen w-screen bg-background text-foreground flex flex-col items-center justify-center gap-4 p-6 relative overflow-hidden">
+        <div className="fixed top-0 left-0 right-0 h-1 bg-primary/15 overflow-hidden z-50">
+          <div
+            className="h-full bg-gradient-to-r from-primary via-sky-400 to-emerald-400 transition-[width] duration-200 ease-out"
+            style={{ width: `${bootProgress}%` }}
+          />
+        </div>
+        <div className="w-12 h-12 rounded-2xl bg-primary/10 border border-primary/20 flex items-center justify-center shadow-sm">
+          <Loader2 className="w-6 h-6 text-primary animate-spin" />
+        </div>
+        <div className="w-full max-w-xs space-y-2 text-center">
+          <p className="text-sm font-semibold tracking-tight text-foreground">
+            Initializing TG Power Suite...
+          </p>
+          <div
+            role="progressbar"
+            aria-label="TG Power Suite initialization progress"
+            aria-valuemin={0}
+            aria-valuemax={100}
+            aria-valuenow={bootProgress}
+            className="relative w-full h-2 rounded-full bg-muted overflow-hidden border border-border/50"
+          >
+            <div
+              className="h-full rounded-full bg-gradient-to-r from-primary via-sky-400 to-emerald-400 transition-[width] duration-200 ease-out"
+              style={{ width: `${bootProgress}%` }}
+            />
+          </div>
+          <div className="flex items-center justify-between text-[11px] font-mono text-muted-foreground">
+            <span className="truncate">{bootStage}</span>
+            <span className="shrink-0 tabular-nums">{bootProgress}%</span>
+          </div>
+        </div>
       </div>
     );
   }
@@ -133,59 +189,82 @@ const MainLayout: React.FC = () => {
           className="flex-1 min-h-0 min-w-0 w-full relative focus:outline-none flex flex-col overflow-hidden"
         >
           {!hasWorkspaceAccess ? (
-            <div className="flex-1 min-h-0 flex flex-col items-center justify-center gap-4 text-center p-6 animate-in fade-in">
-              <div className="w-14 h-14 rounded-2xl bg-primary/10 border border-primary/20 flex items-center justify-center text-primary shadow-lg shadow-primary/5">
-                <ShieldCheck className="w-7 h-7" />
+            authError ? (
+              <div className="flex-1 min-h-0 flex items-center justify-center p-6 animate-in fade-in">
+                <div className="w-full max-w-md space-y-3">
+                  <ErrorStateBanner
+                    error={authError}
+                    onRetry={() => void refreshV3User()}
+                    retryLabel="Retry Connection"
+                    actions={
+                      <button
+                        type="button"
+                        onClick={() => setMultiTenantModalOpen(true)}
+                        className="h-7 px-2.5 text-xs rounded-md border border-border/70 bg-background hover:bg-muted text-foreground cursor-pointer"
+                      >
+                        Sign In
+                      </button>
+                    }
+                  />
+                </div>
               </div>
-              <div className="space-y-1.5 max-w-sm">
-                <h2 className="text-xl font-bold tracking-tight">Identity Authentication Required</h2>
-                <p className="text-xs text-muted-foreground leading-relaxed">
-                  Sign in or register an account to access private Telegram channels, encrypted turbo cloud media, and device controls.
-                </p>
+            ) : (
+              <div className="flex-1 min-h-0 flex flex-col items-center justify-center gap-4 text-center p-6 animate-in fade-in">
+                <div className="w-14 h-14 rounded-2xl bg-primary/10 border border-primary/20 flex items-center justify-center text-primary shadow-lg shadow-primary/5">
+                  <ShieldCheck className="w-7 h-7" />
+                </div>
+                <div className="space-y-1.5 max-w-sm">
+                  <h2 className="text-xl font-bold tracking-tight">Identity Authentication Required</h2>
+                  <p className="text-xs text-muted-foreground leading-relaxed">
+                    Sign in or register an account to access private Telegram channels, encrypted turbo cloud media, and device controls.
+                  </p>
+                </div>
+                <button
+                  onClick={() => setMultiTenantModalOpen(true)}
+                  className="mt-2 inline-flex items-center gap-2 px-5 py-2.5 rounded-xl bg-primary text-primary-foreground text-xs font-semibold shadow-md hover:opacity-95 transition-all cursor-pointer"
+                >
+                  <User className="w-4 h-4" />
+                  <span>Sign In / Register</span>
+                </button>
               </div>
-              <button
-                onClick={() => setMultiTenantModalOpen(true)}
-                className="mt-2 inline-flex items-center gap-2 px-5 py-2.5 rounded-xl bg-primary text-primary-foreground text-xs font-semibold shadow-md hover:opacity-95 transition-all cursor-pointer"
-              >
-                <User className="w-4 h-4" />
-                <span>Sign In / Register</span>
-              </button>
-            </div>
+            )
           ) : (
-            <Suspense fallback={<ViewLoadingFallback />}>
-              {activeTab === 'dashboard' && (
-                <div className="flex-1 min-h-0 h-full flex flex-col overflow-hidden">
-                  <ManagementDashboardView />
-                </div>
-              )}
-              {activeTab === 'uploader' && (
-                <div className="flex-1 min-h-0 h-full flex flex-col overflow-hidden">
-                  <ManagementDashboardView initialSubTab="uploader" />
-                </div>
-              )}
-              {activeTab === 'sniffer' && (
-                <div className="flex-1 min-h-0 h-full flex flex-col overflow-hidden">
-                  <ManagementDashboardView initialSubTab="sniffer" />
-                </div>
-              )}
-              {activeTab === 'history' && (
-                <div className="flex-1 min-h-0 h-full flex flex-col overflow-hidden">
-                  <ManagementDashboardView initialSubTab="history" />
-                </div>
-              )}
-              {activeTab === 'cinema' && <CinemaView />}
-              {activeTab === 'settings' && (
-                <div className="flex-1 min-h-0 overflow-y-auto">
-                  <SettingsView />
-                </div>
-              )}
-            </Suspense>
+            <ErrorBoundary key={activeTab} context={`Workspace View (${activeTab})`} onReset={() => {}}>
+              <Suspense fallback={<ViewLoadingFallback />}>
+                {activeTab === 'dashboard' && (
+                  <div className="flex-1 min-h-0 h-full flex flex-col overflow-hidden">
+                    <ManagementDashboardView />
+                  </div>
+                )}
+                {activeTab === 'uploader' && (
+                  <div className="flex-1 min-h-0 h-full flex flex-col overflow-hidden">
+                    <ManagementDashboardView initialSubTab="uploader" />
+                  </div>
+                )}
+                {activeTab === 'sniffer' && (
+                  <div className="flex-1 min-h-0 h-full flex flex-col overflow-hidden">
+                    <ManagementDashboardView initialSubTab="sniffer" />
+                  </div>
+                )}
+                {activeTab === 'history' && (
+                  <div className="flex-1 min-h-0 h-full flex flex-col overflow-hidden">
+                    <ManagementDashboardView initialSubTab="history" />
+                  </div>
+                )}
+                {activeTab === 'cinema' && <CinemaView />}
+                {activeTab === 'settings' && (
+                  <div className="flex-1 min-h-0 overflow-y-auto cinema-scroll-smooth scrollbar-thin">
+                    <SettingsView />
+                  </div>
+                )}
+              </Suspense>
+            </ErrorBoundary>
           )}
         </main>
       </div>
 
       <MultiTenantAuthModal
-        isOpen={!hasWorkspaceAccess || isMultiTenantModalOpen}
+        isOpen={(!hasWorkspaceAccess && !authError) || isMultiTenantModalOpen}
         canClose={hasWorkspaceAccess}
         onClose={() => setMultiTenantModalOpen(false)}
         onSuccess={async () => {
@@ -194,7 +273,7 @@ const MainLayout: React.FC = () => {
       />
       <AuthModal />
       <DeviceAuthGateModal
-        isOpen={isDeviceGateOpen}
+        isOpen={isDeviceGateOpen && !v3User && !isLocalNoAuth && !isMultiTenantModalOpen}
         onSuccess={() => setIsDeviceGateOpen(false)}
       />
       <ToastContainer />

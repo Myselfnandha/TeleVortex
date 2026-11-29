@@ -36,6 +36,8 @@ from app.routes.devices_v3 import router as devices_v3_router
 from app.routes.telegram_link_v3 import router as telegram_link_v3_router
 from app.routes.playback_grants_v3 import router as playback_grants_v3_router
 from app.routes.turbo_v3 import router as turbo_v3_router
+from app.routes.series_tracker import router as series_tracker_router
+from app.services.series_tracker import series_tracker
 from app.telegram.client_manager import multi_tenant_manager
 from app.db.session import init_db as init_db_v3, close_db as close_db_v3
 from app.telegram_client import TelegramClientManager
@@ -66,14 +68,19 @@ class SensitiveDataFilter(logging.Filter):
     Matches all query parameter variations and header patterns regardless of token length.
     """
     # Use atomic grouping (?>...) to prevent backtracking on long inputs
-    TOKEN_REGEX = re.compile(r'([?&](?:token|playback_token|grant|apiKey|api_key|key|secret|auth|access_token)=)[^&\s"\']+', re.IGNORECASE)
+    TOKEN_REGEX = re.compile(
+        r'([?&](?:token|playback_token|grant|apiKey|api_key|key|secret|auth|access_token|session_token|tg_session|tg_api_token|tg_device_token|bot_token|password)=)[^&\s"\']+',
+        re.IGNORECASE
+    )
     BEARER_REGEX = re.compile(r'(Bearer\s+)\S+', re.IGNORECASE)
-    HEADER_REGEX = re.compile(r'((?:X-API-Key|Authorization)\s*[:=]\s*)[^\r\n,]+', re.IGNORECASE)
+    HEADER_REGEX = re.compile(r'((?:X-API-Key|Authorization|Cookie|Set-Cookie|X-Device-Token)\s*[:=]\s*)[^\r\n,]+', re.IGNORECASE)
+    COOKIE_REGEX = re.compile(r'((?:tg_session|tg_api_token|tg_device_token|session_token)=)[^;\s"\']+', re.IGNORECASE)
 
     def _sanitize(self, text: str) -> str:
         text = self.TOKEN_REGEX.sub(r'\1[REDACTED]', text)
         text = self.BEARER_REGEX.sub(r'\1[REDACTED]', text)
         text = self.HEADER_REGEX.sub(r'\1[REDACTED]', text)
+        text = self.COOKIE_REGEX.sub(r'\1[REDACTED]', text)
         return text
 
     def filter(self, record: logging.LogRecord) -> bool:
@@ -93,6 +100,7 @@ class EndpointFilter(logging.Filter):
         "/api/auth/qr/status",
         "/api/auth/secondary/status",
         "/api/auth/secondary/qr/status",
+        "/api/auth/turbo/accounts/add/qr/status",
         "/api/history",
         "/api/system/network",
         "/socket.io/",
@@ -144,12 +152,13 @@ def cleanup_stale_temp_files():
         logger.warning(f"Error during temp file cleanup: {e}")
 
 async def _telemetry_broadcast_loop():
-    """Periodically broadcasts real-time system & throughput telemetry to all connected clients."""
+    """Periodically broadcasts system telemetry strictly to authorized admin rooms."""
     while True:
         try:
             await asyncio.sleep(2)
             stats = get_system_telemetry()
-            await sio.emit("telemetry:stats", stats)
+            await sio.emit("telemetry:stats", stats, room="legacy_admin")
+            await sio.emit("telemetry:stats", stats, room="telemetry_admins")
         except asyncio.CancelledError:
             break
         except Exception as e:
@@ -160,10 +169,10 @@ async def _periodic_maintenance_loop():
     while True:
         try:
             await asyncio.sleep(3600)
-            cleanup_stale_temp_files()
+            await asyncio.to_thread(cleanup_stale_temp_files)
             from app.services.stream_cache import stream_cache_service
-            stream_cache_service.check_disk_guard()
-            stream_cache_service.evict_if_needed()
+            await asyncio.to_thread(stream_cache_service.check_disk_guard)
+            await asyncio.to_thread(stream_cache_service.evict_if_needed)
         except asyncio.CancelledError:
             break
         except Exception as e:
@@ -177,12 +186,26 @@ async def lifespan(app: FastAPI):
     initializes Telethon client, and connects sniffer service.
     """
     logger.info("Initializing TG Power Suite Backend...")
+    startup_bg_tasks: set[asyncio.Task] = set()
+
+    def _spawn_startup_task(coro, label: str) -> None:
+        t = asyncio.create_task(coro)
+        startup_bg_tasks.add(t)
+
+        def _done(done_t: asyncio.Task) -> None:
+            startup_bg_tasks.discard(done_t)
+            if not done_t.cancelled():
+                exc = done_t.exception()
+                if exc is not None:
+                    logger.debug(f"Startup background task '{label}' notice: {exc}")
+
+        t.add_done_callback(_done)
 
     # 1. Cleanup old orphaned temp files & unmerged stream blocks
-    cleanup_stale_temp_files()
+    await asyncio.to_thread(cleanup_stale_temp_files)
     try:
         from app.services.stream_cache import stream_cache_service
-        stream_cache_service.startup_purge(wipe_all=True)
+        await asyncio.to_thread(stream_cache_service.startup_purge, True)
     except Exception as e:
         logger.debug(f"Initial stream cache sweep notice: {e}")
 
@@ -228,6 +251,7 @@ async def lifespan(app: FastAPI):
                 sniffer_service.attach_to_client(client)
                 from app.services.telegram_sync import telegram_sync_service
                 telegram_sync_service.attach_to_client(client)
+                series_tracker.attach_to_client(client)
 
                 if await TelegramClientManager.is_secondary_authorized():
                     sec_client = await TelegramClientManager.get_secondary_client()
@@ -236,12 +260,18 @@ async def lifespan(app: FastAPI):
                         if sec_info:
                             logger.info(f"Secondary Telegram client ready: {sec_info.get('first_name')} (@{sec_info.get('username')})")
                 try:
-                    asyncio.create_task(TelegramClientManager.ensure_streaming_relay_channel())
+                    extra_loaded = await TelegramClientManager.initialize_extra_turbo_clients()
+                    for ex in extra_loaded:
+                        logger.info(f"Turbo account #{ex.get('slot')} ready: {ex.get('first_name')} (@{ex.get('username')})")
+                except Exception as ete:
+                    logger.debug(f"Extra Turbo startup init notice: {ete}")
+                try:
+                    _spawn_startup_task(TelegramClientManager.ensure_streaming_relay_channel(), "relay_channel")
                 except Exception as rce:
                     logger.debug(f"Relay channel init task launch notice: {rce}")
                 try:
                     from app.routes.chats import preload_chats
-                    asyncio.create_task(preload_chats())
+                    _spawn_startup_task(preload_chats(), "preload_chats")
                 except Exception as pce:
                     logger.debug(f"Preload chats launch notice: {pce}")
             else:
@@ -266,15 +296,35 @@ async def lifespan(app: FastAPI):
     logger.info("Shutting down TG Power Suite backend...")
     telemetry_task.cancel()
     maintenance_task.cancel()
+    for bg_t in list(startup_bg_tasks):
+        if not bg_t.done():
+            bg_t.cancel()
     try:
         from app.services.network_monitor import network_monitor
         network_monitor.stop()
     except Exception:
         pass
     try:
-        await asyncio.gather(telemetry_task, maintenance_task, return_exceptions=True)
+        await asyncio.gather(telemetry_task, maintenance_task, *list(startup_bg_tasks), return_exceptions=True)
     except Exception:
         pass
+    startup_bg_tasks.clear()
+
+    for _svc_mod, _svc_name in (
+        ("app.services.sniffer_service", "sniffer_service"),
+        ("app.services.telegram_sync", "telegram_sync_service"),
+        ("app.services.rate_governor", "rate_governor"),
+    ):
+        try:
+            mod = __import__(_svc_mod, fromlist=[_svc_name])
+            svc = getattr(mod, _svc_name, None)
+            stop_fn = getattr(svc, "stop", None)
+            if callable(stop_fn):
+                res = stop_fn()
+                if asyncio.iscoroutine(res):
+                    await res
+        except Exception as e:
+            logger.debug(f"Service {_svc_name} stop notice: {e}")
 
     try:
         from app.services.stream_engine import stream_engine
@@ -304,6 +354,11 @@ async def lifespan(app: FastAPI):
         await folder_watcher.stop()
     except Exception as e:
         logger.debug(f"Folder watcher stop error: {e}")
+
+    try:
+        await series_tracker.stop()
+    except Exception as e:
+        logger.debug(f"Series tracker stop error: {e}")
 
     await queue_manager.stop_workers()
     await TelegramClientManager.disconnect()
@@ -443,7 +498,6 @@ class GlobalAuthEnforcementMiddleware:
         "/assets/",
         "/css/",
         "/js/",
-        "/api/v3/",
     )
     PUBLIC_PATHS = {
         "/",
@@ -460,6 +514,10 @@ class GlobalAuthEnforcementMiddleware:
         "/api/auth/device/status",
         "/api/auth/device/login",
         "/api/auth/device/logout",
+        "/api/v3/auth/login",
+        "/api/v3/auth/register",
+        "/api/v3/auth/passkey/login-options",
+        "/api/v3/auth/passkey/login-verify",
     }
 
     def __init__(self, app):
@@ -468,51 +526,74 @@ class GlobalAuthEnforcementMiddleware:
     async def __call__(self, scope, receive, send):
         if scope["type"] == "http":
             path = scope.get("path", "")
-            if path in self.PUBLIC_PATHS or any(path.startswith(p) for p in self.PUBLIC_PREFIXES):
+            method = scope.get("method", "GET")
+            if any(path.startswith(p) for p in self.PUBLIC_PREFIXES):
                 await self.app(scope, receive, send)
                 return
 
             req = Request(scope)
-            from app.auth import is_loopback_request, is_authenticated
-            import app.auth as auth_mod
-            token = auth_mod.API_AUTH_TOKEN
-            enable_auth = auth_mod.ENABLE_API_AUTH
-            is_loopback = is_loopback_request(req)
-
-            method = scope.get("method", "GET")
-
-            # CSRF protection on state-mutating requests
-            origin = req.headers.get("origin")
-            if origin and method in ("POST", "PUT", "DELETE", "PATCH"):
-                from urllib.parse import urlparse
-                from app.config import CORS_ORIGINS
-                is_origin_allowed = (
-                    origin in CORS_ORIGINS
-                    or origin.startswith("http://localhost:")
-                    or origin.startswith("http://127.0.0.1:")
-                    or origin.endswith(".onrender.com")
-                )
-                if not is_origin_allowed:
-                    try:
-                        origin_parsed = urlparse(origin)
-                        origin_netloc = origin_parsed.netloc.lower()
-                        host = (req.headers.get("x-forwarded-host") or req.headers.get("host") or "").lower()
-                        if host and (origin_netloc == host or origin_netloc.split(":")[0] == host.split(":")[0]):
-                            is_origin_allowed = True
-                    except Exception:
-                        pass
-
-                if not is_origin_allowed:
+            # Enforce CSRF checks on ALL state-mutating requests (including cookie-auth /api/v3/*)
+            if method in ("POST", "PUT", "DELETE", "PATCH"):
+                sec_fetch_site = req.headers.get("sec-fetch-site", "").strip().lower()
+                if sec_fetch_site == "cross-site":
                     response = Response(
-                        content='{"detail":"CSRF validation failed: Cross-origin request not permitted."}',
+                        content='{"detail":"CSRF validation failed: Cross-site request blocked."}',
                         status_code=403,
                         media_type="application/json"
                     )
                     await response(scope, receive, send)
                     return
 
-            query_str = str(req.url.query) if req.url else ""
-            has_grant_param = "playback_token=" in query_str or "grant=" in query_str
+                origin = req.headers.get("origin")
+                if origin:
+                    from urllib.parse import urlparse
+                    from app.config import CORS_ORIGINS
+                    is_origin_allowed = (
+                        origin in CORS_ORIGINS
+                        or origin.startswith("http://localhost:")
+                        or origin.startswith("http://127.0.0.1:")
+                    )
+                    if not is_origin_allowed:
+                        try:
+                            origin_parsed = urlparse(origin)
+                            origin_netloc = origin_parsed.netloc.lower()
+                            host = (req.headers.get("host") or "").lower()
+                            req_scheme = (req.headers.get("x-forwarded-proto") or req.url.scheme or "http").split(",")[0].strip().lower()
+                            if host and origin_netloc == host and origin_parsed.scheme.lower() == req_scheme:
+                                is_origin_allowed = True
+                        except Exception:
+                            pass
+
+                    if not is_origin_allowed:
+                        response = Response(
+                            content='{"detail":"CSRF validation failed: Cross-origin request not permitted."}',
+                            status_code=403,
+                            media_type="application/json"
+                        )
+                        await response(scope, receive, send)
+                        return
+
+            if path in self.PUBLIC_PATHS or path.startswith("/api/v3/"):
+                await self.app(scope, receive, send)
+                return
+
+            from app.auth import is_loopback_request, is_authenticated, resolve_v3_principal
+            import app.auth as auth_mod
+            token = auth_mod.API_AUTH_TOKEN
+            enable_auth = auth_mod.ENABLE_API_AUTH
+            is_loopback = is_loopback_request(req)
+
+            # Resolve cryptographically validated v3 principal into request.state before auth checks
+            if (
+                req.headers.get("authorization", "").startswith("Bearer ")
+                or "tg_session" in req.cookies
+                or "session_token" in req.query_params
+            ):
+                await resolve_v3_principal(req)
+
+            has_grant_param = bool(
+                req.query_params.get("playback_token") or req.query_params.get("grant")
+            )
 
             if not has_grant_param and is_loopback and not token and not enable_auth and method in ("GET", "HEAD") and path.startswith(("/dl/", "/stream/")):
                 await self.app(scope, receive, send)
@@ -557,11 +638,10 @@ app.add_middleware(MediaExcludingGZipMiddleware, minimum_size=1000)
 app.add_middleware(ClientDisconnectSuppressorMiddleware)
 app.add_middleware(SmartStaticCacheASGIMiddleware)
 
-# Add CORS Middleware
+# Add CORS Middleware (explicit configured origins only; no wildcard *.onrender.com)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=CORS_ORIGINS,
-    allow_origin_regex=r"^https?://.*\.onrender\.com$",
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -583,6 +663,7 @@ app.include_router(devices_v3_router)
 app.include_router(telegram_link_v3_router)
 app.include_router(playback_grants_v3_router)
 app.include_router(turbo_v3_router)
+app.include_router(series_tracker_router)
 
 # Mount Frontend Static Assets
 if FRONTEND_DIR.exists():

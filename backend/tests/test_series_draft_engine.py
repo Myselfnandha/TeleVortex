@@ -133,3 +133,30 @@ def test_movie_franchise_batch_playlist(client):
     assert "John Wick Chapter 1" in text
     assert "John Wick Chapter 4" in text
     assert "playback_token=" in text
+
+
+def test_series_filename_categorization_strips_channel_prefixes_and_avoids_movie_false_positives():
+    """Verify Telegram channel spam, volume tags, and post-episode titles parse cleanly without sweeping in movies."""
+    svc = SubtitleService()
+
+    assert svc.parse_media_title("SKLink Office Heart Beat (2026) S03 EP 45 48 TR.mkv")["title"] == "Heart Beat"
+    assert svc.parse_media_title("SonyTamizh Heart Beat (2026) S03 EP 33 36 COMBINED TRUE.mkv")["title"] == "Heart Beat"
+    assert svc.parse_media_title("ONLYHD4U Heart Beat S03E64 Fractured Loyalties.mkv")["title"] == "Heart Beat"
+    assert svc.parse_media_title("SKLink Office The Court (2026) S01 EP 17 20 TRU.mkv")["title"] == "The Court"
+    assert svc.parse_media_title("org Lost in Space S03E08 Audio.mkv")["title"] == "Lost in Space"
+
+    st_v3 = svc.parse_media_title("Stranger Things (2025) V3S05EP 08 HDR.mkv")
+    assert st_v3["is_series"] is True
+    assert st_v3["title"] == "Stranger Things"
+    assert st_v3["season"] == 5
+    assert st_v3["episode"] == 8
+
+    moon = svc.parse_media_title("GMNLinks S01 E05 Moon Knight (2022) Audios MKV.mkv")
+    assert moon["is_series"] is True
+    assert moon["title"] == "Moon Knight"
+
+    # Movies with Part 1, split part001, or truncated x2 must stay movies (not series)
+    assert svc.parse_media_title("Team HDT Viduthalai Part 1 (2024) 1.mkv")["is_series"] is False
+    assert svc.parse_media_title("ViP LinkzZ Hitler (2024) 1 x2.mkv")["is_series"] is False
+    assert svc.parse_media_title("RG Movies Links Challengers (2024) 10 part002.mkv")["is_series"] is False
+

@@ -24,21 +24,43 @@ from app.auth_v3.identity_service import (
 from app.auth_v3.session_service import (
     SessionService,
     get_current_principal,
-    get_optional_principal
+    get_optional_principal,
+    require_verified_device,
 )
 from app.auth_v3.device_service import DeviceService
+from app.security_utils import extract_client_ip
 
 logger = logging.getLogger("auth_v3_router")
 
 router = APIRouter(prefix="/api/v3/auth", tags=["Authentication v3"])
 
+_get_client_ip = extract_client_ip
 
-def _get_client_ip(request: Request) -> str:
-    if "cf-connecting-ip" in request.headers:
-        return request.headers["cf-connecting-ip"]
-    if "x-forwarded-for" in request.headers:
-        return request.headers["x-forwarded-for"].split(",")[0].strip()
-    return getattr(request.client, "host", "unknown") if request.client else "unknown"
+
+def _is_https_request(request: Request) -> bool:
+    return (
+        request.url.scheme == "https"
+        or request.headers.get("x-forwarded-proto", "").lower() == "https"
+    )
+
+
+def _set_admin_api_cookie_if_applicable(request: Request, response: Response, user) -> None:
+    """Only grant legacy single-tenant operator cookie to administrator accounts."""
+    from app.auth import API_AUTH_TOKEN
+    if API_AUTH_TOKEN and getattr(user, "role", None) == "admin":
+        is_https = (
+            request.url.scheme == "https"
+            or request.headers.get("x-forwarded-proto", "").lower() == "https"
+        )
+        response.set_cookie(
+            key="tg_api_token",
+            value=API_AUTH_TOKEN,
+            max_age=31536000,
+            path="/",
+            httponly=True,
+            samesite="lax",
+            secure=is_https
+        )
 
 
 @router.post("/register", response_model=RegisterResponse, status_code=status.HTTP_201_CREATED)
@@ -48,6 +70,19 @@ async def register(
     response: Response,
     db: AsyncSession = Depends(get_db)
 ):
+    import os
+    from app.auth import is_loopback_request
+    allow_public = os.getenv("ALLOW_PUBLIC_REGISTRATION", "").strip().lower()
+    if allow_public in ("0", "false", "no") or (
+        allow_public not in ("1", "true", "yes")
+        and not req.bootstrap_token
+        and not is_loopback_request(request)
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Public registration is disabled. Set ALLOW_PUBLIC_REGISTRATION=true or use a bootstrap token."
+        )
+
     ip = _get_client_ip(request)
     ua = request.headers.get("user-agent", "")
 
@@ -79,59 +114,46 @@ async def register(
         device_id=device.id
     )
 
-    SessionService.set_session_cookie(response, raw_token)
-    from app.auth import API_AUTH_TOKEN
-    if API_AUTH_TOKEN:
-        is_https = (
-            request.url.scheme == "https"
-            or request.headers.get("x-forwarded-proto", "").lower() == "https"
-        )
-        response.set_cookie(
-            key="tg_api_token",
-            value=API_AUTH_TOKEN,
-            max_age=31536000,
-            path="/",
-            httponly=True,
-            samesite="lax",
-            secure=is_https
-        )
+    SessionService.set_session_cookie(response, raw_token, secure=_is_https_request(request))
+    _set_admin_api_cookie_if_applicable(request, response, user)
 
-    # Auto-adopt legacy Telegram session if one is currently active on the server
-    try:
-        from app.telegram_client import TelegramClientManager
-        from app.config import SESSION_STRING
-        if await TelegramClientManager.is_authorized():
-            info = await TelegramClientManager.get_me_info()
-            tg_user_id = info.get("id") if info else None
-            raw_session = SESSION_STRING
-            if not raw_session and getattr(TelegramClientManager, "_client", None) and TelegramClientManager._client.session:
-                from telethon.sessions import StringSession
-                raw_session = StringSession.save(TelegramClientManager._client.session)
+    # Auto-adopt legacy Telegram session ONLY when registering the administrator identity
+    if user.role == "admin":
+        try:
+            from app.telegram_client import TelegramClientManager
+            from app.config import SESSION_STRING
+            if await TelegramClientManager.is_authorized():
+                info = await TelegramClientManager.get_me_info()
+                tg_user_id = info.get("id") if info else None
+                raw_session = SESSION_STRING
+                if not raw_session and getattr(TelegramClientManager, "_client", None) and TelegramClientManager._client.session:
+                    from telethon.sessions import StringSession
+                    raw_session = StringSession.save(TelegramClientManager._client.session)
 
-            if tg_user_id and raw_session:
-                from app.db.repositories.telegram_repo import TelegramAccountRepository
-                from app.telegram.session_vault import SessionVaultRepository
-                acc_repo = TelegramAccountRepository(db)
-                vault_repo = SessionVaultRepository(db)
-                existing = await acc_repo.get_by_telegram_user_id(tg_user_id)
-                if not existing:
-                    acc = await acc_repo.create_account(
-                        owner_user_id=user.id,
-                        telegram_user_id=tg_user_id,
-                        role="primary",
-                        username=info.get("username"),
-                        first_name=info.get("first_name"),
-                        phone_number=info.get("phone")
-                    )
-                    await vault_repo.save_session(
-                        owner_user_id=user.id,
-                        account_id=acc.id,
-                        plaintext_session=raw_session
-                    )
-                    await db.commit()
-                    logger.info(f"Auto-adopted active server Telegram session into user {user.id} vault.")
-    except Exception as e:
-        logger.warning(f"Session auto-adoption notice: {e}")
+                if tg_user_id and raw_session:
+                    from app.db.repositories.telegram_repo import TelegramAccountRepository
+                    from app.telegram.session_vault import SessionVaultRepository
+                    async with db.begin_nested():
+                        acc_repo = TelegramAccountRepository(db)
+                        vault_repo = SessionVaultRepository(db)
+                        existing = await acc_repo.get_by_telegram_user_id(tg_user_id)
+                        if not existing:
+                            acc = await acc_repo.create_account(
+                                owner_user_id=user.id,
+                                telegram_user_id=tg_user_id,
+                                role="primary",
+                                username=info.get("username"),
+                                first_name=info.get("first_name"),
+                                phone_number=info.get("phone")
+                            )
+                            await vault_repo.save_session(
+                                owner_user_id=user.id,
+                                account_id=acc.id,
+                                plaintext_session=raw_session
+                            )
+                            logger.info(f"Auto-adopted active server Telegram session into admin {user.id} vault.")
+        except Exception as e:
+            logger.warning(f"Session auto-adoption notice: {e}")
 
     return RegisterResponse(
         user_id=str(user.id),
@@ -167,13 +189,14 @@ async def login(
     except AuthenticationError as e:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail=str(e))
 
-    # Resolve device (Direct Password Access: verified credentials auto-verify the device)
+    import app.config as cfg
+    # Respect DEVICE_VERIFICATION_REQUIRED when set; otherwise allow password-verified devices
     device, is_verified, approval_code = await DeviceService.register_or_resolve_device(
         session=db,
         user_id=user.id,
         display_name=req.device_name or "Client Device",
         device_fingerprint=req.device_fingerprint,
-        auto_verify=True
+        auto_verify=not cfg.DEVICE_VERIFICATION_REQUIRED
     )
 
     # Issue session
@@ -183,22 +206,8 @@ async def login(
         device_id=device.id
     )
 
-    SessionService.set_session_cookie(response, raw_token)
-    from app.auth import API_AUTH_TOKEN
-    if API_AUTH_TOKEN:
-        is_https = (
-            request.url.scheme == "https"
-            or request.headers.get("x-forwarded-proto", "").lower() == "https"
-        )
-        response.set_cookie(
-            key="tg_api_token",
-            value=API_AUTH_TOKEN,
-            max_age=31536000,
-            path="/",
-            httponly=True,
-            samesite="lax",
-            secure=is_https
-        )
+    SessionService.set_session_cookie(response, raw_token, secure=_is_https_request(request))
+    _set_admin_api_cookie_if_applicable(request, response, user)
 
     return LoginResponse(
         user_id=str(user.id),
@@ -213,13 +222,14 @@ async def login(
 
 @router.post("/logout")
 async def logout(
+    request: Request,
     response: Response,
     principal: Principal = Depends(get_current_principal),
     db: AsyncSession = Depends(get_db)
 ):
     if principal.session_id:
         await SessionService.revoke_session(db, principal.session_id, principal.user_id)
-    SessionService.clear_session_cookie(response)
+    SessionService.clear_session_cookie(response, secure=_is_https_request(request))
     response.delete_cookie(key="tg_api_token", path="/")
     return {"message": "Logged out successfully."}
 
@@ -240,7 +250,7 @@ async def get_me(principal: Principal = Depends(get_current_principal)):
 
 @router.post("/passkey/register-options")
 async def passkey_register_options(
-    principal: Principal = Depends(get_current_principal),
+    principal: Principal = Depends(require_verified_device),
     db: AsyncSession = Depends(get_db)
 ):
     try:
@@ -254,7 +264,7 @@ async def passkey_register_options(
 @router.post("/passkey/register-verify")
 async def passkey_register_verify(
     req: PasskeyRegisterVerifyRequest,
-    principal: Principal = Depends(get_current_principal),
+    principal: Principal = Depends(require_verified_device),
     db: AsyncSession = Depends(get_db)
 ):
     try:
@@ -297,6 +307,7 @@ async def passkey_login_verify(
             session=db,
             username=req.username,
             credential_json=req.credential,
+            challenge_key=req.challenge_key,
             ip_address=ip,
             user_agent=ua
         )
@@ -316,7 +327,8 @@ async def passkey_login_verify(
         device_id=device.id
     )
 
-    SessionService.set_session_cookie(response, raw_token)
+    SessionService.set_session_cookie(response, raw_token, secure=_is_https_request(request))
+    _set_admin_api_cookie_if_applicable(request, response, user)
 
     return LoginResponse(
         user_id=str(user.id),

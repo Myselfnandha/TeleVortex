@@ -252,11 +252,95 @@ def test_telegram_integrated_into_chat_dock_contract():
     assert "/api/tgweb/" not in picker_src
     assert "TG Web" not in picker_src
     assert 'role="tablist"' not in picker_src
-    assert "w-[26%]" in picker_src
+    assert "w-[21%]" in picker_src
     assert "min-w-[240px]" in picker_src
-    assert "max-w-[360px]" in picker_src
+    assert "max-w-[310px]" in picker_src
     assert "cinema_channel_dock_width" in picker_src
 
     cinema_src = cinema_view.read_text(encoding="utf-8")
     assert "onPlayVideo={handleStartPlay}" in cinema_src
     assert "onPlayVlc={handlePlayInVlc}" in cinema_src
+
+
+@pytest.mark.asyncio
+async def test_chat_dock_extended_telegram_actions_and_turbo_defaults():
+    """Verifies reply, edit, delete, forward, react, pin, mark-read, resolve, and Multi-Turbo defaults."""
+    import app.config as cfg
+
+    assert cfg.ENABLE_MULTI_ACCOUNT_TURBO is True
+    assert cfg.ADAPTIVE_MULTI_TURBO_ENABLED is True
+
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        with patch("app.telegram_client.TelegramClientManager.get_client") as mock_get_client:
+            mock_client = AsyncMock()
+            mock_client.is_user_authorized = AsyncMock(return_value=True)
+            mock_client.get_entity = AsyncMock(return_value="peer_entity")
+            mock_client.send_message = AsyncMock(return_value=MagicMock(id=501))
+            mock_client.edit_message = AsyncMock(return_value=MagicMock(id=501))
+            mock_client.delete_messages = AsyncMock(return_value=None)
+            mock_client.forward_messages = AsyncMock(return_value=MagicMock(id=777))
+            mock_client.pin_message = AsyncMock(return_value=None)
+            mock_client.unpin_message = AsyncMock(return_value=None)
+            mock_client.send_read_acknowledge = AsyncMock(return_value=None)
+            mock_client.return_value = None
+            mock_get_client.return_value = mock_client
+
+            # Reply message forwards reply_to kwarg cleanly
+            res_reply = await client.post("/api/chats/123456/send", json={"text": "Replying!", "reply_to_msg_id": 42})
+            assert res_reply.status_code == 200
+            mock_client.send_message.assert_awaited_with(123456, "Replying!", reply_to=42)
+
+            # Edit message
+            res_edit = await client.patch("/api/chats/123456/messages/501", json={"text": "Edited text"})
+            assert res_edit.status_code == 200
+            assert res_edit.json()["text"] == "Edited text"
+
+            # Delete message
+            res_del = await client.delete("/api/chats/123456/messages/501")
+            assert res_del.status_code == 200
+            assert res_del.json()["deleted_id"] == 501
+
+            # Forward message
+            res_fwd = await client.post("/api/chats/123456/messages/501/forward", json={"target_chat_id": "me"})
+            assert res_fwd.status_code == 200
+            assert res_fwd.json()["forwarded_message_id"] == 777
+
+            # React
+            res_react = await client.post("/api/chats/123456/messages/501/react", json={"emoji": "🔥"})
+            assert res_react.status_code == 200
+            assert res_react.json()["emoji"] == "🔥"
+
+            # Pin & unpin
+            res_pin = await client.post("/api/chats/123456/messages/501/pin", json={"unpin": False})
+            assert res_pin.status_code == 200 and res_pin.json()["pinned"] is True
+            res_unpin = await client.post("/api/chats/123456/messages/501/pin", json={"unpin": True})
+            assert res_unpin.status_code == 200 and res_unpin.json()["pinned"] is False
+
+            # Mark read
+            res_read = await client.post("/api/chats/123456/read", json={"max_id": 501})
+            assert res_read.status_code == 200 and res_read.json()["success"] is True
+
+            # Empty edit rejected
+            res_bad_edit = await client.patch("/api/chats/123456/messages/501", json={"text": "  "})
+            assert res_bad_edit.status_code == 400
+
+            # Inline bot button returns alert text + updated_message payload
+            clicked_msg = MagicMock()
+            clicked_msg.click = AsyncMock(return_value="Page 2")
+            updated_msg = MagicMock()
+            updated_msg.id = 501
+            updated_msg.message = "Page 2 content"
+            updated_msg.out = False
+            updated_msg.media = None
+            updated_msg.sender = None
+            updated_msg.buttons = None
+            updated_msg.reactions = None
+            mock_client.get_messages = AsyncMock(side_effect=[clicked_msg, updated_msg])
+            res_btn = await client.post("/api/chats/123456/messages/501/button", json={"row": 0, "col": 1})
+            assert res_btn.status_code == 200
+            btn_data = res_btn.json()
+            assert btn_data["success"] is True
+            assert btn_data["message"] == "Page 2"
+            assert btn_data["updated_message"]["id"] == 501
+            assert btn_data["updated_message"]["text"] == "Page 2 content"
+

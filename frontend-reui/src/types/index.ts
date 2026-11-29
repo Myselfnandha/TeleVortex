@@ -13,15 +13,58 @@ export interface ChatItem {
   is_contact?: boolean;
 }
 
+export interface ChatPollOption {
+  id: string;
+  text: string;
+  voters: number;
+  chosen?: boolean;
+}
+
 export interface ChatMessageMedia {
-  type: 'video' | 'photo' | 'document';
+  type: 'video' | 'photo' | 'document' | 'voice' | 'audio' | 'sticker' | 'gif' | 'poll' | 'webpage';
   file_name?: string;
   file_size?: number;
   duration?: number | null;
   mime_type?: string;
   stream_url?: string;
   thumb_url?: string;
+  media_url?: string;
   download_url?: string;
+  is_round?: boolean;
+  emoji?: string;
+  is_animated?: boolean;
+  is_video?: boolean;
+  title?: string | null;
+  performer?: string | null;
+  question?: string;
+  options?: ChatPollOption[];
+  total_voters?: number;
+  closed?: boolean;
+  multiple_choice?: boolean;
+  quiz?: boolean;
+  url?: string;
+  site_name?: string;
+  description?: string;
+}
+
+export interface ChatMessageReaction {
+  emoji: string;
+  count: number;
+  chosen: boolean;
+}
+
+export interface ChatMessageButton {
+  row: number;
+  col: number;
+  text: string;
+  url?: string | null;
+  has_callback?: boolean;
+}
+
+export interface ChatReplyPreview {
+  id: number;
+  sender_name: string;
+  text: string;
 }
 
 export interface ChatMessage {
@@ -34,6 +77,29 @@ export interface ChatMessage {
   media?: ChatMessageMedia | null;
   views?: number | null;
   forwards?: number | null;
+  reply_to_msg_id?: number | null;
+  reply_preview?: ChatReplyPreview | null;
+  forward_from?: string | null;
+  edited?: boolean;
+  pinned?: boolean;
+  grouped_id?: string | null;
+  reactions?: ChatMessageReaction[];
+  buttons?: ChatMessageButton[][];
+}
+
+export interface ChatInfo {
+  id: number | string;
+  name: string;
+  username?: string | null;
+  type: string;
+  about?: string | null;
+  participants_count?: number | null;
+  slowmode_seconds?: number | null;
+  verified?: boolean;
+  scam?: boolean;
+  left?: boolean;
+  photo_url?: string | null;
+  pinned_message?: ChatMessage | null;
 }
 
 export interface ChatMessagesResponse {
@@ -44,12 +110,18 @@ export interface ChatMessagesResponse {
 
 export interface AuthStatus {
   authenticated: boolean;
+  status?: 'authorized' | 'success' | '2fa_required' | 'error';
+  message?: string;
+  hint?: string | null;
   phone?: string | null;
   first_name?: string | null;
+  last_name?: string | null;
   username?: string | null;
   user_id?: number | null;
+  user?: any;
   dc_id?: number | null;
   session_string?: string | null;
+  error?: string | null;
 }
 
 export interface DeviceAuthStatus {
@@ -60,34 +132,48 @@ export interface DeviceAuthStatus {
   has_v3_session?: boolean;
 }
 
+export interface TurboLinkedAccount {
+  slot: number;
+  role?: string;
+  id?: number | null;
+  first_name?: string | null;
+  last_name?: string | null;
+  name?: string | null;
+  username?: string | null;
+  phone?: string | null;
+  is_premium?: boolean;
+}
+
 export interface SecondaryAuthStatus {
   enabled: boolean;
   authenticated: boolean;
-  user?: {
-    id?: number | null;
-    first_name?: string | null;
-    last_name?: string | null;
-    name?: string | null;
-    username?: string | null;
-    phone?: string | null;
-    is_premium?: boolean;
-  } | null;
+  primary_authenticated?: boolean;
+  user?: TurboLinkedAccount | null;
+  accounts?: TurboLinkedAccount[];
+  max_extra_accounts?: number;
+  total_logged_in?: number;
   error?: string | null;
 }
 
 export interface QrStartResponse {
-  status: 'waiting' | 'success' | 'authorized' | 'expired' | 'error';
+  status: 'waiting' | 'scanned' | 'success' | 'authorized' | 'expired' | 'error';
   token?: string;
   url?: string;
   qr_image?: string;
   expires?: number | string;
+  expires_at?: number;
+  expires_in?: number;
   message?: string;
 }
 
 export interface QrStatusResponse {
-  status: 'waiting' | 'success' | 'authorized' | '2fa_required' | 'expired' | 'error';
+  status: 'waiting' | 'scanned' | 'success' | 'authorized' | '2fa_required' | 'expired' | 'error' | 'idle' | 'cancelled';
   message?: string;
+  hint?: string | null;
+  duplicate_account?: boolean;
   expires?: number | string;
+  expires_at?: number;
+  expires_in?: number;
   user?: any;
 }
 
@@ -113,6 +199,7 @@ export interface UploadTask {
   chatId: string | number;
   chatName: string;
   caption?: string;
+  silent?: boolean;
   sendAs?: 'auto' | 'document' | 'media';
   status: 'queued' | 'scheduled' | 'streaming' | 'uploading' | 'splitting' | 'paused' | 'completed' | 'failed' | 'cancelled';
   progress: number;
@@ -151,6 +238,75 @@ export interface SnifferFeedItem {
   stream_url?: string;
   date?: string;
   mime_type?: string;
+}
+
+export interface TrackedSeriesRule {
+  id: string;
+  user_id: string;
+  title: string;
+  normalized_title: string;
+  aliases: string[];
+  last_season: number;
+  last_episode: number;
+  min_quality: number;
+  preferred_quality: number;
+  quality_wait_secs: number;
+  source_channels: string[];
+  auto_notify: boolean;
+  auto_download: boolean;
+  auto_save_me: boolean;
+  enabled: boolean;
+  last_scanned_at: number;
+  created_at: number;
+  updated_at: number;
+}
+
+export interface TrackedEpisodeRelease {
+  id: string;
+  rule_id: string;
+  user_id: string;
+  series_title: string;
+  season: number;
+  episode_start: number;
+  episode_end: number;
+  episode_label: string;
+  chat_id: string;
+  chat_title: string;
+  message_id: number;
+  filename: string;
+  clean_name: string;
+  file_size: number;
+  resolution: number;
+  quality_label: string;
+  quality_score: number;
+  status: 'detected' | 'upgraded' | 'dispatched' | 'watched' | string;
+  upgrade_count: number;
+  previous_quality_label?: string | null;
+  previous_filename?: string | null;
+  saved_to_me: boolean;
+  saved_me_message_id?: number | null;
+  auto_downloaded: boolean;
+  manager_used?: string | null;
+  posted_at: number;
+  detected_at: number;
+  updated_at: number;
+  stream_url: string;
+  download_url: string;
+}
+
+export interface SeriesTrackerStatus {
+  running: boolean;
+  attached_clients: number;
+  scan_interval_secs: number;
+  is_scanning: boolean;
+  last_sweep_at: number;
+  pending_quality_groups: number;
+}
+
+export interface SeriesTrackerState {
+  rules: TrackedSeriesRule[];
+  detections: TrackedEpisodeRelease[];
+  status: SeriesTrackerStatus;
 }
 
 export interface CinemaVideo {
@@ -224,6 +380,8 @@ export interface UploadHistoryItem {
 
 export interface SystemNetworkInfo {
   local_ip?: string;
+  primary_ip?: string;
+  lan_ip?: string;
   port?: number;
   latency_ms?: number;
   gateway?: string;

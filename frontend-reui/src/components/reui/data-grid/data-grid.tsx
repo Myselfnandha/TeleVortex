@@ -6,6 +6,7 @@
 // cached against the unchanged object and never run again. The grid memoizes
 // by hand instead, and the component that renders it still compiles.
 "use no memo"
+/* oxlint-disable react/only-export-components */
 
 import {
   createContext,
@@ -1141,6 +1142,7 @@ function DataGridProvider<TData extends object>({
   // controller with it would reset its applied-once bookkeeping mid-drag.
   const autoSize = useMemo(
     () => createDataGridAutoSizeController(() => tableRef.current),
+    // oxlint-disable-next-line react-hooks/exhaustive-deps
     [table.store]
   )
 

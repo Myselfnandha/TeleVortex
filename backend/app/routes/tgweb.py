@@ -4,15 +4,29 @@ Proxies official Telegram Web (WebK / WebA) to run inside an embedded iframe
 without being blocked by X-Frame-Options: DENY or Content-Security-Policy.
 """
 
+import html
 import logging
 from typing import Optional
-from fastapi import APIRouter, Request, Response
+from fastapi import APIRouter, Depends, Request, Response
 from fastapi.responses import RedirectResponse
 import httpx
+from app.auth import verify_admin_auth
+from app.config import CORS_ORIGINS
 
 logger = logging.getLogger("tgweb_proxy")
 
 router = APIRouter(prefix="/api/tgweb", tags=["tgweb"])
+
+SAFE_UPSTREAM_HEADERS = {
+    "accept",
+    "accept-language",
+    "content-type",
+    "cache-control",
+    "if-none-match",
+    "if-modified-since",
+    "range",
+    "user-agent",
+}
 
 # Persistent HTTP client with connection pooling for sub-millisecond proxying
 _client: Optional[httpx.AsyncClient] = None
@@ -34,6 +48,7 @@ STRIP_RESPONSE_HEADERS = {
     "content-security-policy",
     "content-security-policy-report-only",
     "content-encoding",
+    "content-length",
     "transfer-encoding",
     "connection",
     "keep-alive",
@@ -56,7 +71,7 @@ async def redirect_a():
     return RedirectResponse(url="/api/tgweb/a/", status_code=307)
 
 
-@router.api_route("/{flavor}/{subpath:path}", methods=["GET", "POST", "HEAD", "OPTIONS"])
+@router.api_route("/{flavor}/{subpath:path}", methods=["GET", "POST", "HEAD", "OPTIONS"], dependencies=[Depends(verify_admin_auth)])
 async def proxy_tgweb(flavor: str, subpath: str, request: Request):
     """
     Reverse proxies requests to https://web.telegram.org/{flavor}/{subpath}.
@@ -76,11 +91,10 @@ async def proxy_tgweb(flavor: str, subpath: str, request: Request):
     if request.url.query:
         target_url = f"{target_url}?{request.url.query}"
 
-    # Prepare request headers
+    # Forward strictly safe, non-credential headers to Telegram upstream
     forward_headers = {}
     for h_name, h_val in request.headers.items():
-        h_lower = h_name.lower()
-        if h_lower not in ("host", "referer", "content-length"):
+        if h_name.lower() in SAFE_UPSTREAM_HEADERS:
             forward_headers[h_name] = h_val
 
     # Set appropriate Referer and Origin for Telegram's upstream servers
@@ -105,28 +119,35 @@ async def proxy_tgweb(flavor: str, subpath: str, request: Request):
             if h_k.lower() not in STRIP_RESPONSE_HEADERS:
                 resp_headers[h_k] = h_v
 
-        # Ensure CORS is open for assets/workers
-        resp_headers["Access-Control-Allow-Origin"] = "*"
-        resp_headers["Access-Control-Allow-Methods"] = "GET, POST, HEAD, OPTIONS"
+        # Restrict CORS headers exclusively to explicitly configured or loopback origins
+        req_origin = request.headers.get("origin")
+        if req_origin and (
+            req_origin in CORS_ORIGINS
+            or req_origin.startswith("http://localhost:")
+            or req_origin.startswith("http://127.0.0.1:")
+        ):
+            resp_headers["Access-Control-Allow-Origin"] = req_origin
+            resp_headers["Access-Control-Allow-Methods"] = "GET, POST, HEAD, OPTIONS"
+            resp_headers["Vary"] = "Origin"
 
         content_type = upstream_res.headers.get("content-type", "").lower()
 
         # HTML modification: Inject <base href> and ServiceWorker registration tweaks if needed
         if "text/html" in content_type:
-            html = upstream_res.text
+            response_html = upstream_res.text
             base_tag = f'<base href="/api/tgweb/{real_flavor}/">'
-            
-            if "<head>" in html:
-                html = html.replace("<head>", f"<head>\n    {base_tag}", 1)
-            elif "<head " in html:
+
+            if "<head>" in response_html:
+                response_html = response_html.replace("<head>", f"<head>\n    {base_tag}", 1)
+            elif "<head " in response_html:
                 # If head tag has attributes
-                idx = html.find(">")
+                idx = response_html.find(">")
                 if idx != -1:
-                    html = html[:idx+1] + f"\n    {base_tag}" + html[idx+1:]
-            
+                    response_html = response_html[:idx+1] + f"\n    {base_tag}" + response_html[idx+1:]
+
             # Remove any inline frame protection scripts if present
             return Response(
-                content=html,
+                content=response_html,
                 status_code=upstream_res.status_code,
                 media_type="text/html",
                 headers=resp_headers
@@ -141,8 +162,9 @@ async def proxy_tgweb(flavor: str, subpath: str, request: Request):
 
     except httpx.RequestError as exc:
         logger.warning(f"Telegram Web proxy request error for {target_url}: {exc}")
+        safe_msg = html.escape(type(exc).__name__)
         return Response(
-            content=f"<html><body style='background:#0f172a;color:#f87171;font-family:sans-serif;padding:24px;'><h3>Telegram Web Proxy Error</h3><p>{str(exc)}</p></body></html>",
+            content=f"<html><body style='background:#0f172a;color:#f87171;font-family:sans-serif;padding:24px;'><h3>Telegram Web Proxy Error</h3><p>Upstream request failed ({safe_msg}).</p></body></html>",
             status_code=502,
             media_type="text/html"
         )

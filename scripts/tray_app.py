@@ -28,12 +28,46 @@ except ImportError:
 # Application Paths
 SCRIPT_DIR = Path(__file__).resolve().parent
 ROOT_DIR = SCRIPT_DIR.parent
-ASSETS_DIR = ROOT_DIR / "frontend" / "assets"
+ASSETS_DIR = ROOT_DIR / "assets"
 if not ASSETS_DIR.exists():
-    ASSETS_DIR = ROOT_DIR / "assets"
+    ASSETS_DIR = ROOT_DIR / "frontend" / "assets"
 
-PORT = 8088
-API_BASE = f"http://127.0.0.1:{PORT}/api"
+def _load_env_setting(key: str, default: str = "") -> str:
+    env_val = os.getenv(key)
+    if env_val:
+        return env_val.strip()
+    for env_path in (ROOT_DIR / ".env", ROOT_DIR / "backend" / ".env"):
+        if not env_path.exists():
+            continue
+        try:
+            for raw_line in env_path.read_text(encoding="utf-8", errors="ignore").splitlines():
+                line = raw_line.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                k, v = line.split("=", 1)
+                if k.strip() == key:
+                    cleaned = v.split("#", 1)[0].strip().strip('"').strip("'")
+                    if cleaned:
+                        return cleaned
+        except Exception:
+            pass
+    return default
+
+
+def _resolve_port() -> int:
+    raw = _load_env_setting("PORT", "8088")
+    try:
+        parsed = int(raw)
+        return parsed if 1 <= parsed <= 65535 else 8088
+    except ValueError:
+        return 8088
+
+
+PORT = _resolve_port()
+_RAW_HOST = _load_env_setting("HOST", "127.0.0.1")
+_CONNECT_HOST = "127.0.0.1" if _RAW_HOST in ("0.0.0.0", "::", "") else _RAW_HOST
+API_AUTH_TOKEN = _load_env_setting("API_AUTH_TOKEN", "")
+API_BASE = f"http://{_CONNECT_HOST}:{PORT}/api"
 
 # Single Instance Socket Lock
 _LOCK_PORT = 49888
@@ -98,6 +132,9 @@ class LinuxTrayApp:
             url = f"{API_BASE}/{endpoint.lstrip('/')}"
             req = urllib.request.Request(url, method=method)
             req.add_header("Content-Type", "application/json")
+            if API_AUTH_TOKEN:
+                req.add_header("Authorization", f"Bearer {API_AUTH_TOKEN}")
+                req.add_header("X-API-Key", API_AUTH_TOKEN)
             data_bytes = json.dumps(payload).encode("utf-8") if payload else None
             with urllib.request.urlopen(req, data=data_bytes, timeout=2.0) as response:
                 if 200 <= response.status < 300:
@@ -138,7 +175,7 @@ class LinuxTrayApp:
             time.sleep(3.0)
 
     def open_url(self, path: str = ""):
-        target = f"http://localhost:{PORT}/{path.lstrip('/')}"
+        target = f"http://{_CONNECT_HOST}:{PORT}/{path.lstrip('/')}"
         webbrowser.open(target)
 
     def pause_all_uploads(self):
@@ -160,7 +197,6 @@ class LinuxTrayApp:
         self.is_running = False
         if self.icon:
             self.icon.stop()
-        os._exit(0)
 
     def build_menu(self):
         return pystray.Menu(

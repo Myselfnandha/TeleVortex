@@ -6,20 +6,54 @@ echo ===================================================
 
 cd /d "%~dp0\.."
 
+echo [+] Building React ReUI frontend...
+if exist "frontend-reui\package.json" (
+    pushd frontend-reui
+    call npm ci || call npm install
+    if errorlevel 1 (
+        popd
+        exit /b 1
+    )
+    call npm run build
+    if errorlevel 1 (
+        popd
+        exit /b 1
+    )
+    popd
+)
+
+echo [+] Building Rust core binary (when cargo is available)...
+where cargo >nul 2>&1
+if %errorlevel%==0 (
+    cargo build --release --manifest-path rust_core\Cargo.toml
+)
+
 echo [+] Installing PyInstaller...
 pip install pyinstaller
+
+set "EXTRA_DATA="
+if exist "rust_core\target\release\tg-rust-core.exe" (
+    set "EXTRA_DATA=--add-data rust_core\target\release\tg-rust-core.exe;rust_core\target\release"
+)
+if exist "alembic.ini" (
+    set "EXTRA_DATA=%EXTRA_DATA% --add-data alembic.ini;."
+)
 
 echo [+] Building standalone executable...
 pyinstaller --noconfirm --onedir --windowed ^
     --name "TG_Power_Suite" ^
     --icon "assets\tg-power-suite.ico" ^
-    --add-data "frontend;frontend" ^
+    --add-data "frontend-reui\dist;frontend-reui\dist" ^
     --add-data "assets;assets" ^
+    %EXTRA_DATA% ^
     --hidden-import "engineio.async_drivers.asgi" ^
     --hidden-import "pystray" ^
     --hidden-import "uvicorn" ^
     --hidden-import "telethon" ^
     --hidden-import "cryptg" ^
+    --hidden-import "aiosqlite" ^
+    --hidden-import "sqlalchemy" ^
+    --hidden-import "alembic" ^
     backend\run.py
 
 echo.

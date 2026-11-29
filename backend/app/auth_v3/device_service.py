@@ -72,20 +72,17 @@ class DeviceService:
         audit_repo = AuditRepository(session)
         existing_devices = await user_repo.list_devices(user_id)
 
-        # Match fingerprint if provided
-        if device_fingerprint:
+        # Match fingerprint ONLY if client explicitly supplied one AND device verification isn't strict (or already verified)
+        import app.config as cfg
+        if device_fingerprint and not cfg.DEVICE_VERIFICATION_REQUIRED:
             for dev in existing_devices:
                 if dev.device_fingerprint == device_fingerprint:
-                    await user_repo.update_device_seen(dev.id)
-                    if auto_verify and dev.verified_at is None:
-                        await user_repo.verify_device(dev.id, user_id)
-                        cls._pending_approvals.pop(f"{user_id}:{dev.id}", None)
-                        return dev, True, None
                     is_verified = dev.verified_at is not None
-                    code = None
-                    if not is_verified:
-                        code = cls._save_approval_code(user_id, dev.id)
-                    return dev, is_verified, code
+                    if is_verified:
+                        await user_repo.update_device_seen(dev.id)
+                        return dev, True, None
+                    code = cls._save_approval_code(user_id, dev.id)
+                    return dev, False, code
 
         # If user has no existing verified devices or auto_verify is requested, verify this device
         verified_count = sum(1 for d in existing_devices if d.verified_at is not None)
@@ -177,10 +174,11 @@ class DeviceService:
         Only accessible by an already-verified trusted device session.
         """
         user_repo = UserRepository(session)
-        if approver_device_id:
-            approver = await user_repo.get_device(approver_device_id, user_id)
-            if not approver or approver.verified_at is None:
-                raise PermissionError("Only verified devices can review pending device approval requests.")
+        if not approver_device_id:
+            raise PermissionError("Only verified devices can review pending device approval requests.")
+        approver = await user_repo.get_device(approver_device_id, user_id)
+        if not approver or approver.verified_at is None:
+            raise PermissionError("Only verified devices can review pending device approval requests.")
 
         devices = await user_repo.list_devices(user_id)
         pending = []

@@ -1,48 +1,61 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import type { ChatItem, ChatMessage, CinemaVideo } from '@/types';
-import { api } from '@/services/api';
+import type { ChatInfo, ChatItem, ChatMessage, CinemaVideo } from '@/types';
+import { api, toContextualError } from '@/services/api';
 import { socketService } from '@/services/socket';
 import { useApp } from '@/context/AppContext';
-import { cleanFileName, formatBytes, formatDuration } from '@/lib/formatters';
-import { Badge } from '@/components/ui/badge';
+import { formatBytes } from '@/lib/formatters';
+import { safeCopyToClipboard } from '@/lib/clipboard';
+import { ErrorStateBanner, type ContextualErrorInfo } from '@/components/ErrorStateBanner';
+import { ChatRichMedia } from '@/components/chat/ChatRichMedia';
+import { ChatForwardModal } from '@/components/chat/ChatForwardModal';
+import { ChatInfoDrawer, type ChatMediaFilterType } from '@/components/chat/ChatInfoDrawer';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import {
   ArrowDown,
+  Bell,
+  BellOff,
   Bookmark,
   Bot,
   Check,
   CheckCheck,
   ChevronLeft,
   Copy,
-  Download,
   Eye,
-  FileArchive,
-  FileText,
+  Forward,
   Hash,
+  Info,
   Maximize2,
   MessageSquare,
   Minimize2,
-  Music,
   PanelLeftClose,
-  Play,
+  Paperclip,
+  Pencil,
+  Pin,
   RefreshCw,
+  Reply,
   Search,
   Send,
-  Tv,
+  Smile,
+  Trash2,
+  Upload,
   User,
   Users,
   X,
   ZoomIn,
   ZoomOut,
+  Download,
 } from 'lucide-react';
 
 interface DockedTelegramChatProps {
   chat: ChatItem;
+  allChats?: ChatItem[];
   onBackToChats: () => void;
   onClose?: () => void;
   onPlayVideo?: (video: CinemaVideo, forceBrowser?: boolean) => void;
   onPlayVlc?: (video: CinemaVideo) => void;
+  onChatRead?: (chatId: string | number) => void;
+  onOpenTargetChat?: (target: string) => void;
   isExpanded?: boolean;
   onToggleExpand?: () => void;
   showExpandControl?: boolean;
@@ -53,6 +66,9 @@ interface LightboxPhoto {
   title: string;
   downloadUrl?: string;
 }
+
+const QUICK_REACTIONS = ['👍', '❤️', '🔥', '😂', '👏', '😢', '🎉', '🤔'];
+const COMPOSER_EMOJIS = ['😀', '😂', '❤️', '🔥', '👍', '🎉', '😍', '🤔', '👏', '😭', '🙏', '✨', '⚡', '🎬', '🎧', '📎'];
 
 const normalizeId = (id: string | number | undefined | null): string => {
   if (id === undefined || id === null) return '';
@@ -83,61 +99,51 @@ const formatMsgTime = (isoDate?: string | null): string => {
   return d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
 };
 
-const getDocIcon = (filename?: string) => {
-  const ext = (filename || '').split('.').pop()?.toLowerCase() || '';
-  if (['zip', 'rar', '7z', 'tar', 'gz', 'iso'].includes(ext)) {
-    return <FileArchive className="w-4 h-4 text-amber-400 shrink-0" />;
-  }
-  if (['mp3', 'flac', 'wav', 'ogg', 'm4a', 'opus'].includes(ext)) {
-    return <Music className="w-4 h-4 text-rose-400 shrink-0" />;
-  }
-  if (['mp4', 'mkv', 'avi', 'mov', 'webm', 'ts'].includes(ext)) {
-    return <Play className="w-4 h-4 text-sky-400 shrink-0" />;
-  }
-  return <FileText className="w-4 h-4 text-emerald-400 shrink-0" />;
-};
-
-const renderTextWithLinks = (text: string) => {
-  const parts = text.split(/(https?:\/\/[^\s]+)/g);
-  return parts.map((part, idx) => {
-    if (/^https?:\/\/[^\s]+$/.test(part)) {
-      return (
-        <a
-          key={idx}
-          href={part}
-          target="_blank"
-          rel="noopener noreferrer"
-          className="text-sky-400 hover:underline break-all"
-          onClick={(e) => e.stopPropagation()}
-        >
-          {part}
-        </a>
-      );
-    }
-    return <React.Fragment key={idx}>{part}</React.Fragment>;
-  });
-};
-
 export const DockedTelegramChat: React.FC<DockedTelegramChatProps> = ({
   chat,
+  allChats = [],
   onBackToChats,
   onClose,
   onPlayVideo,
   onPlayVlc,
+  onChatRead,
+  onOpenTargetChat,
   isExpanded = false,
   onToggleExpand,
   showExpandControl = true,
 }) => {
-  const { addToast } = useApp();
+  const { addToast, v3User } = useApp();
   const [messages, setMessages] = useState<ChatMessage[]>([]);
+  const [chatInfo, setChatInfo] = useState<ChatInfo | null>(null);
+  const [loadingInfo, setLoadingInfo] = useState(false);
+  const [showInfo, setShowInfo] = useState(false);
   const [loading, setLoading] = useState(false);
   const [loadingOlder, setLoadingOlder] = useState(false);
   const [hasMore, setHasMore] = useState(false);
-  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [errorInfo, setErrorInfo] = useState<ContextualErrorInfo | null>(null);
+
   const [inputText, setInputText] = useState('');
   const [sending, setSending] = useState(false);
+  const [uploadProgress, setUploadProgress] = useState<number | null>(null);
+  const [pendingFile, setPendingFile] = useState<File | null>(null);
+  const [sendAsDocument, setSendAsDocument] = useState(false);
+  const [silentSend, setSilentSend] = useState(false);
+  const [isDraggingFile, setIsDraggingFile] = useState(false);
+
+  const [replyToMsg, setReplyToMsg] = useState<ChatMessage | null>(null);
+  const [editingMsg, setEditingMsg] = useState<ChatMessage | null>(null);
+  const [forwardMsg, setForwardMsg] = useState<ChatMessage | null>(null);
+  const [forwarding, setForwarding] = useState(false);
+  const [reactTargetId, setReactTargetId] = useState<number | null>(null);
+  const [showEmojiPicker, setShowEmojiPicker] = useState(false);
+  const [joiningOrLeaving, setJoiningOrLeaving] = useState(false);
+  const [highlightedMsgId, setHighlightedMsgId] = useState<number | null>(null);
+
   const [isSearchOpen, setSearchOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
+  const [serverSearchQuery, setServerSearchQuery] = useState('');
+  const [mediaFilter, setMediaFilter] = useState<ChatMediaFilterType>('all');
+
   const [copiedId, setCopiedId] = useState<number | null>(null);
   const [showScrollBottom, setShowScrollBottom] = useState(false);
   const [lightboxPhoto, setLightboxPhoto] = useState<LightboxPhoto | null>(null);
@@ -145,18 +151,26 @@ export const DockedTelegramChat: React.FC<DockedTelegramChatProps> = ({
 
   const containerRef = useRef<HTMLDivElement | null>(null);
   const bottomRef = useRef<HTMLDivElement | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const composerRef = useRef<HTMLTextAreaElement | null>(null);
   const activeChatIdRef = useRef<string | number>(chat.id);
 
   const PAGE_SIZE = 40;
 
   const loadMessages = useCallback(
-    async (chatId: string | number, silent = false) => {
+    async (
+      chatId: string | number,
+      silent = false,
+      searchTerm = serverSearchQuery,
+      filterType: ChatMediaFilterType = mediaFilter
+    ) => {
       if (!silent) {
         setLoading(true);
-        setErrorMsg(null);
+        setErrorInfo(null);
       }
       try {
-        const res = await api.getChatMessages(chatId, PAGE_SIZE, 0);
+        const mfParam = filterType !== 'all' ? filterType : undefined;
+        const res = await api.getChatMessages(chatId, PAGE_SIZE, 0, searchTerm || undefined, mfParam);
         if (String(activeChatIdRef.current) !== String(chatId)) return;
         const chronological = [...(res.messages || [])].reverse();
         setMessages(chronological);
@@ -169,9 +183,8 @@ export const DockedTelegramChat: React.FC<DockedTelegramChatProps> = ({
         }
       } catch (err: any) {
         if (String(activeChatIdRef.current) !== String(chatId)) return;
-        const detail = err?.message || 'Unable to load Telegram messages.';
         if (!silent) {
-          setErrorMsg(detail);
+          setErrorInfo(toContextualError(err, `Chat Messages (${chat.name})`, 'Unable to load Telegram messages.'));
         }
       } finally {
         if (!silent && String(activeChatIdRef.current) === String(chatId)) {
@@ -179,8 +192,116 @@ export const DockedTelegramChat: React.FC<DockedTelegramChatProps> = ({
         }
       }
     },
-    []
+    [serverSearchQuery, mediaFilter, chat.name]
   );
+
+  const loadInfo = useCallback(async (chatId: string | number) => {
+    setLoadingInfo(true);
+    try {
+      const info = await api.getChatInfo(chatId);
+      if (String(activeChatIdRef.current) === String(chatId)) {
+        setChatInfo(info);
+      }
+    } catch {
+      // Partial offline or peer without extended info
+    } finally {
+      if (String(activeChatIdRef.current) === String(chatId)) {
+        setLoadingInfo(false);
+      }
+    }
+  }, []);
+
+  const onChatReadRef = useRef(onChatRead);
+  useEffect(() => {
+    onChatReadRef.current = onChatRead;
+  }, [onChatRead]);
+  const initialUnreadRef = useRef(chat.unread_count);
+  const lastSilentRefreshRef = useRef(0);
+
+  useEffect(() => {
+    activeChatIdRef.current = chat.id;
+    let cancelled = false;
+
+    void (async () => {
+      await Promise.resolve();
+      if (cancelled) return;
+      setChatInfo(null);
+      setReplyToMsg(null);
+      setEditingMsg(null);
+      setPendingFile(null);
+      setServerSearchQuery('');
+      setSearchQuery('');
+      setMediaFilter('all');
+      setLoading(true);
+      setErrorInfo(null);
+      try {
+        const res = await api.getChatMessages(chat.id, PAGE_SIZE, 0);
+        if (cancelled) return;
+        const chronological = [...(res.messages || [])].reverse();
+        setMessages(chronological);
+        setHasMore((res.messages || []).length >= PAGE_SIZE);
+        setTimeout(() => {
+          if (!cancelled) {
+            bottomRef.current?.scrollIntoView({ behavior: 'auto' });
+            setShowScrollBottom(false);
+          }
+        }, 60);
+
+        // Background fetch peer metadata / pinned bar + clear unread counter once per chat open
+        void loadInfo(chat.id);
+        if (initialUnreadRef.current && initialUnreadRef.current > 0) {
+          const maxId = chronological.length > 0 ? chronological[chronological.length - 1].id : 0;
+          void api.markChatRead(chat.id, maxId).then(() => onChatReadRef.current?.(chat.id)).catch(() => {});
+        }
+      } catch (err: any) {
+        if (!cancelled) {
+          setErrorInfo(toContextualError(err, `Chat Messages (${chat.name})`, 'Unable to load Telegram messages.'));
+        }
+      } finally {
+        if (!cancelled) {
+          setLoading(false);
+        }
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [chat.id, chat.name, loadInfo]);
+
+  useEffect(() => {
+    const unsub = socketService.onDialogUpdate((data) => {
+      if (!data || !data.chat_id) return;
+      const incoming = String(data.chat_id).trim();
+      const target = String(chat.id).trim();
+      const matches =
+        incoming === target ||
+        (normalizeId(incoming) !== '' && normalizeId(incoming) === normalizeId(target)) ||
+        (chat.type === 'saved_messages' && (incoming === 'me' || incoming === 'self'));
+
+      if (matches) {
+        const now = Date.now();
+        if (now - lastSilentRefreshRef.current < 1500) return;
+        lastSilentRefreshRef.current = now;
+        void loadMessages(chat.id, true);
+      }
+    });
+    return () => unsub();
+  }, [chat.id, chat.type, loadMessages]);
+
+  useEffect(() => {
+    if (!lightboxPhoto) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        e.stopImmediatePropagation();
+        setLightboxPhoto(null);
+        setZoomLevel(1);
+      }
+    };
+    window.addEventListener('keydown', onKey, true);
+    return () => window.removeEventListener('keydown', onKey, true);
+  }, [lightboxPhoto]);
 
   const loadOlderMessages = async () => {
     if (loadingOlder || messages.length === 0) return;
@@ -188,7 +309,8 @@ export const DockedTelegramChat: React.FC<DockedTelegramChatProps> = ({
     const prevScrollHeight = containerRef.current?.scrollHeight || 0;
     setLoadingOlder(true);
     try {
-      const res = await api.getChatMessages(chat.id, PAGE_SIZE, oldestId);
+      const mfParam = mediaFilter !== 'all' ? mediaFilter : undefined;
+      const res = await api.getChatMessages(chat.id, PAGE_SIZE, oldestId, serverSearchQuery || undefined, mfParam);
       const olderChronological = [...(res.messages || [])].reverse();
       if (olderChronological.length === 0) {
         setHasMore(false);
@@ -207,79 +329,22 @@ export const DockedTelegramChat: React.FC<DockedTelegramChatProps> = ({
         }
       });
     } catch (err: any) {
-      addToast({
-        type: 'error',
-        title: 'History Load Failed',
-        message: err?.message || 'Could not load older messages.',
-      });
+      addToast({ type: 'error', title: 'History Load Failed', message: err?.message || 'Could not load older messages.' });
     } finally {
       setLoadingOlder(false);
     }
   };
 
-  useEffect(() => {
-    activeChatIdRef.current = chat.id;
-    let cancelled = false;
-    (async () => {
-      setLoading(true);
-      setErrorMsg(null);
-      try {
-        const res = await api.getChatMessages(chat.id, PAGE_SIZE, 0);
-        if (cancelled) return;
-        const chronological = [...(res.messages || [])].reverse();
-        setMessages(chronological);
-        setHasMore((res.messages || []).length >= PAGE_SIZE);
-        setTimeout(() => {
-          if (!cancelled) {
-            bottomRef.current?.scrollIntoView({ behavior: 'auto' });
-            setShowScrollBottom(false);
-          }
-        }, 60);
-      } catch (err: any) {
-        if (!cancelled) {
-          setErrorMsg(err?.message || 'Unable to load Telegram messages.');
-        }
-      } finally {
-        if (!cancelled) {
-          setLoading(false);
-        }
-      }
-    })();
-    return () => {
-      cancelled = true;
-    };
-  }, [chat.id]);
-
-  useEffect(() => {
-    const unsub = socketService.onDialogUpdate((data) => {
-      if (!data || !data.chat_id) return;
-      const incoming = String(data.chat_id).trim();
-      const target = String(chat.id).trim();
-      const matches =
-        incoming === target ||
-        (normalizeId(incoming) !== '' && normalizeId(incoming) === normalizeId(target)) ||
-        (chat.type === 'saved_messages' && (incoming === 'me' || incoming === 'self'));
-
-      if (matches) {
-        void loadMessages(chat.id, true);
-      }
-    });
-    return () => {
-      unsub();
-    };
-  }, [chat.id, chat.type, loadMessages]);
-
-  useEffect(() => {
-    if (!lightboxPhoto) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        setLightboxPhoto(null);
-        setZoomLevel(1);
-      }
-    };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [lightboxPhoto]);
+  const jumpToMessage = (targetId: number) => {
+    const el = document.getElementById(`tg-msg-${targetId}`);
+    if (el) {
+      el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      setHighlightedMsgId(targetId);
+      setTimeout(() => setHighlightedMsgId((cur) => (cur === targetId ? null : cur)), 1800);
+    } else {
+      addToast({ type: 'info', title: 'Pinned / Reply Message', message: `Message #${targetId} is earlier in history.` });
+    }
+  };
 
   const handleScroll = () => {
     const el = containerRef.current;
@@ -293,14 +358,71 @@ export const DockedTelegramChat: React.FC<DockedTelegramChatProps> = ({
     setShowScrollBottom(false);
   };
 
-  const handleSend = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const handleSendOrEdit = async (e?: React.FormEvent) => {
+    if (e) e.preventDefault();
+    if (sending) return;
+
+    // 1. Send staged attachment file
+    if (pendingFile) {
+      setSending(true);
+      setUploadProgress(5);
+      try {
+        const res = await api.sendChatFileWithProgress(chat.id, pendingFile, {
+          caption: inputText.trim() || undefined,
+          replyToMsgId: replyToMsg?.id,
+          asDocument: sendAsDocument,
+          silent: silentSend,
+          onProgress: (pct) => setUploadProgress(pct),
+        });
+        setPendingFile(null);
+        setInputText('');
+        setReplyToMsg(null);
+        if (res.message) {
+          setMessages((prev) => (prev.some((m) => m.id === res.message!.id) ? prev : [...prev, res.message!]));
+        }
+        void loadMessages(chat.id, true);
+        setTimeout(() => bottomRef.current?.scrollIntoView({ behavior: 'smooth' }), 60);
+      } catch (err: any) {
+        addToast({ type: 'error', title: 'Upload Failed', message: err?.message || 'Failed to upload file.' });
+      } finally {
+        setSending(false);
+        setUploadProgress(null);
+      }
+      return;
+    }
+
     const trimmed = inputText.trim();
-    if (!trimmed || sending) return;
+    if (!trimmed) return;
+
+    // 2. Edit existing message
+    if (editingMsg) {
+      setSending(true);
+      try {
+        await api.editChatMessage(chat.id, editingMsg.id, trimmed);
+        setMessages((prev) =>
+          prev.map((m) => (m.id === editingMsg.id ? { ...m, text: trimmed, edited: true } : m))
+        );
+        setEditingMsg(null);
+        setInputText('');
+      } catch (err: any) {
+        addToast({ type: 'error', title: 'Edit Failed', message: err?.message || 'Could not edit message.' });
+      } finally {
+        setSending(false);
+      }
+      return;
+    }
+
+    // 3. Send text message (preserving standard single-arg signature when plain text)
     setSending(true);
     try {
-      const res = await api.sendChatMessage(chat.id, trimmed);
+      const hasOptions = Boolean(replyToMsg?.id || silentSend);
+      const res = hasOptions
+        ? await api.sendChatMessage(chat.id, trimmed, { replyToMsgId: replyToMsg?.id, silent: silentSend })
+        : await api.sendChatMessage(chat.id, trimmed);
+
+      const usedReply = replyToMsg;
       setInputText('');
+      setReplyToMsg(null);
       if (res.success) {
         const optimistic: ChatMessage = {
           id: res.message_id || Date.now(),
@@ -309,30 +431,148 @@ export const DockedTelegramChat: React.FC<DockedTelegramChatProps> = ({
           out: true,
           sender_name: 'You',
           media: null,
+          reply_to_msg_id: usedReply?.id ?? null,
+          reply_preview: usedReply
+            ? { id: usedReply.id, sender_name: usedReply.sender_name, text: (usedReply.text || 'Media').slice(0, 100) }
+            : null,
         };
-        setMessages((prev) => {
-          if (prev.some((m) => m.id === optimistic.id)) return prev;
-          return [...prev, optimistic];
-        });
-        setTimeout(() => {
-          bottomRef.current?.scrollIntoView({ behavior: 'smooth' });
-        }, 40);
+        setMessages((prev) => (prev.some((m) => m.id === optimistic.id) ? prev : [...prev, optimistic]));
+        setTimeout(() => bottomRef.current?.scrollIntoView({ behavior: 'smooth' }), 40);
         void loadMessages(chat.id, true);
       }
     } catch (err: any) {
-      addToast({
-        type: 'error',
-        title: 'Send Failed',
-        message: err?.message || 'Could not send message to this chat.',
-      });
+      addToast({ type: 'error', title: 'Send Failed', message: err?.message || 'Could not send message.' });
     } finally {
       setSending(false);
     }
   };
 
-  const handleCopyText = (msg: ChatMessage) => {
+  const handleDeleteMessage = async (msg: ChatMessage) => {
+    try {
+      await api.deleteChatMessage(chat.id, msg.id, true);
+      setMessages((prev) => prev.filter((m) => m.id !== msg.id));
+    } catch (err: any) {
+      addToast({ type: 'error', title: 'Delete Failed', message: err?.message || 'Unable to delete message.' });
+    }
+  };
+
+  const handleToggleReaction = async (msg: ChatMessage, emoji: string) => {
+    const existingChosen = msg.reactions?.find((r) => r.emoji === emoji && r.chosen);
+    const nextEmoji = existingChosen ? null : emoji;
+    setReactTargetId(null);
+    try {
+      await api.reactChatMessage(chat.id, msg.id, nextEmoji);
+      void loadMessages(chat.id, true);
+    } catch (err: any) {
+      addToast({ type: 'error', title: 'Reaction Failed', message: err?.message || 'Could not react.' });
+    }
+  };
+
+  const handlePinMessage = async (msgId: number, unpin = false) => {
+    try {
+      await api.pinChatMessage(chat.id, msgId, unpin);
+      void loadInfo(chat.id);
+      void loadMessages(chat.id, true);
+      addToast({ type: 'success', title: unpin ? 'Unpinned' : 'Pinned', message: unpin ? 'Message unpinned.' : 'Message pinned in chat.' });
+    } catch (err: any) {
+      addToast({ type: 'error', title: 'Pin Failed', message: err?.message || 'Could not pin/unpin message.' });
+    }
+  };
+
+  const handleForwardToTarget = async (targetChatId: string | number, targetName: string) => {
+    if (!forwardMsg || forwarding) return;
+    setForwarding(true);
+    try {
+      await api.forwardChatMessage(chat.id, forwardMsg.id, targetChatId);
+      setForwardMsg(null);
+      addToast({ type: 'success', title: 'Forwarded', message: `Forwarded to ${targetName}.` });
+    } catch (err: any) {
+      addToast({ type: 'error', title: 'Forward Failed', message: err?.message || 'Unable to forward message.' });
+    } finally {
+      setForwarding(false);
+    }
+  };
+
+  const handleQuickSaveMessage = async (msg: ChatMessage) => {
+    try {
+      await api.forwardChatMessage(chat.id, msg.id, 'me');
+      addToast({ type: 'success', title: 'Saved', message: 'Forwarded to Saved Messages.' });
+    } catch (err: any) {
+      addToast({ type: 'error', title: 'Save Failed', message: err?.message || 'Unable to save message.' });
+    }
+  };
+
+  const handleVotePoll = async (msg: ChatMessage, optionId: string) => {
+    try {
+      const res = await api.voteChatPoll(chat.id, msg.id, [optionId]);
+      if (res.message) {
+        setMessages((prev) => prev.map((m) => (m.id === msg.id ? res.message! : m)));
+      } else {
+        void loadMessages(chat.id, true);
+      }
+    } catch (err: any) {
+      addToast({ type: 'error', title: 'Vote Failed', message: err?.message || 'Could not submit poll vote.' });
+    }
+  };
+
+  const handleClickInlineButton = async (msg: ChatMessage, row: number, col: number, url?: string | null) => {
+    if (url) {
+      if (/(?:t\.me|telegram\.me)\//i.test(url) && onOpenTargetChat) {
+        onOpenTargetChat(url);
+      } else {
+        window.open(url, '_blank', 'noopener,noreferrer');
+      }
+      return;
+    }
+    try {
+      const res = await api.clickChatButton(chat.id, msg.id, row, col);
+      if (res.message) {
+        addToast({ type: 'info', title: 'Bot Response', message: res.message });
+      }
+      if (res.updated_message) {
+        setMessages((prev) => prev.map((m) => (m.id === msg.id ? res.updated_message! : m)));
+      }
+      if (!socketService.isConnected) {
+        void loadMessages(chat.id, true);
+      }
+    } catch (err: any) {
+      addToast({ type: 'error', title: 'Action Failed', message: err?.message || 'Button action failed.' });
+    }
+  };
+
+  const handleTriggerFdm = async (msg: ChatMessage) => {
+    try {
+      await api.triggerFdm(chat.id, msg.id, msg.media?.file_name || `file_${msg.id}`);
+      addToast({ type: 'success', title: 'Sent to Downloader', message: msg.media?.file_name || `Message #${msg.id}` });
+    } catch (err: any) {
+      addToast({ type: 'error', title: 'Download Trigger Failed', message: err?.message || 'Unable to send to FDM.' });
+    }
+  };
+
+  const handleJoinOrLeave = async (join: boolean) => {
+    setJoiningOrLeaving(true);
+    try {
+      if (join) {
+        await api.joinChat(chat.id);
+      } else {
+        await api.leaveChat(chat.id);
+      }
+      void loadInfo(chat.id);
+      addToast({ type: 'success', title: join ? 'Joined' : 'Left', message: join ? `Joined ${chat.name}` : `Left ${chat.name}` });
+    } catch (err: any) {
+      addToast({ type: 'error', title: 'Action Failed', message: err?.message || 'Membership update failed.' });
+    } finally {
+      setJoiningOrLeaving(false);
+    }
+  };
+
+  const handleCopyText = async (msg: ChatMessage) => {
     if (!msg.text) return;
-    navigator.clipboard.writeText(msg.text).catch(() => {});
+    const ok = await safeCopyToClipboard(msg.text);
+    if (!ok) {
+      addToast({ type: 'error', title: 'Copy Failed', message: 'Unable to copy message.' });
+      return;
+    }
     setCopiedId(msg.id);
     setTimeout(() => setCopiedId((cur) => (cur === msg.id ? null : cur)), 1600);
   };
@@ -347,26 +587,105 @@ export const DockedTelegramChat: React.FC<DockedTelegramChatProps> = ({
     date: msg.date || undefined,
   });
 
-  const handlePlayMessageVideo = (msg: ChatMessage) => {
+  const handleDownloadMedia = async (e: React.MouseEvent, msgId: number, filename: string) => {
+    e.preventDefault();
+    e.stopPropagation();
+    const url = await api.buildMediaAccessUrl('dl', chat.id, msgId, filename, Boolean(v3User), 'download');
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+  };
+
+  const handleOpenPhotoLightbox = async (msg: ChatMessage) => {
+    const fname = msg.media?.file_name || `photo_${msg.id}.jpg`;
+    const downloadUrl = msg.media?.download_url
+      ? msg.media.download_url
+      : await api.buildMediaAccessUrl('dl', chat.id, msg.id, fname, Boolean(v3User), 'download');
+    setZoomLevel(1);
+    setLightboxPhoto({
+      src: msg.media?.media_url || msg.media?.thumb_url || `/stream/${encodeURIComponent(String(chat.id))}/${msg.id}/thumb`,
+      title: msg.media?.file_name || `Photo #${msg.id}`,
+      downloadUrl,
+    });
+  };
+
+  const handlePlayMessageVideo = async (msg: ChatMessage) => {
     const vid = buildVideoFromMessage(msg);
     if (onPlayVideo) {
       onPlayVideo(vid, true);
     } else if (msg.media?.stream_url) {
-      window.open(msg.media.stream_url, '_blank', 'noopener,noreferrer');
+      const url = await api.buildMediaAccessUrl('stream', chat.id, msg.id, msg.media.file_name || 'video.mp4', Boolean(v3User), 'stream');
+      window.open(url, '_blank', 'noopener,noreferrer');
     }
   };
 
-  const handleVlcMessageVideo = (msg: ChatMessage) => {
+  const handleVlcMessageVideo = async (msg: ChatMessage) => {
     const vid = buildVideoFromMessage(msg);
     if (onPlayVlc) {
       onPlayVlc(vid);
     } else if (msg.media?.stream_url) {
-      window.location.href = `vlc://${window.location.origin}${msg.media.stream_url}`;
+      const url = await api.buildMediaAccessUrl('stream', chat.id, msg.id, msg.media.file_name || 'video.mp4', Boolean(v3User), 'stream');
+      window.location.href = `vlc://${url}`;
     }
   };
 
+  const renderRichText = (text: string) => {
+    const parts = text.split(/(https?:\/\/[^\s]+|@[A-Za-z0-9_]{4,32})/g);
+    return parts.map((part, idx) => {
+      if (/^https?:\/\/[^\s]+$/i.test(part)) {
+        const isTgLink = /^https?:\/\/(?:t\.me|telegram\.me)\//i.test(part) && Boolean(onOpenTargetChat);
+        if (isTgLink) {
+          return (
+            <button
+              key={idx}
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                onOpenTargetChat?.(part);
+              }}
+              className="text-sky-400 hover:underline break-all cursor-pointer text-left"
+            >
+              {part}
+            </button>
+          );
+        }
+        return (
+          <a
+            key={idx}
+            href={part}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="text-sky-400 hover:underline break-all"
+            onClick={(e) => e.stopPropagation()}
+          >
+            {part}
+          </a>
+        );
+      }
+      if (/^@[A-Za-z0-9_]{4,32}$/.test(part) && onOpenTargetChat) {
+        return (
+          <button
+            key={idx}
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              onOpenTargetChat(part);
+            }}
+            className="text-sky-400 hover:underline font-medium cursor-pointer"
+          >
+            {part}
+          </button>
+        );
+      }
+      return <React.Fragment key={idx}>{part}</React.Fragment>;
+    });
+  };
+
   const displayedMessages = useMemo(() => {
-    if (!searchQuery.trim()) return messages;
+    if (!searchQuery.trim() || serverSearchQuery) return messages;
     const q = searchQuery.trim().toLowerCase();
     return messages.filter((m) => {
       const textHit = m.text?.toLowerCase().includes(q);
@@ -374,31 +693,44 @@ export const DockedTelegramChat: React.FC<DockedTelegramChatProps> = ({
       const fileHit = m.media?.file_name?.toLowerCase().includes(q);
       return Boolean(textHit || senderHit || fileHit);
     });
-  }, [messages, searchQuery]);
+  }, [messages, searchQuery, serverSearchQuery]);
 
   const getChatIcon = (type: ChatItem['type']) => {
     switch (type) {
       case 'saved_messages':
-        return <Bookmark className="w-3.5 h-3.5 text-sky-400" />;
+        return <Bookmark className="w-3.5 h-3.5 text-sky-600 dark:text-sky-400" />;
       case 'channel':
-        return <Hash className="w-3.5 h-3.5 text-emerald-400" />;
+        return <Hash className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />;
       case 'supergroup':
       case 'group':
-        return <Users className="w-3.5 h-3.5 text-violet-400" />;
+        return <Users className="w-3.5 h-3.5 text-violet-600 dark:text-violet-400" />;
       case 'bot':
-        return <Bot className="w-3.5 h-3.5 text-cyan-400" />;
+        return <Bot className="w-3.5 h-3.5 text-cyan-600 dark:text-cyan-400" />;
       case 'user':
-        return <MessageSquare className="w-3.5 h-3.5 text-amber-400" />;
+        return <MessageSquare className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400" />;
       default:
-        return <User className="w-3.5 h-3.5 text-blue-400" />;
+        return <User className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400" />;
     }
   };
 
   return (
-    <div className="flex-1 min-h-0 flex flex-col gap-1.5">
+    <div
+      className="relative flex-1 min-h-0 flex flex-col gap-1.5"
+      onDragOver={(e) => {
+        e.preventDefault();
+        setIsDraggingFile(true);
+      }}
+      onDragLeave={() => setIsDraggingFile(false)}
+      onDrop={(e) => {
+        e.preventDefault();
+        setIsDraggingFile(false);
+        const f = e.dataTransfer?.files?.[0];
+        if (f) setPendingFile(f);
+      }}
+    >
       {/* Unified Telegram Conversation Header */}
       <div className="flex items-center justify-between gap-1 pb-1.5 border-b border-border/50 shrink-0 px-0.5">
-        <div className="flex items-center gap-1.5 min-w-0">
+        <div className="flex items-center gap-1.5 min-w-0 flex-1">
           <button
             type="button"
             onClick={onBackToChats}
@@ -409,31 +741,52 @@ export const DockedTelegramChat: React.FC<DockedTelegramChatProps> = ({
             <ChevronLeft className="w-3.5 h-3.5" />
           </button>
 
-          <div className="relative w-7 h-7 rounded-full bg-accent flex items-center justify-center shrink-0 overflow-hidden">
-            {getChatIcon(chat.type)}
-            {chat.photo_url && (
-              <img
-                src={chat.photo_url}
-                alt=""
-                className="absolute inset-0 w-full h-full object-cover"
-                onError={(e) => {
-                  (e.currentTarget as HTMLElement).style.display = 'none';
-                }}
-              />
-            )}
-          </div>
-
-          <div className="min-w-0">
-            <div className="text-xs font-semibold text-foreground truncate leading-tight" title={chat.name}>
-              {chat.name}
+          <button
+            type="button"
+            onClick={() => setShowInfo((v) => !v)}
+            className="flex items-center gap-1.5 min-w-0 flex-1 text-left cursor-pointer hover:opacity-90"
+            title="View chat info & shared media"
+          >
+            <div className="relative w-7 h-7 rounded-full bg-accent flex items-center justify-center shrink-0 overflow-hidden">
+              {getChatIcon(chat.type)}
+              {chat.photo_url && (
+                <img
+                  src={chat.photo_url}
+                  alt=""
+                  className="absolute inset-0 w-full h-full object-cover"
+                  onError={(e) => {
+                    (e.currentTarget as HTMLElement).style.display = 'none';
+                  }}
+                />
+              )}
             </div>
-            <div className="text-[10px] text-muted-foreground truncate leading-tight">
-              {chat.username ? `@${chat.username}` : chat.type.replace('_', ' ')}
+            <div className="min-w-0">
+              <div className="text-xs font-semibold text-foreground truncate leading-tight">
+                {chat.name}
+              </div>
+              <div className="text-[10px] text-muted-foreground truncate leading-tight">
+                {chatInfo?.participants_count
+                  ? `${chatInfo.participants_count.toLocaleString()} members`
+                  : chat.username
+                  ? `@${chat.username}`
+                  : chat.type.replace('_', ' ')}
+              </div>
             </div>
-          </div>
+          </button>
         </div>
 
         <div className="flex items-center gap-0.5 shrink-0">
+          <Button
+            type="button"
+            variant="ghost"
+            size="sm"
+            onClick={() => setShowInfo((v) => !v)}
+            className={`h-7 w-7 p-0 cursor-pointer ${showInfo ? 'text-primary bg-primary/10' : 'text-muted-foreground hover:text-foreground'}`}
+            title="Chat info & shared media"
+            aria-label="Chat info & shared media"
+          >
+            <Info className="w-3.5 h-3.5" />
+          </Button>
           <Button
             type="button"
             variant="ghost"
@@ -484,27 +837,109 @@ export const DockedTelegramChat: React.FC<DockedTelegramChatProps> = ({
         </div>
       </div>
 
-      {/* In-Chat Search Input */}
+      {/* Collapsible Info + Shared Media Drawer */}
+      {showInfo && (
+        <ChatInfoDrawer
+          chat={chat}
+          chatInfo={chatInfo}
+          loadingInfo={loadingInfo}
+          mediaFilter={mediaFilter}
+          joiningOrLeaving={joiningOrLeaving}
+          onSelectMediaFilter={(mf) => {
+            setMediaFilter(mf);
+            void loadMessages(chat.id, false, serverSearchQuery, mf);
+          }}
+          onMarkRead={() => {
+            const maxId = messages.length > 0 ? messages[messages.length - 1].id : 0;
+            void api.markChatRead(chat.id, maxId).then(() => {
+              onChatRead?.(chat.id);
+              addToast({ type: 'success', title: 'Marked as Read', message: chat.name });
+            });
+          }}
+          onJoinOrLeave={handleJoinOrLeave}
+          onClose={() => setShowInfo(false)}
+        />
+      )}
+
+      {/* Pinned Message Banner */}
+      {chatInfo?.pinned_message && (
+        <div className="flex items-center justify-between gap-1.5 px-2 py-1 rounded-lg bg-primary/10 border border-primary/25 text-[10px] shrink-0">
+          <button
+            type="button"
+            onClick={() => jumpToMessage(chatInfo.pinned_message!.id)}
+            className="flex items-center gap-1.5 min-w-0 flex-1 text-left cursor-pointer hover:text-primary"
+          >
+            <Pin className="w-3 h-3 text-primary shrink-0 rotate-45" />
+            <span className="font-semibold text-primary shrink-0">Pinned:</span>
+            <span className="truncate text-foreground">
+              {chatInfo.pinned_message.text || chatInfo.pinned_message.media?.file_name || 'Media message'}
+            </span>
+          </button>
+          <button
+            type="button"
+            onClick={() => void handlePinMessage(chatInfo.pinned_message!.id, true)}
+            className="text-muted-foreground hover:text-foreground cursor-pointer shrink-0"
+            title="Unpin message"
+            aria-label="Unpin message"
+          >
+            <X className="w-3 h-3" />
+          </button>
+        </div>
+      )}
+
+      {/* In-Chat Local + Server Search Input */}
       {isSearchOpen && (
-        <div className="relative shrink-0">
-          <Search className="w-3 h-3 absolute left-2 top-1/2 -translate-y-1/2 text-muted-foreground" />
-          <Input
-            value={searchQuery}
-            onChange={(e) => setSearchQuery(e.target.value)}
-            placeholder="Filter messages or filenames..."
-            className="pl-7 pr-6 h-7 text-xs bg-background/60"
-            autoFocus
-          />
-          {searchQuery && (
-            <button
-              type="button"
-              onClick={() => setSearchQuery('')}
-              className="absolute right-1.5 top-1/2 -translate-y-1/2 text-muted-foreground hover:text-foreground cursor-pointer"
-              aria-label="Clear message filter"
-            >
-              <X className="w-3 h-3" />
-            </button>
-          )}
+        <form
+          onSubmit={(e) => {
+            e.preventDefault();
+            setServerSearchQuery(searchQuery.trim());
+            void loadMessages(chat.id, false, searchQuery.trim(), mediaFilter);
+          }}
+          className="flex items-center gap-1 shrink-0"
+        >
+          <div className="relative flex-1">
+            <Search className="w-3 h-3 absolute left-2 top-1/2 -translate-y-1/2 text-muted-foreground" />
+            <Input
+              value={searchQuery}
+              onChange={(e) => {
+                setSearchQuery(e.target.value);
+                if (!e.target.value.trim() && serverSearchQuery) {
+                  setServerSearchQuery('');
+                  void loadMessages(chat.id, false, '', mediaFilter);
+                }
+              }}
+              placeholder="Filter or press Enter to search Telegram..."
+              className="pl-7 pr-6 h-7 text-xs bg-background/60"
+              autoFocus
+            />
+            {searchQuery && (
+              <button
+                type="button"
+                onClick={() => {
+                  setSearchQuery('');
+                  if (serverSearchQuery) {
+                    setServerSearchQuery('');
+                    void loadMessages(chat.id, false, '', mediaFilter);
+                  }
+                }}
+                className="absolute right-1.5 top-1/2 -translate-y-1/2 text-muted-foreground hover:text-foreground cursor-pointer"
+                aria-label="Clear message filter"
+              >
+                <X className="w-3 h-3" />
+              </button>
+            )}
+          </div>
+          <Button type="submit" size="sm" variant="secondary" className="h-7 px-2 text-[10px] cursor-pointer shrink-0">
+            Find
+          </Button>
+        </form>
+      )}
+
+      {/* Drag & Drop File Overlay */}
+      {isDraggingFile && (
+        <div className="absolute inset-2 z-20 rounded-xl border-2 border-dashed border-primary bg-primary/10 backdrop-blur-xs flex flex-col items-center justify-center gap-2 pointer-events-none">
+          <Upload className="w-6 h-6 text-primary animate-bounce" />
+          <span className="text-xs font-semibold text-primary">Drop file to send in Telegram</span>
         </div>
       )}
 
@@ -513,7 +948,7 @@ export const DockedTelegramChat: React.FC<DockedTelegramChatProps> = ({
         <div
           ref={containerRef}
           onScroll={handleScroll}
-          className="flex-1 min-h-0 overflow-y-auto space-y-2 pr-1 py-1 scrollbar-thin"
+          className="flex-1 min-h-0 overflow-y-auto space-y-2 pr-1 py-1 scrollbar-thin cinema-scroll-smooth"
         >
           {hasMore && !searchQuery && (
             <div className="flex justify-center pb-1">
@@ -529,26 +964,22 @@ export const DockedTelegramChat: React.FC<DockedTelegramChatProps> = ({
           )}
 
           {loading && messages.length === 0 ? (
-            <div className="p-6 text-center text-xs text-muted-foreground">
-              <RefreshCw className="w-4 h-4 mx-auto mb-2 animate-spin text-primary" />
-              Loading Telegram chat...
+            <div className="p-6 text-center text-xs text-muted-foreground space-y-2">
+              <RefreshCw className="w-4 h-4 mx-auto animate-spin text-primary" />
+              <div className="w-32 h-1 mx-auto rounded-full bg-muted overflow-hidden">
+                <div className="h-full bg-primary rounded-full tg-progress-indeterminate" />
+              </div>
+              <div>Loading Telegram chat...</div>
             </div>
-          ) : errorMsg ? (
-            <div className="p-4 rounded-lg border border-destructive/30 bg-destructive/10 text-center space-y-2">
-              <p className="text-[11px] text-destructive font-medium">{errorMsg}</p>
-              <Button
-                type="button"
-                variant="outline"
-                size="sm"
-                onClick={() => void loadMessages(chat.id, false)}
-                className="h-6 text-[10px] px-2 cursor-pointer"
-              >
-                Retry
-              </Button>
-            </div>
+          ) : errorInfo ? (
+            <ErrorStateBanner
+              compact
+              error={errorInfo}
+              onRetry={() => void loadMessages(chat.id, false)}
+            />
           ) : displayedMessages.length === 0 ? (
             <div className="p-6 text-center text-xs text-muted-foreground">
-              {searchQuery ? 'No messages match your filter.' : 'No recent messages in this chat.'}
+              {searchQuery || mediaFilter !== 'all' ? 'No messages match current filter.' : 'No recent messages in this chat.'}
             </div>
           ) : (
             displayedMessages.map((msg, idx) => {
@@ -571,9 +1002,11 @@ export const DockedTelegramChat: React.FC<DockedTelegramChatProps> = ({
                     </div>
                   )}
 
-                  <div className={`flex flex-col ${msg.out ? 'items-end' : 'items-start'}`}>
+                  <div id={`tg-msg-${msg.id}`} className={`flex flex-col ${msg.out ? 'items-end' : 'items-start'}`}>
                     <div
-                      className={`group relative max-w-[94%] rounded-xl px-2.5 py-1.5 border shadow-2xs space-y-1.5 ${
+                      className={`group relative max-w-[94%] rounded-xl px-2.5 py-1.5 border shadow-2xs space-y-1.5 transition-all ${
+                        highlightedMsgId === msg.id ? 'ring-2 ring-primary' : ''
+                      } ${
                         msg.out
                           ? 'bg-primary/15 border-primary/30 text-foreground rounded-br-xs'
                           : 'bg-background/75 border-border/60 text-foreground rounded-bl-xs'
@@ -585,158 +1018,191 @@ export const DockedTelegramChat: React.FC<DockedTelegramChatProps> = ({
                         </div>
                       )}
 
-                      {/* Video Attachment */}
-                      {msg.media?.type === 'video' && (
-                        <div className="rounded-lg overflow-hidden border border-border/60 bg-zinc-950/90 space-y-1">
-                          <div
-                            className="relative aspect-video bg-zinc-950 cursor-pointer group/vid overflow-hidden"
-                            onClick={() => handlePlayMessageVideo(msg)}
-                            title="Play video in Cinema"
-                          >
-                            <img
-                              src={msg.media.thumb_url || `/stream/${encodeURIComponent(String(chat.id))}/${msg.id}/thumb`}
-                              alt=""
-                              loading="lazy"
-                              className="w-full h-full object-cover group-hover/vid:scale-105 transition-transform"
-                              onError={(e) => {
-                                (e.currentTarget as HTMLElement).style.display = 'none';
-                              }}
-                            />
-                            <div className="absolute inset-0 bg-black/35 group-hover/vid:bg-black/50 flex items-center justify-center transition-colors">
-                              <div className="w-8 h-8 rounded-full bg-primary/90 text-primary-foreground flex items-center justify-center shadow-lg">
-                                <Play className="w-3.5 h-3.5 fill-current translate-x-0.5" />
-                              </div>
-                            </div>
-                            {msg.media.duration ? (
-                              <Badge className="absolute bottom-1 right-1 text-[9px] h-4 px-1 bg-black/75 text-white border-0 font-mono">
-                                {formatDuration(msg.media.duration)}
-                              </Badge>
-                            ) : null}
-                          </div>
-
-                          <div className="px-2 py-1 space-y-1">
-                            <div
-                              className="text-[10px] font-medium text-zinc-100 truncate"
-                              title={msg.media.file_name}
-                            >
-                              {cleanFileName(msg.media.file_name)}
-                            </div>
-                            <div className="flex items-center justify-between gap-1 text-[9px] text-zinc-400">
-                              <span className="font-mono">{formatBytes(msg.media.file_size)}</span>
-                              <div className="flex items-center gap-1">
-                                <button
-                                  type="button"
-                                  onClick={() => handlePlayMessageVideo(msg)}
-                                  className="px-1.5 py-0.5 rounded bg-primary/20 hover:bg-primary/35 text-primary font-semibold flex items-center gap-0.5 cursor-pointer"
-                                  title="Play in Browser"
-                                >
-                                  <Play className="w-2.5 h-2.5 fill-current" />
-                                  <span>Play</span>
-                                </button>
-                                <button
-                                  type="button"
-                                  onClick={() => handleVlcMessageVideo(msg)}
-                                  className="px-1.5 py-0.5 rounded bg-amber-500/20 hover:bg-amber-500/35 text-amber-300 font-semibold flex items-center gap-0.5 cursor-pointer"
-                                  title="Launch in VLC"
-                                >
-                                  <Tv className="w-2.5 h-2.5" />
-                                  <span>VLC</span>
-                                </button>
-                                <a
-                                  href={`/dl/${encodeURIComponent(String(chat.id))}/${msg.id}/${encodeURIComponent(msg.media.file_name || 'video.mp4')}`}
-                                  download={msg.media.file_name || 'video.mp4'}
-                                  className="p-0.5 rounded hover:bg-white/10 text-zinc-300"
-                                  title="Download video"
-                                  onClick={(e) => e.stopPropagation()}
-                                >
-                                  <Download className="w-2.5 h-2.5" />
-                                </a>
-                              </div>
-                            </div>
-                          </div>
+                      {msg.forward_from && (
+                        <div className="text-[9px] text-sky-500 flex items-center gap-1 italic truncate">
+                          <Forward className="w-2.5 h-2.5 shrink-0" />
+                          <span className="truncate">Forwarded from {msg.forward_from}</span>
                         </div>
                       )}
 
-                      {/* Photo Attachment */}
-                      {msg.media?.type === 'photo' && (
+                      {(msg.reply_preview || msg.reply_to_msg_id) && (
                         <button
                           type="button"
-                          onClick={() => {
-                            setZoomLevel(1);
-                            setLightboxPhoto({
-                              src: msg.media?.thumb_url || `/stream/${encodeURIComponent(String(chat.id))}/${msg.id}/thumb`,
-                              title: msg.media?.file_name || `Photo #${msg.id}`,
-                              downloadUrl: dlUrl,
-                            });
-                          }}
-                          className="block w-full rounded-lg overflow-hidden border border-border/50 bg-zinc-950 cursor-pointer hover:opacity-95 transition-opacity"
+                          onClick={() => msg.reply_to_msg_id && jumpToMessage(msg.reply_to_msg_id)}
+                          className="w-full text-left pl-1.5 border-l-2 border-primary/70 bg-muted/30 rounded-r px-1.5 py-0.5 text-[9px] hover:bg-muted/50 cursor-pointer"
                         >
-                          <img
-                            src={msg.media.thumb_url || `/stream/${encodeURIComponent(String(chat.id))}/${msg.id}/thumb`}
-                            alt={msg.media.file_name || 'Telegram photo'}
-                            loading="lazy"
-                            className="w-full max-h-44 object-cover"
-                          />
+                          <div className="font-semibold text-primary truncate">
+                            {msg.reply_preview?.sender_name || `Reply #${msg.reply_to_msg_id}`}
+                          </div>
+                          {msg.reply_preview?.text && (
+                            <div className="text-muted-foreground truncate">{msg.reply_preview.text}</div>
+                          )}
                         </button>
                       )}
 
-                      {/* Document Attachment */}
-                      {msg.media?.type === 'document' && (
-                        <div className="flex items-center justify-between gap-2 p-1.5 rounded-lg bg-muted/40 border border-border/50">
-                          <div className="flex items-center gap-1.5 min-w-0">
-                            {getDocIcon(msg.media.file_name)}
-                            <div className="min-w-0">
-                              <div className="text-[10px] font-medium truncate" title={msg.media.file_name}>
-                                {msg.media.file_name || `file_${msg.id}`}
-                              </div>
-                              <div className="text-[9px] text-muted-foreground font-mono">
-                                {formatBytes(msg.media.file_size)}
-                              </div>
-                            </div>
-                          </div>
-                          <a
-                            href={dlUrl}
-                            download={msg.media.file_name || `file_${msg.id}`}
-                            className="p-1 rounded-md bg-background/70 hover:bg-primary/15 text-muted-foreground hover:text-primary transition-colors shrink-0"
-                            title="Download file"
-                          >
-                            <Download className="w-3 h-3" />
-                          </a>
-                        </div>
-                      )}
+                      <ChatRichMedia
+                        chatId={chat.id}
+                        msg={msg}
+                        dlUrl={dlUrl}
+                        onPlayVideo={handlePlayMessageVideo}
+                        onPlayVlc={handleVlcMessageVideo}
+                        onOpenPhoto={handleOpenPhotoLightbox}
+                        onDownloadMedia={handleDownloadMedia}
+                        onTriggerFdm={handleTriggerFdm}
+                        onVotePoll={handleVotePoll}
+                        onClickInlineButton={handleClickInlineButton}
+                      />
 
-                      {/* Message Text */}
                       {msg.text && (
                         <div className="text-[11px] leading-relaxed whitespace-pre-wrap break-words">
-                          {renderTextWithLinks(msg.text)}
+                          {renderRichText(msg.text)}
                         </div>
                       )}
 
-                      {/* Message Footer: Copy, Views, Timestamp, Outgoing Check */}
-                      <div className="flex items-center justify-end gap-1.5 text-[9px] text-muted-foreground/80">
-                        {msg.text && (
+                      {/* Existing Reactions */}
+                      {msg.reactions && msg.reactions.length > 0 && (
+                        <div className="flex items-center gap-1 flex-wrap pt-0.5">
+                          {msg.reactions.map((rx) => (
+                            <button
+                              key={rx.emoji}
+                              type="button"
+                              onClick={() => void handleToggleReaction(msg, rx.emoji)}
+                              className={`inline-flex items-center gap-1 px-1.5 py-0.2 rounded-full text-[10px] border cursor-pointer transition-colors ${
+                                rx.chosen
+                                  ? 'bg-primary/20 border-primary/50 text-foreground font-semibold'
+                                  : 'bg-muted/50 border-border/50 text-muted-foreground hover:text-foreground'
+                              }`}
+                            >
+                              <span>{rx.emoji}</span>
+                              <span className="font-mono text-[9px]">{rx.count}</span>
+                            </button>
+                          ))}
+                        </div>
+                      )}
+
+                      {/* Quick Emoji Reaction Tray */}
+                      {reactTargetId === msg.id && (
+                        <div className="flex items-center gap-1 flex-wrap p-1 rounded-lg bg-card border border-border shadow-md">
+                          {QUICK_REACTIONS.map((em) => (
+                            <button
+                              key={em}
+                              type="button"
+                              onClick={() => void handleToggleReaction(msg, em)}
+                              className="text-xs px-1 py-0.5 rounded hover:bg-muted cursor-pointer"
+                            >
+                              {em}
+                            </button>
+                          ))}
+                        </div>
+                      )}
+
+                      {/* Message Footer & Actions */}
+                      <div className="flex items-center justify-between gap-1 text-[9px] text-muted-foreground/80">
+                        <div className="flex items-center gap-1 opacity-0 group-hover:opacity-100 focus-within:opacity-100 transition-opacity">
                           <button
                             type="button"
-                            onClick={() => handleCopyText(msg)}
-                            className="opacity-0 group-hover:opacity-100 transition-opacity hover:text-foreground cursor-pointer mr-auto"
-                            title="Copy message"
-                            aria-label="Copy message"
+                            onClick={() => {
+                              setEditingMsg(null);
+                              setReplyToMsg(msg);
+                              composerRef.current?.focus();
+                            }}
+                            className="hover:text-primary cursor-pointer"
+                            title="Reply"
+                            aria-label="Reply"
                           >
-                            {copiedId === msg.id ? (
-                              <Check className="w-2.5 h-2.5 text-emerald-400" />
-                            ) : (
-                              <Copy className="w-2.5 h-2.5" />
-                            )}
+                            <Reply className="w-2.5 h-2.5" />
                           </button>
-                        )}
-                        {typeof msg.views === 'number' && msg.views > 0 && (
-                          <span className="inline-flex items-center gap-0.5 font-mono">
-                            <Eye className="w-2.5 h-2.5" />
-                            {msg.views >= 1000 ? `${(msg.views / 1000).toFixed(1)}k` : msg.views}
-                          </span>
-                        )}
-                        <span className="font-mono">{formatMsgTime(msg.date)}</span>
-                        {msg.out && <CheckCheck className="w-2.5 h-2.5 text-sky-400" />}
+                          <button
+                            type="button"
+                            onClick={() => setReactTargetId((cur) => (cur === msg.id ? null : msg.id))}
+                            className="hover:text-amber-400 cursor-pointer"
+                            title="React"
+                            aria-label="React"
+                          >
+                            <Smile className="w-2.5 h-2.5" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setForwardMsg(msg)}
+                            className="hover:text-sky-400 cursor-pointer"
+                            title="Forward"
+                            aria-label="Forward"
+                          >
+                            <Forward className="w-2.5 h-2.5" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => void handleQuickSaveMessage(msg)}
+                            className="hover:text-sky-400 cursor-pointer"
+                            title="Save to Saved Messages"
+                            aria-label="Save to Saved Messages"
+                          >
+                            <Bookmark className="w-2.5 h-2.5" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => void handlePinMessage(msg.id, Boolean(msg.pinned))}
+                            className="hover:text-primary cursor-pointer"
+                            title={msg.pinned ? 'Unpin' : 'Pin'}
+                            aria-label={msg.pinned ? 'Unpin' : 'Pin'}
+                          >
+                            <Pin className="w-2.5 h-2.5" />
+                          </button>
+                          {msg.text && (
+                            <button
+                              type="button"
+                              onClick={() => void handleCopyText(msg)}
+                              className="hover:text-foreground cursor-pointer"
+                              title="Copy message"
+                              aria-label="Copy message"
+                            >
+                              {copiedId === msg.id ? (
+                                <Check className="w-2.5 h-2.5 text-emerald-400" />
+                              ) : (
+                                <Copy className="w-2.5 h-2.5" />
+                              )}
+                            </button>
+                          )}
+                          {msg.out && msg.text && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setReplyToMsg(null);
+                                setEditingMsg(msg);
+                                setInputText(msg.text || '');
+                                composerRef.current?.focus();
+                              }}
+                              className="hover:text-amber-400 cursor-pointer"
+                              title="Edit"
+                              aria-label="Edit message"
+                            >
+                              <Pencil className="w-2.5 h-2.5" />
+                            </button>
+                          )}
+                          {msg.out && (
+                            <button
+                              type="button"
+                              onClick={() => void handleDeleteMessage(msg)}
+                              className="hover:text-destructive cursor-pointer"
+                              title="Delete"
+                              aria-label="Delete message"
+                            >
+                              <Trash2 className="w-2.5 h-2.5" />
+                            </button>
+                          )}
+                        </div>
+
+                        <div className="flex items-center gap-1 ml-auto shrink-0">
+                          {msg.edited && <span className="italic opacity-75">edited</span>}
+                          {typeof msg.views === 'number' && msg.views > 0 && (
+                            <span className="inline-flex items-center gap-0.5 font-mono">
+                              <Eye className="w-2.5 h-2.5" />
+                              {msg.views >= 1000 ? `${(msg.views / 1000).toFixed(1)}k` : msg.views}
+                            </span>
+                          )}
+                          <span className="font-mono">{formatMsgTime(msg.date)}</span>
+                          {msg.out && <CheckCheck className="w-2.5 h-2.5 text-sky-400" />}
+                        </div>
                       </div>
                     </div>
                   </div>
@@ -747,7 +1213,6 @@ export const DockedTelegramChat: React.FC<DockedTelegramChatProps> = ({
           <div ref={bottomRef} />
         </div>
 
-        {/* Scroll to bottom floating pill */}
         {showScrollBottom && (
           <button
             type="button"
@@ -761,30 +1226,183 @@ export const DockedTelegramChat: React.FC<DockedTelegramChatProps> = ({
         )}
       </div>
 
-      {/* Send Message Composer */}
-      <form onSubmit={handleSend} className="flex items-center gap-1 pt-1 border-t border-border/50 shrink-0">
-        <Input
+      {/* Composer Banners: Reply / Edit / Staged File + Upload Progress */}
+      {(replyToMsg || editingMsg) && (
+        <div className="flex items-center justify-between gap-2 px-2 py-1 rounded-md bg-muted/60 border-l-2 border-primary text-[10px] shrink-0">
+          <div className="min-w-0">
+            <span className="font-semibold text-primary">
+              {editingMsg ? 'Editing message' : `Replying to ${replyToMsg?.sender_name}`}
+            </span>
+            <p className="text-muted-foreground truncate">
+              {(editingMsg || replyToMsg)?.text || (editingMsg || replyToMsg)?.media?.file_name || 'Media'}
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={() => {
+              setReplyToMsg(null);
+              if (editingMsg) {
+                setEditingMsg(null);
+                setInputText('');
+              }
+            }}
+            className="text-muted-foreground hover:text-foreground cursor-pointer shrink-0"
+            aria-label="Cancel reply or edit"
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      )}
+
+      {pendingFile && (
+        <div className="px-2 py-1.5 rounded-lg bg-muted/50 border border-border/60 space-y-1 text-[10px] shrink-0">
+          <div className="flex items-center justify-between gap-2">
+            <span className="font-medium truncate">
+              {pendingFile.name} ({formatBytes(pendingFile.size)})
+            </span>
+            <div className="flex items-center gap-2 shrink-0">
+              <label className="flex items-center gap-1 cursor-pointer text-muted-foreground">
+                <input
+                  type="checkbox"
+                  checked={sendAsDocument}
+                  onChange={(e) => setSendAsDocument(e.target.checked)}
+                />
+                <span>As file</span>
+              </label>
+              <button
+                type="button"
+                onClick={() => setPendingFile(null)}
+                disabled={sending}
+                className="text-muted-foreground hover:text-destructive cursor-pointer"
+                aria-label="Remove attachment"
+              >
+                <X className="w-3 h-3" />
+              </button>
+            </div>
+          </div>
+          {uploadProgress !== null && (
+            <div role="progressbar" aria-valuenow={uploadProgress} className="w-full h-1.5 rounded-full bg-muted overflow-hidden">
+              <div className="h-full bg-primary transition-[width] duration-150" style={{ width: `${uploadProgress}%` }} />
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Quick Composer Emoji Drawer */}
+      {showEmojiPicker && (
+        <div className="flex items-center gap-1 flex-wrap p-1.5 rounded-lg bg-muted/60 border border-border/60 shrink-0">
+          {COMPOSER_EMOJIS.map((em) => (
+            <button
+              key={em}
+              type="button"
+              onClick={() => {
+                setInputText((prev) => `${prev}${em}`);
+                composerRef.current?.focus();
+              }}
+              className="text-sm px-1 rounded hover:bg-background cursor-pointer"
+            >
+              {em}
+            </button>
+          ))}
+        </div>
+      )}
+
+      {/* Send Message / File Composer */}
+      <form onSubmit={(e) => void handleSendOrEdit(e)} className="flex items-end gap-1 pt-1 border-t border-border/50 shrink-0">
+        <input
+          ref={fileInputRef}
+          type="file"
+          className="hidden"
+          onChange={(e) => {
+            const f = e.target.files?.[0];
+            if (f) setPendingFile(f);
+            e.target.value = '';
+          }}
+        />
+        <Button
+          type="button"
+          variant="ghost"
+          size="sm"
+          disabled={sending || Boolean(editingMsg)}
+          onClick={() => fileInputRef.current?.click()}
+          className="h-7 w-7 p-0 text-muted-foreground hover:text-foreground shrink-0 cursor-pointer"
+          title="Attach file, photo, video, or audio"
+          aria-label="Attach file"
+        >
+          <Paperclip className="w-3.5 h-3.5" />
+        </Button>
+        <Button
+          type="button"
+          variant="ghost"
+          size="sm"
+          onClick={() => setShowEmojiPicker((v) => !v)}
+          className={`h-7 w-7 p-0 shrink-0 cursor-pointer ${showEmojiPicker ? 'text-primary' : 'text-muted-foreground hover:text-foreground'}`}
+          title="Insert emoji"
+          aria-label="Insert emoji"
+        >
+          <Smile className="w-3.5 h-3.5" />
+        </Button>
+        <textarea
+          ref={composerRef}
+          rows={1}
           value={inputText}
           onChange={(e) => setInputText(e.target.value)}
-          placeholder="Message in Telegram..."
+          onKeyDown={(e) => {
+            if (e.key === 'Enter' && !e.shiftKey) {
+              e.preventDefault();
+              void handleSendOrEdit();
+            }
+          }}
+          placeholder={
+            pendingFile
+              ? 'Add caption...'
+              : editingMsg
+              ? 'Edit message...'
+              : 'Message in Telegram...'
+          }
           disabled={sending}
-          className="h-7 text-xs bg-background/70 flex-1 min-w-0"
+          className="min-h-[28px] max-h-20 py-1 px-2 text-xs bg-background/70 border border-input rounded-md flex-1 min-w-0 resize-none focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
         />
+        <Button
+          type="button"
+          variant="ghost"
+          size="sm"
+          onClick={() => setSilentSend((v) => !v)}
+          className={`h-7 w-7 p-0 shrink-0 cursor-pointer ${silentSend ? 'text-amber-500' : 'text-muted-foreground hover:text-foreground'}`}
+          title={silentSend ? 'Silent send ON' : 'Notify recipient'}
+          aria-label="Toggle silent send"
+        >
+          {silentSend ? <BellOff className="w-3 h-3" /> : <Bell className="w-3 h-3" />}
+        </Button>
         <Button
           type="submit"
           size="sm"
-          disabled={sending || !inputText.trim()}
+          disabled={sending || (!inputText.trim() && !pendingFile)}
           className="h-7 w-7 p-0 shrink-0 cursor-pointer"
-          title="Send Telegram message"
-          aria-label="Send Telegram message"
+          title={editingMsg ? 'Save edit' : 'Send Telegram message'}
+          aria-label={editingMsg ? 'Save edit' : 'Send Telegram message'}
         >
-          <Send className="w-3 h-3" />
+          {editingMsg ? <Check className="w-3 h-3" /> : <Send className="w-3 h-3" />}
         </Button>
       </form>
+
+      {/* Forward Message Modal */}
+      {forwardMsg && (
+        <ChatForwardModal
+          chats={allChats}
+          sourceChatId={chat.id}
+          forwarding={forwarding}
+          onSelectTarget={(dst, name) => void handleForwardToTarget(dst, name)}
+          onClose={() => setForwardMsg(null)}
+        />
+      )}
 
       {/* Photo Lightbox Overlay */}
       {lightboxPhoto && (
         <div
+          role="dialog"
+          aria-modal="true"
+          aria-label={lightboxPhoto.title}
           className="fixed inset-0 z-50 bg-black/85 backdrop-blur-sm flex flex-col items-center justify-center p-4"
           onClick={() => {
             setLightboxPhoto(null);
@@ -795,14 +1413,13 @@ export const DockedTelegramChat: React.FC<DockedTelegramChatProps> = ({
             className="flex items-center gap-2 mb-3 bg-card/90 border border-border/60 rounded-full px-3 py-1"
             onClick={(e) => e.stopPropagation()}
           >
-            <span className="text-xs font-medium text-foreground max-w-[180px] truncate">
-              {lightboxPhoto.title}
-            </span>
+            <span className="text-xs font-medium text-foreground max-w-[180px] truncate">{lightboxPhoto.title}</span>
             <button
               type="button"
               onClick={() => setZoomLevel((z) => Math.max(0.5, z - 0.25))}
               className="p-1 text-muted-foreground hover:text-foreground cursor-pointer"
               title="Zoom out"
+              aria-label="Zoom out"
             >
               <ZoomOut className="w-3.5 h-3.5" />
             </button>
@@ -811,6 +1428,7 @@ export const DockedTelegramChat: React.FC<DockedTelegramChatProps> = ({
               onClick={() => setZoomLevel((z) => Math.min(3, z + 0.25))}
               className="p-1 text-muted-foreground hover:text-foreground cursor-pointer"
               title="Zoom in"
+              aria-label="Zoom in"
             >
               <ZoomIn className="w-3.5 h-3.5" />
             </button>
@@ -820,6 +1438,7 @@ export const DockedTelegramChat: React.FC<DockedTelegramChatProps> = ({
                 download
                 className="p-1 text-muted-foreground hover:text-primary"
                 title="Download photo"
+                aria-label="Download photo"
               >
                 <Download className="w-3.5 h-3.5" />
               </a>
@@ -832,6 +1451,7 @@ export const DockedTelegramChat: React.FC<DockedTelegramChatProps> = ({
               }}
               className="p-1 text-muted-foreground hover:text-destructive cursor-pointer"
               title="Close preview"
+              aria-label="Close photo preview"
             >
               <X className="w-3.5 h-3.5" />
             </button>

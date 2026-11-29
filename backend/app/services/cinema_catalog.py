@@ -9,13 +9,19 @@ import os
 import time
 import asyncio
 import logging
-from typing import Dict, List, Any, Optional, Union, Tuple
+from typing import Dict, Iterable, List, Any, Optional, Union, Tuple
 from fastapi import HTTPException
 from app.services.sniffer_service import sniffer_service, auto_rename
 from app.services.subtitle_service import subtitle_service
 from app.services.telegram_sync import resolve_telegram_entity, canonicalize_chat_id
+from app.services.peer_identity import (
+    get_cached_account_id,
+    peer_resolver,
+    resolve_authorized_account_id,
+)
 from app.routes.history import get_cinema_cached_videos_db, save_cinema_cached_videos_db
 from app.security_utils import sanitize_safe_id
+from app.task_utils import spawn_background_task
 
 logger = logging.getLogger("cinema_catalog")
 
@@ -199,72 +205,97 @@ class CinemaCatalog:
             "thumb_url": f"/stream/{chat_id}/{msg.id}/thumb"
         }
 
-    async def process_incoming_video_message(self, client: Any, msg: Any, chat_id: Union[int, str], user_id: Optional[str] = None):
+    async def process_incoming_video_message(
+        self,
+        client: Any,
+        msg: Any,
+        chat_id: Union[int, str],
+        user_id: Optional[str] = None,
+        account_id: Optional[Union[int, str]] = None,
+    ):
         """
-        Parses a newly arrived video message and immediately prepends it
-        to in-memory cache and SQLite, emitting real-time Socket.IO notifications.
+        Parses a newly arrived video message and immediately prepends it to the canonical
+        scoped in-memory and SQLite catalog, emitting a versioned Sync v2 event.
         """
         parsed = self.parse_video_message(msg, chat_id)
         if not parsed:
             return
 
         tenant_uid = self._tenant_uid(client, user_id)
-        my_id = getattr(getattr(client, "session", None), "user_id", None)
-        canonical_id, aliases = canonicalize_chat_id(chat_id, my_id)
-        all_keys = list(set([canonical_id, str(chat_id)] + aliases))
+        acct_int = int(account_id) if (account_id is not None and str(account_id).isdigit()) else await resolve_authorized_account_id(client, allow_rpc=False)
+        resolved = peer_resolver.resolve_storage_key_sync(
+            chat_id,
+            tenant_id=tenant_uid or "default",
+            account_id=acct_int,
+            reject_ambiguous=False,
+        )
+        canonical_id = resolved.canonical_peer_id
+        acct_str = str(acct_int) if acct_int else "default"
+        all_keys = list(dict.fromkeys([canonical_id, str(chat_id), *resolved.aliases]))
 
-        # Cache raw message scoped to tenant/client (only touch global sniffer cache in legacy single-tenant mode)
-        client_id = my_id or id(client)
-        self._message_cache[(tenant_uid or "default", client_id, chat_id, msg.id)] = (msg, time.time())
+        client_id = acct_int or id(client)
+        self._message_cache[(tenant_uid or "default", client_id, canonical_id, msg.id)] = (msg, time.time())
         if tenant_uid is None:
-            self._message_cache[(chat_id, msg.id)] = (msg, time.time())
-            sniffer_service._message_cache[(chat_id, msg.id)] = msg
+            self._message_cache[(canonical_id, msg.id)] = (msg, time.time())
+            sniffer_service._message_cache[(canonical_id, msg.id)] = msg
         self._trim_caches()
 
-        # Update in-memory catalog
         existing_list: List[Dict[str, Any]] = []
+        canon_sk = self._scope_storage_key(canonical_id, tenant_uid)
         for k in all_keys:
-            ckey = f"{self._scope_storage_key(k, tenant_uid)}_0"
-            if ckey in self._videos_cache:
-                existing_list = self._videos_cache[ckey].get("data", {}).get("videos", [])
+            ckey = f"{self._scope_storage_key(k, tenant_uid)}_{acct_str}_0"
+            alt_ckey = f"{self._scope_storage_key(k, tenant_uid)}_0"
+            cached = self._videos_cache.get(ckey) or self._videos_cache.get(alt_ckey)
+            if cached:
+                existing_list = cached.get("data", {}).get("videos", [])
                 break
 
         if not existing_list:
-            for k in all_keys:
-                try:
-                    db_data = await get_cinema_cached_videos_db(self._scope_storage_key(k, tenant_uid))
-                    if db_data and db_data.get("videos"):
-                        existing_list = db_data["videos"]
-                        break
-                except Exception:
-                    pass
+            db_data = await get_cinema_cached_videos_db(canonical_id, user_id=tenant_uid or "default", account_id=acct_str)
+            if db_data and db_data.get("videos"):
+                existing_list = db_data["videos"]
 
         updated_videos = [parsed] + [v for v in existing_list if v.get("message_id") != parsed["message_id"]]
         updated_videos.sort(key=lambda x: x.get("message_id", 0), reverse=True)
 
         res = {
-            "chat_id": str(chat_id),
+            "version": 2,
+            "action": "incremental_add",
+            "chat_id": canonical_id,
+            "canonical_peer_id": canonical_id,
             "canonical_chat_id": canonical_id,
+            "account_id": acct_str,
+            "tenant_id": tenant_uid or "default",
             "chat_ids": all_keys,
             "count": len(updated_videos),
             "videos": updated_videos,
-            "updated_at": time.time()
+            "updated_at": time.time(),
         }
 
-        for k in all_keys:
-            sk = self._scope_storage_key(k, tenant_uid)
-            self._videos_cache[f"{sk}_0"] = {
-                "data": res,
-                "timestamp": time.time()
-            }
-            from app.task_utils import spawn_background_task
-            spawn_background_task(save_cinema_cached_videos_db(sk, updated_videos), name=f"save_cinema_{sk}", task_logger=logger)
+        mem_entry = {"data": res, "timestamp": time.time()}
+        self._videos_cache[f"{canon_sk}_{acct_str}_0"] = mem_entry
+        self._videos_cache[f"{canon_sk}_0"] = mem_entry
         self._trim_caches()
+
+        # Single canonical SQLite write (eliminates 3x-4x alias write amplification)
+        spawn_background_task(
+            save_cinema_cached_videos_db(
+                canonical_id,
+                updated_videos,
+                user_id=tenant_uid or "default",
+                account_id=acct_str,
+            ),
+            name=f"save_cinema_{canon_sk}",
+            task_logger=logger,
+        )
 
         try:
             from app.socket_handlers import emit_scoped_event
-            from app.task_utils import spawn_background_task
-            spawn_background_task(emit_scoped_event("cinema:videos_updated", res, user_id=tenant_uid), name="emit_cinema_updated", task_logger=logger)
+            spawn_background_task(
+                emit_scoped_event("cinema:videos_updated", res, user_id=tenant_uid),
+                name="emit_cinema_updated",
+                task_logger=logger,
+            )
         except Exception:
             pass
 
@@ -282,7 +313,7 @@ class CinemaCatalog:
         """
         tenant_uid = self._tenant_uid(client, user_id)
         scope_prefix = tenant_uid or "default"
-        client_id = getattr(getattr(client, "session", None), "user_id", None) or id(client)
+        client_id = get_cached_account_id(client) or id(client)
         client_key = (scope_prefix, client_id, clean_chat_id, message_id)
         client_str_key = (scope_prefix, client_id, str(clean_chat_id), message_id)
         legacy_key = (clean_chat_id, message_id)
@@ -322,8 +353,10 @@ class CinemaCatalog:
                 return None
 
         try:
+            from telethon.tl.types import PeerChannel
+
             raw_str = str(clean_chat_id).strip()
-            my_id = getattr(getattr(client, "session", None), "user_id", None)
+            my_id = await resolve_authorized_account_id(client, allow_rpc=False)
             if not my_id:
                 try:
                     from app.telegram_client import TelegramClientManager
@@ -338,7 +371,7 @@ class CinemaCatalog:
                     pass
 
             target_cid = clean_chat_id
-            if raw_str.lower() in ("me", "self") or (my_id and raw_str in (str(my_id), f"-100{my_id}")):
+            if raw_str.lower() in ("me", "self") or (my_id and raw_str in (str(my_id), str(utils.get_peer_id(PeerChannel(int(my_id)))))):
                 target_cid = "me"
             elif raw_str.lstrip("-").isdigit():
                 target_cid = int(raw_str)
@@ -347,11 +380,12 @@ class CinemaCatalog:
             clean_digits = raw_str.lstrip("-").replace("100", "", 1) if raw_str.startswith("-100") else raw_str.lstrip("-")
             if clean_digits.isdigit():
                 num = int(clean_digits)
-                channel_num = int(f"-100{clean_digits}")
                 if num not in candidate_cids:
                     candidate_cids.append(num)
-                if channel_num not in candidate_cids:
-                    candidate_cids.append(channel_num)
+                if num >= 1_000_000_000:
+                    channel_num = utils.get_peer_id(PeerChannel(num))
+                    if channel_num not in candidate_cids:
+                        candidate_cids.append(channel_num)
 
             msg = None
             try:
@@ -456,26 +490,46 @@ class CinemaCatalog:
                 if self._in_flight_resolves.get(resolve_key) is fut:
                     self._in_flight_resolves.pop(resolve_key, None)
 
-    async def remove_deleted_video(self, clean_chat_id: Union[int, str], message_id: int, user_id: Optional[str] = None):
+    async def remove_deleted_video(
+        self,
+        clean_chat_id: Union[int, str],
+        message_ids: Union[int, Iterable[int]],
+        user_id: Optional[str] = None,
+        account_id: Optional[Union[int, str]] = None,
+    ):
         """
-        Removes a deleted Telegram video from in-memory cache and SQLite persistence across all aliases,
-        and broadcasts real-time update to connected clients.
+        Removes deleted Telegram video(s) from scoped canonical in-memory cache and SQLite persistence,
+        and broadcasts a versioned Sync v2 update to connected clients.
         """
+        id_set = (
+            {int(message_ids)}
+            if isinstance(message_ids, int)
+            else {int(m) for m in message_ids if isinstance(m, int)}
+        )
+        if not id_set:
+            return
+
         tenant_uid = self._tenant_uid(user_id=user_id)
-        my_id = None
-        if not tenant_uid:
+        acct_int: Optional[int] = int(account_id) if (account_id is not None and str(account_id).isdigit()) else None
+        if acct_int is None and not tenant_uid:
             try:
                 from app.telegram_client import TelegramClientManager
                 me = TelegramClientManager.get_cached_me() or {}
-                my_id = me.get("id")
+                acct_int = int(me["id"]) if me.get("id") else None
             except Exception:
                 pass
+        acct_str = str(acct_int) if acct_int else "default"
 
-        canonical_id, aliases = canonicalize_chat_id(clean_chat_id, my_id)
-        all_keys = list(set([canonical_id, str(clean_chat_id)] + aliases))
+        resolved = peer_resolver.resolve_storage_key_sync(
+            clean_chat_id,
+            tenant_id=tenant_uid or "default",
+            account_id=acct_int,
+            reject_ambiguous=False,
+        )
+        canonical_id = resolved.canonical_peer_id
+        all_keys = list(dict.fromkeys([canonical_id, str(clean_chat_id), *resolved.aliases]))
         scoped_keys = [self._scope_storage_key(ak, tenant_uid) for ak in all_keys]
 
-        # 1. Clear from in-memory cache (strictly scoped to this tenant)
         for k in list(self._videos_cache.keys()):
             if tenant_uid:
                 matches = any(k.startswith(f"{sk}_") for sk in scoped_keys)
@@ -484,34 +538,51 @@ class CinemaCatalog:
             if matches:
                 cached_data = self._videos_cache[k].get("data", {})
                 vids = cached_data.get("videos", [])
-                new_vids = [v for v in vids if v.get("message_id") != message_id]
+                new_vids = [v for v in vids if v.get("message_id") not in id_set]
                 if len(new_vids) != len(vids):
                     cached_data["videos"] = new_vids
                     cached_data["count"] = len(new_vids)
                     self._videos_cache[k]["data"] = cached_data
 
-        # 2. Prune from SQLite database cache across all aliases
         try:
-            for cid_candidate, scoped_cid in zip(all_keys, scoped_keys):
-                db_cached = await get_cinema_cached_videos_db(scoped_cid)
-                if db_cached and "videos" in db_cached:
-                    vids = db_cached["videos"]
-                    new_vids = [v for v in vids if v.get("message_id") != message_id]
-                    if len(new_vids) != len(vids):
-                        await save_cinema_cached_videos_db(scoped_cid, new_vids)
-                        logger.info(f"Purged deleted video message {message_id} from cinema cache for {scoped_cid}")
-                        try:
-                            from app.socket_handlers import emit_scoped_event
-                            await emit_scoped_event("cinema:videos_updated", {
-                                "chat_id": cid_candidate,
+            db_cached = await get_cinema_cached_videos_db(
+                canonical_id,
+                user_id=tenant_uid or "default",
+                account_id=acct_str,
+            )
+            if db_cached and "videos" in db_cached:
+                vids = db_cached["videos"]
+                new_vids = [v for v in vids if v.get("message_id") not in id_set]
+                if len(new_vids) != len(vids):
+                    await save_cinema_cached_videos_db(
+                        canonical_id,
+                        new_vids,
+                        user_id=tenant_uid or "default",
+                        account_id=acct_str,
+                    )
+                    logger.info(f"Purged deleted video(s) {sorted(id_set)} from canonical cinema cache {canonical_id}")
+                    try:
+                        from app.socket_handlers import emit_scoped_event
+                        await emit_scoped_event(
+                            "cinema:videos_updated",
+                            {
+                                "version": 2,
+                                "action": "deleted",
+                                "deleted_ids": sorted(id_set),
+                                "chat_id": canonical_id,
+                                "canonical_peer_id": canonical_id,
                                 "canonical_chat_id": canonical_id,
+                                "account_id": acct_str,
+                                "tenant_id": tenant_uid or "default",
                                 "chat_ids": all_keys,
                                 "count": len(new_vids),
                                 "videos": new_vids,
-                                "updated_at": time.time()
-                            }, user_id=tenant_uid)
-                        except Exception:
-                            pass
+                                "updated_at": time.time(),
+                            },
+                            user_id=tenant_uid,
+                        )
+                    except Exception:
+                        pass
         except Exception as e:
             logger.debug(f"Failed to prune deleted video from database cache: {e}")
 
@@ -534,8 +605,7 @@ class CinemaCatalog:
             except Exception as bg_err:
                 logger.debug(f"Background cinema cache refresh notice for {chat_id}: {bg_err}")
 
-        task = asyncio.create_task(_refresh_safe())
-        task.add_done_callback(lambda t: t.exception() if not t.cancelled() else None)
+        spawn_background_task(_refresh_safe(), name=f"cinema_swr_{chat_id}", task_logger=logger)
 
     async def get_videos(
         self,
@@ -548,64 +618,75 @@ class CinemaCatalog:
     ) -> Dict[str, Any]:
         """
         Retrieves video archives from a channel or Saved Messages.
-        Applies Stale-While-Revalidate pattern using in-memory and SQLite storage with alias normalization.
+        Applies Stale-While-Revalidate pattern using scoped canonical SQLite and memory caches.
         """
         tenant_uid = self._tenant_uid(client, user_id)
-        my_id = getattr(getattr(client, "session", None), "user_id", None)
-        canonical_id, aliases = canonicalize_chat_id(chat_id, my_id)
-        all_keys = list(set([canonical_id, str(chat_id)] + aliases))
+        acct_int = await resolve_authorized_account_id(client, allow_rpc=False)
+        acct_str = str(acct_int) if acct_int else "default"
+        if acct_int is None and str(chat_id).strip().lower() in ("me", "self", "saved", "saved_messages"):
+            return await self._fetch_and_cache(client, chat_id, limit, offset_id, user_id=tenant_uid)
+        try:
+            resolved = peer_resolver.resolve_storage_key_sync(
+                chat_id,
+                tenant_id=tenant_uid or "default",
+                account_id=acct_int,
+                reject_ambiguous=False,
+            )
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e))
+        canonical_id = resolved.canonical_peer_id
+        all_keys = list(dict.fromkeys([canonical_id, str(chat_id), *resolved.aliases]))
         now = time.time()
 
-        # 1. Fast Memory Cache (<0.1ms) across all aliases
+        canon_sk = self._scope_storage_key(canonical_id, tenant_uid)
         if not force_refresh:
-            for k in all_keys:
-                sk = self._scope_storage_key(k, tenant_uid)
-                cache_key = f"{sk}_{offset_id}"
-                if cache_key in self._videos_cache:
-                    cached_entry = self._videos_cache[cache_key]
+            for mem_key in (f"{canon_sk}_{acct_str}_{offset_id}", f"{canon_sk}_{offset_id}"):
+                if mem_key in self._videos_cache:
+                    cached_entry = self._videos_cache[mem_key]
                     if (now - cached_entry["timestamp"]) > 60:
                         self._schedule_background_refresh(client, chat_id, limit, offset_id, user_id=tenant_uid)
                     return cached_entry["data"]
 
-        # 2. SQLite Cache (<1ms) across all aliases
-        if not force_refresh:
-            for k in all_keys:
-                sk = self._scope_storage_key(k, tenant_uid)
-                try:
-                    db_cached = await get_cinema_cached_videos_db(sk)
-                    if db_cached and db_cached.get("count", 0) > 0:
-                        db_cached["chat_id"] = str(chat_id)
-                        for v in db_cached.get("videos", []):
-                            if "size" not in v and "file_size" in v:
-                                v["size"] = v["file_size"]
-                            if "file_size" not in v and "size" in v:
-                                v["file_size"] = v["size"]
-                            if "resolution" not in v and v.get("height"):
-                                v["resolution"] = f"{v['height']}p"
-                            parsed_s = subtitle_service.parse_media_title(v.get("filename", ""))
-                            v["is_series"] = bool(parsed_s.get("is_series", False))
-                            v["series_name"] = parsed_s.get("title") if v["is_series"] else None
-                            v["season"] = parsed_s.get("season")
-                            v["episode"] = parsed_s.get("episode")
+        if not force_refresh and offset_id == 0:
+            try:
+                db_cached = await get_cinema_cached_videos_db(
+                    canonical_id,
+                    user_id=tenant_uid or "default",
+                    account_id=acct_str,
+                )
+                if db_cached and db_cached.get("count", 0) > 0:
+                    db_cached["chat_id"] = canonical_id
+                    db_cached["canonical_peer_id"] = canonical_id
+                    db_cached["canonical_chat_id"] = canonical_id
+                    db_cached["account_id"] = acct_str
+                    for v in db_cached.get("videos", []):
+                        if "size" not in v and "file_size" in v:
+                            v["size"] = v["file_size"]
+                        if "file_size" not in v and "size" in v:
+                            v["file_size"] = v["size"]
+                        if "resolution" not in v and v.get("height"):
+                            v["resolution"] = f"{v['height']}p"
+                        parsed_s = subtitle_service.parse_media_title(v.get("filename", ""))
+                        v["is_series"] = bool(parsed_s.get("is_series", False))
+                        v["series_name"] = parsed_s.get("title") if v["is_series"] else None
+                        v["season"] = parsed_s.get("season")
+                        v["episode"] = parsed_s.get("episode")
 
-                        # Populate memory cache for all aliases
-                        entry = {
-                            "data": db_cached,
-                            "timestamp": db_cached.get("updated_at", now)
-                        }
-                        for ak in all_keys:
-                            sak = self._scope_storage_key(ak, tenant_uid)
-                            self._videos_cache[f"{sak}_{offset_id}"] = entry
-                        self._trim_caches()
+                    entry = {
+                        "data": db_cached,
+                        "timestamp": db_cached.get("updated_at", now),
+                    }
+                    self._videos_cache[f"{canon_sk}_{acct_str}_{offset_id}"] = entry
+                    self._videos_cache[f"{canon_sk}_{offset_id}"] = entry
+                    self._trim_caches()
 
-                        if (now - db_cached.get("updated_at", 0)) > 60:
-                            self._schedule_background_refresh(client, chat_id, limit, offset_id, user_id=tenant_uid)
-                        self._schedule_duration_hydration(client, chat_id, canonical_id, all_keys, db_cached.get("videos", []), user_id=tenant_uid)
-                        return db_cached
-                except Exception as e:
-                    logger.debug(f"SQLite cache lookup notice for {sk}: {e}")
+                    if (now - db_cached.get("updated_at", 0)) > 60:
+                        self._schedule_background_refresh(client, chat_id, limit, offset_id, user_id=tenant_uid)
+                    self._schedule_duration_hydration(client, canonical_id, canonical_id, all_keys, db_cached.get("videos", []), user_id=tenant_uid)
+                    return db_cached
+            except Exception as e:
+                logger.debug(f"SQLite cache lookup notice for {canonical_id}: {e}")
 
-        # 3. Fresh fetch
         return await self._fetch_and_cache(client, chat_id, limit, offset_id, user_id=tenant_uid)
 
     async def _fetch_and_cache(
@@ -616,16 +697,26 @@ class CinemaCatalog:
         offset_id: int = 0,
         user_id: Optional[str] = None,
     ) -> Dict[str, Any]:
-        """Executes full MTProto query and updates caches."""
+        """Executes full MTProto query and writes one canonical scoped catalog entry."""
         if not client or not client.is_connected() or not await client.is_user_authorized():
             raise HTTPException(status_code=401, detail="Telegram client not authorized.")
 
         tenant_uid = self._tenant_uid(client, user_id)
-        my_id = getattr(getattr(client, "session", None), "user_id", None)
-        canonical_id, aliases = canonicalize_chat_id(chat_id, my_id)
-        all_keys = list(set([canonical_id, str(chat_id)] + aliases))
+        acct_int = await resolve_authorized_account_id(client, allow_rpc=True)
+        if acct_int is None and str(chat_id).strip().lower() in ("me", "self", "saved", "saved_messages"):
+            try:
+                ent = await resolve_telegram_entity(client, chat_id)
+                if isinstance(ent, int) and ent > 0:
+                    acct_int = ent
+                elif isinstance(getattr(ent, "id", None), int):
+                    acct_int = int(ent.id)
+            except Exception:
+                pass
+        acct_str = str(acct_int) if acct_int else "default"
 
         videos: List[Dict[str, Any]] = []
+        canonical_id = str(chat_id).strip()
+        all_keys = [canonical_id]
         try:
             from telethon.tl.types import (
                 InputMessagesFilterVideo,
@@ -633,7 +724,22 @@ class CinemaCatalog:
             )
 
             fetch_limit = min(max(limit, 100), 500)
-            target_peer = await resolve_telegram_entity(client, chat_id)
+            resolved_peer = await peer_resolver.resolve_peer(
+                client,
+                chat_id,
+                tenant_id=tenant_uid or "default",
+                account_id=acct_int,
+                allow_legacy_alias=True,
+                reject_ambiguous=True,
+                resolve_entity=True,
+            )
+            canonical_id = resolved_peer.canonical_peer_id
+            all_keys = list(dict.fromkeys([canonical_id, str(chat_id), *resolved_peer.aliases]))
+            target_peer = (
+                resolved_peer.entity
+                if resolved_peer.entity is not None
+                else (resolved_peer.input_entity or resolved_peer.marked_id or chat_id)
+            )
 
             recent_task = client.get_messages(target_peer, limit=fetch_limit, offset_id=offset_id)
             v_task = client.get_messages(target_peer, limit=fetch_limit, offset_id=offset_id, filter=InputMessagesFilterVideo)
@@ -657,61 +763,66 @@ class CinemaCatalog:
 
             combined_msgs.sort(key=lambda m: m.id, reverse=True)
 
-            client_id = my_id or id(client)
+            client_id = acct_int or id(client)
             for msg in combined_msgs:
-                parsed = self.parse_video_message(msg, chat_id)
+                parsed = self.parse_video_message(msg, canonical_id)
                 if parsed:
-                    self._message_cache[(tenant_uid or "default", client_id, chat_id, msg.id)] = (msg, time.time())
+                    self._message_cache[(tenant_uid or "default", client_id, canonical_id, msg.id)] = (msg, time.time())
                     if tenant_uid is None:
-                        sniffer_service._message_cache[(chat_id, msg.id)] = msg
-                        self._message_cache[(chat_id, msg.id)] = (msg, time.time())
+                        sniffer_service._message_cache[(canonical_id, msg.id)] = msg
+                        self._message_cache[(canonical_id, msg.id)] = (msg, time.time())
                     videos.append(parsed)
             self._trim_caches()
 
             thumb_prefix = f"u_{sanitize_safe_id(tenant_uid)}_" if tenant_uid else ""
 
+            def _write_thumb_sync(path: str, payload_bytes: bytes) -> None:
+                with open(path, "wb") as f:
+                    f.write(payload_bytes)
+
             async def _prefetch(cid, msgs):
+                sem = asyncio.Semaphore(4)
                 try:
                     safe_cid = sanitize_safe_id(cid)
                     for m in msgs[:30]:
                         cf = os.path.join(_THUMB_CACHE_DIR, f"{thumb_prefix}{safe_cid}_{m.id}.jpg")
                         if not os.path.exists(cf) or os.path.getsize(cf) < 1500:
-                            try:
-                                doc = getattr(m.media, "document", None) or (m.media if hasattr(m.media, "thumbs") else None)
-                                thumbs = getattr(doc, "thumbs", None) or getattr(m.media, "thumbs", None) or getattr(m.media, "sizes", None) or []
-                                from telethon.tl.types import PhotoSize, PhotoSizeProgressive
-                                photo_sizes = [t for t in thumbs if isinstance(t, (PhotoSize, PhotoSizeProgressive))]
-                                best = max(photo_sizes, key=lambda t: getattr(t, "size", 0) or max(getattr(t, "sizes", [0]))) if photo_sizes else None
-                                target = best if best is not None else -1
-                                tb = await asyncio.wait_for(client.download_media(m.media, thumb=target, file=bytes), timeout=4.0)
-                                if tb and len(tb) >= 1500:
-                                    with open(cf, "wb") as f:
-                                        f.write(tb)
-                            except Exception:
-                                pass
+                            async with sem:
+                                try:
+                                    doc = getattr(m.media, "document", None) or (m.media if hasattr(m.media, "thumbs") else None)
+                                    thumbs = getattr(doc, "thumbs", None) or getattr(m.media, "thumbs", None) or getattr(m.media, "sizes", None) or []
+                                    from telethon.tl.types import PhotoSize, PhotoSizeProgressive
+                                    photo_sizes = [t for t in thumbs if isinstance(t, (PhotoSize, PhotoSizeProgressive))]
+                                    best = max(photo_sizes, key=lambda t: getattr(t, "size", 0) or max(getattr(t, "sizes", [0]))) if photo_sizes else None
+                                    target = best if best is not None else -1
+                                    tb = await asyncio.wait_for(client.download_media(m.media, thumb=target, file=bytes), timeout=4.0)
+                                    if tb and len(tb) >= 1500:
+                                        await asyncio.to_thread(_write_thumb_sync, cf, tb)
+                                except Exception:
+                                    pass
                 except Exception:
                     pass
 
-            asyncio.create_task(_prefetch(canonical_id, combined_msgs))
+            spawn_background_task(_prefetch(canonical_id, combined_msgs), name=f"cinema_thumbs_{canonical_id}", task_logger=logger)
 
-            # Merge with existing SQLite cache while pruning messages deleted in Telegram
             new_videos_map = {
                 int(v["message_id"]): v
                 for v in videos
                 if "message_id" in v
             }
             existing_videos_map = {}
-            for k in all_keys:
-                try:
-                    db_cached = await get_cinema_cached_videos_db(self._scope_storage_key(k, tenant_uid))
-                    if db_cached and "videos" in db_cached:
-                        for v in db_cached["videos"]:
-                            if "message_id" in v:
-                                existing_videos_map[v["message_id"]] = v
-                        if existing_videos_map:
-                            break
-                except Exception as e:
-                    logger.debug(f"Could not load existing db videos to merge: {e}")
+            try:
+                db_cached = await get_cinema_cached_videos_db(
+                    canonical_id,
+                    user_id=tenant_uid or "default",
+                    account_id=acct_str,
+                )
+                if db_cached and "videos" in db_cached:
+                    for v in db_cached["videos"]:
+                        if "message_id" in v:
+                            existing_videos_map[v["message_id"]] = v
+            except Exception as e:
+                logger.debug(f"Could not load existing db videos to merge: {e}")
 
             for mid, new_v in new_videos_map.items():
                 prev_v = existing_videos_map.get(mid)
@@ -724,7 +835,7 @@ class CinemaCatalog:
                         new_v["height"] = int(prev_v["height"])
                         new_v["resolution"] = prev_v.get("resolution") or f"{new_v['height']}p"
 
-            scanned_raw_ids = set(m.id for m in recent_msgs if hasattr(m, 'id'))
+            scanned_raw_ids = set(m.id for m in recent_msgs if hasattr(m, "id"))
             pruned_existing = {}
             for mid, v in existing_videos_map.items():
                 if scanned_raw_ids and mid in scanned_raw_ids and mid not in new_videos_map:
@@ -748,35 +859,48 @@ class CinemaCatalog:
             raise HTTPException(status_code=500, detail=f"Failed to query videos: {str(e)}")
 
         res = {
-            "chat_id": str(chat_id),
+            "version": 2,
+            "action": "sync_refresh",
+            "chat_id": canonical_id,
+            "canonical_peer_id": canonical_id,
             "canonical_chat_id": canonical_id,
+            "account_id": acct_str,
+            "tenant_id": tenant_uid or "default",
             "chat_ids": all_keys,
             "count": len(videos),
             "videos": videos,
-            "updated_at": time.time()
+            "updated_at": time.time(),
         }
 
-        # Update cache for canonical ID and all aliases
-        for k in all_keys:
-            sk = self._scope_storage_key(k, tenant_uid)
-            cache_key = f"{sk}_{offset_id}"
-            self._videos_cache[cache_key] = {
-                "data": res,
-                "timestamp": time.time()
-            }
-            from app.task_utils import spawn_background_task
-            spawn_background_task(save_cinema_cached_videos_db(sk, videos), name=f"save_cinema_{sk}", task_logger=logger)
+        canon_sk = self._scope_storage_key(canonical_id, tenant_uid)
+        mem_entry = {"data": res, "timestamp": time.time()}
+        self._videos_cache[f"{canon_sk}_{acct_str}_{offset_id}"] = mem_entry
+        self._videos_cache[f"{canon_sk}_{offset_id}"] = mem_entry
         self._trim_caches()
 
-        # Socket.IO sync notification
+        if offset_id == 0:
+            spawn_background_task(
+                save_cinema_cached_videos_db(
+                    canonical_id,
+                    videos,
+                    user_id=tenant_uid or "default",
+                    account_id=acct_str,
+                ),
+                name=f"save_cinema_{canon_sk}",
+                task_logger=logger,
+            )
+
         try:
             from app.socket_handlers import emit_scoped_event
-            from app.task_utils import spawn_background_task
-            spawn_background_task(emit_scoped_event("cinema:videos_updated", res, user_id=tenant_uid), name="emit_cinema_updated", task_logger=logger)
+            spawn_background_task(
+                emit_scoped_event("cinema:videos_updated", res, user_id=tenant_uid),
+                name="emit_cinema_updated",
+                task_logger=logger,
+            )
         except Exception:
             pass
 
-        self._schedule_duration_hydration(client, chat_id, canonical_id, all_keys, videos, user_id=tenant_uid)
+        self._schedule_duration_hydration(client, canonical_id, canonical_id, all_keys, videos, user_id=tenant_uid)
         return res
 
     async def update_video_duration(
@@ -788,14 +912,31 @@ class CinemaCatalog:
         height: int = 0,
         emit: bool = True,
         user_id: Optional[str] = None,
+        account_id: Optional[Union[int, str]] = None,
     ) -> bool:
-        """Persist a newly discovered video duration into RAM cache and SQLite catalog."""
+        """Persist a newly discovered video duration into canonical RAM cache and SQLite catalog."""
         if duration <= 0:
             return False
 
         tenant_uid = self._tenant_uid(user_id=user_id)
-        canonical_id, aliases = canonicalize_chat_id(chat_id, None)
-        all_keys = list(set([canonical_id, str(chat_id)] + aliases))
+        acct_int: Optional[int] = int(account_id) if (account_id is not None and str(account_id).isdigit()) else None
+        if acct_int is None and not tenant_uid:
+            try:
+                from app.telegram_client import TelegramClientManager
+                me = TelegramClientManager.get_cached_me() or {}
+                acct_int = int(me["id"]) if me.get("id") else None
+            except Exception:
+                pass
+        acct_str = str(acct_int) if acct_int else "default"
+
+        resolved = peer_resolver.resolve_storage_key_sync(
+            chat_id,
+            tenant_id=tenant_uid or "default",
+            account_id=acct_int,
+            reject_ambiguous=False,
+        )
+        canonical_id = resolved.canonical_peer_id
+        all_keys = list(dict.fromkeys([canonical_id, str(chat_id), *resolved.aliases]))
         scoped_keys = [self._scope_storage_key(ak, tenant_uid) for ak in all_keys]
         updated_payload: Optional[Dict[str, Any]] = None
 
@@ -822,11 +963,13 @@ class CinemaCatalog:
                     updated_payload = data
                     break
 
-        for sk in scoped_keys:
-            try:
-                db_cached = await get_cinema_cached_videos_db(sk)
-                if not db_cached or not db_cached.get("videos"):
-                    continue
+        try:
+            db_cached = await get_cinema_cached_videos_db(
+                canonical_id,
+                user_id=tenant_uid or "default",
+                account_id=acct_str,
+            )
+            if db_cached and db_cached.get("videos"):
                 vids = db_cached["videos"]
                 changed = False
                 for v in vids:
@@ -839,18 +982,28 @@ class CinemaCatalog:
                             v["resolution"] = v.get("resolution") or f"{int(height)}p"
                         changed = True
                 if changed:
-                    await save_cinema_cached_videos_db(sk, vids)
+                    await save_cinema_cached_videos_db(
+                        canonical_id,
+                        vids,
+                        user_id=tenant_uid or "default",
+                        account_id=acct_str,
+                    )
                     if updated_payload is None:
                         updated_payload = {
-                            "chat_id": str(chat_id),
+                            "version": 2,
+                            "action": "duration_hydrated",
+                            "chat_id": canonical_id,
+                            "canonical_peer_id": canonical_id,
                             "canonical_chat_id": canonical_id,
+                            "account_id": acct_str,
+                            "tenant_id": tenant_uid or "default",
                             "chat_ids": all_keys,
                             "count": len(vids),
                             "videos": vids,
                             "updated_at": time.time(),
                         }
-            except Exception as e:
-                logger.debug(f"Failed saving updated duration for {sk}/{message_id}: {e}")
+        except Exception as e:
+            logger.debug(f"Failed saving updated duration for {canonical_id}/{message_id}: {e}")
 
         if emit and updated_payload is not None:
             try:

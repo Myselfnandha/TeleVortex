@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import type { ChatItem, CinemaVideo } from '@/types';
 import { api } from '@/services/api';
-import { socketService } from '@/services/socket';
+import { chatSyncStore, useSyncedDialogs } from '@/services/chatSyncStore';
 import { useMediaQuery } from '@/lib/useMediaQuery';
 import { readStorage, writeStorage } from '@/lib/clipboard';
 import { DockedTelegramChat } from '@/components/DockedTelegramChat';
@@ -60,7 +60,22 @@ export const DockedChannelPicker: React.FC<DockedChannelPickerProps> = ({
   onPlayVideo,
   onPlayVlc,
 }) => {
-  const [chats, setChats] = useState<ChatItem[]>([]);
+  const { dialogs: syncedDialogs } = useSyncedDialogs();
+  const [localChatsFallback, setLocalChatsFallback] = useState<ChatItem[]>([]);
+  const chats = syncedDialogs.length > 0 ? syncedDialogs : localChatsFallback;
+  const setChats = useCallback(
+    (updater: ChatItem[] | ((prev: ChatItem[]) => ChatItem[])) => {
+      if (typeof updater === 'function') {
+        const next = updater(chatSyncStore.getDialogs());
+        chatSyncStore.setDialogs(next);
+        setLocalChatsFallback(next);
+      } else {
+        chatSyncStore.setDialogs(updater);
+        setLocalChatsFallback(updater);
+      }
+    },
+    []
+  );
   const [loading, setLoading] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [search, setSearch] = useState('');
@@ -157,28 +172,33 @@ export const DockedChannelPicker: React.FC<DockedChannelPickerProps> = ({
     };
   }, [isMobileOverlay, onClose]);
 
-  const loadChats = async (forceRefresh = false) => {
+  const loadChats = useCallback(async (forceRefresh = false) => {
     setLoading(true);
     setLoadError(null);
     try {
       const data = await api.getChats(forceRefresh);
-      setChats(data);
+      chatSyncStore.setDialogs(data);
+      setLocalChatsFallback(data);
     } catch (e: any) {
       setLoadError(e?.message || 'Failed to load chats.');
     } finally {
       setLoading(false);
     }
-  };
+  }, []);
 
   useEffect(() => {
     let active = true;
+    chatSyncStore.ensureStarted();
     void (async () => {
       if (!active) return;
       setLoading(true);
       setLoadError(null);
       try {
         const data = await api.getChats(false);
-        if (active) setChats(data);
+        if (active) {
+          chatSyncStore.setDialogs(data);
+          setLocalChatsFallback(data);
+        }
       } catch (e: any) {
         if (active) setLoadError(e?.message || 'Failed to load chats.');
       } finally {
@@ -186,17 +206,8 @@ export const DockedChannelPicker: React.FC<DockedChannelPickerProps> = ({
       }
     })();
 
-    const unsubDialogs = socketService.onDialogUpdate((data) => {
-      if (data && Array.isArray(data.dialogs) && data.dialogs.length > 0) {
-        setChats(data.dialogs);
-      } else {
-        void loadChats(true);
-      }
-    });
-
     return () => {
       active = false;
-      unsubDialogs();
     };
   }, []);
 
@@ -325,12 +336,10 @@ export const DockedChannelPicker: React.FC<DockedChannelPickerProps> = ({
     } finally {
       setResolvingTarget(false);
     }
-  }, [onSelect]);
+  }, [onSelect, setChats]);
 
   const handleChatRead = useCallback((chatId: string | number) => {
-    setChats((prev) =>
-      prev.map((c) => (String(c.id) === String(chatId) ? { ...c, unread_count: 0 } : c))
-    );
+    chatSyncStore.markDialogUnreadZero(chatId);
     setActiveConversation((cur) =>
       cur && String(cur.id) === String(chatId) && cur.unread_count
         ? { ...cur, unread_count: 0 }

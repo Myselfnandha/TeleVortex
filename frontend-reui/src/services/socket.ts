@@ -23,6 +23,13 @@ class SocketService {
   private snifferFeedListeners = new Set<Listener<SnifferFeedItem>>();
   private cinemaUpdateListeners = new Set<Listener<any>>();
   private dialogUpdateListeners = new Set<Listener<any>>();
+  private dialogDeltaListeners = new Set<Listener<any>>();
+  private chatMessageNewListeners = new Set<Listener<any>>();
+  private chatMessageEditedListeners = new Set<Listener<any>>();
+  private chatMessageDeletedListeners = new Set<Listener<any>>();
+  private chatReadUpdatedListeners = new Set<Listener<any>>();
+  private syncRecoveryListeners = new Set<Listener<any>>();
+  private syncReconcileRequiredListeners = new Set<Listener<any>>();
   private continueWatchingListeners = new Set<Listener<any>>();
   private floodWaitListeners = new Set<Listener<{ active: boolean; seconds: number; message?: string }>>();
   private networkStatusListeners = new Set<Listener<{ online: boolean; reason?: string; ip?: string }>>();
@@ -30,6 +37,9 @@ class SocketService {
   private seriesStateListeners = new Set<Listener<any>>();
 
   public isConnected = false;
+  public lastAppliedSeq = 0;
+  public activeAccountId: string = 'default';
+  private hasConnectedOnce = false;
 
   init(explicitToken?: string) {
     if (!this.unsubTokenChange) {
@@ -72,9 +82,17 @@ class SocketService {
     });
 
     this.socket.on('connect', () => {
+      const isReconnect = this.hasConnectedOnce;
+      this.hasConnectedOnce = true;
       this.isConnected = true;
       this.connectionListeners.forEach((fn) => fn(true));
       this.socket?.emit('queue_get');
+      if (isReconnect && this.lastAppliedSeq > 0) {
+        this.socket?.emit('sync_resume', {
+          since_seq: this.lastAppliedSeq,
+          account_id: this.activeAccountId,
+        });
+      }
     });
 
     this.socket.on('disconnect', () => {
@@ -112,6 +130,66 @@ class SocketService {
 
     this.socket.on('chats:dialog_updated', (data: any) => {
       this.dialogUpdateListeners.forEach((fn) => fn(data));
+    });
+
+    const trackSeq = (data: any) => {
+      if (data && typeof data.seq === 'number' && data.seq > this.lastAppliedSeq) {
+        this.lastAppliedSeq = data.seq;
+      }
+      if (data && data.account_id) {
+        this.activeAccountId = String(data.account_id);
+      }
+    };
+
+    const dispatchSyncEvent = (name: string, data: any) => {
+      trackSeq(data);
+      if (name === 'chat:message_new') {
+        this.chatMessageNewListeners.forEach((fn) => fn(data));
+      } else if (name === 'chat:message_edited') {
+        this.chatMessageEditedListeners.forEach((fn) => fn(data));
+      } else if (name === 'chat:message_deleted') {
+        this.chatMessageDeletedListeners.forEach((fn) => fn(data));
+      } else if (name === 'chat:read_updated') {
+        this.chatReadUpdatedListeners.forEach((fn) => fn(data));
+      } else if (name === 'chats:dialog_delta') {
+        this.dialogDeltaListeners.forEach((fn) => fn(data));
+      } else if (name === 'cinema:videos_updated') {
+        this.cinemaUpdateListeners.forEach((fn) => fn(data));
+      }
+    };
+
+    this.socket.on('chat:message_new', (data: any) => dispatchSyncEvent('chat:message_new', data));
+    this.socket.on('chat:message_edited', (data: any) => dispatchSyncEvent('chat:message_edited', data));
+    this.socket.on('chat:message_deleted', (data: any) => dispatchSyncEvent('chat:message_deleted', data));
+    this.socket.on('chat:read_updated', (data: any) => dispatchSyncEvent('chat:read_updated', data));
+    this.socket.on('chats:dialog_delta', (data: any) => dispatchSyncEvent('chats:dialog_delta', data));
+
+    this.socket.on('sync:recovery_completed', (data: any) => {
+      if (data?.account_id) this.activeAccountId = String(data.account_id);
+      this.syncRecoveryListeners.forEach((fn) => fn(data));
+    });
+
+    this.socket.on('sync:replay_batch', (batch: any) => {
+      if (batch?.account_id) this.activeAccountId = String(batch.account_id);
+      if (batch?.reconcile_required) {
+        this.syncReconcileRequiredListeners.forEach((fn) => fn(batch));
+        return;
+      }
+      const events = Array.isArray(batch?.events) ? batch.events : [];
+      for (const ev of events) {
+        if (ev?.event_name) {
+          dispatchSyncEvent(String(ev.event_name), ev);
+        }
+      }
+      if (typeof batch?.latest_seq === 'number' && batch.latest_seq > this.lastAppliedSeq) {
+        this.lastAppliedSeq = batch.latest_seq;
+      }
+      if (batch?.has_more) {
+        this.socket?.emit('sync_resume', {
+          since_seq: this.lastAppliedSeq,
+          account_id: this.activeAccountId,
+        });
+      }
     });
 
     this.socket.on('media:continue_watching_updated', (data: any) => {
@@ -177,6 +255,49 @@ class SocketService {
   onDialogUpdate(fn: Listener<any>): () => void {
     this.dialogUpdateListeners.add(fn);
     return () => this.dialogUpdateListeners.delete(fn);
+  }
+
+  onDialogDelta(fn: Listener<any>): () => void {
+    this.dialogDeltaListeners.add(fn);
+    return () => this.dialogDeltaListeners.delete(fn);
+  }
+
+  onChatMessageNew(fn: Listener<any>): () => void {
+    this.chatMessageNewListeners.add(fn);
+    return () => this.chatMessageNewListeners.delete(fn);
+  }
+
+  onChatMessageEdited(fn: Listener<any>): () => void {
+    this.chatMessageEditedListeners.add(fn);
+    return () => this.chatMessageEditedListeners.delete(fn);
+  }
+
+  onChatMessageDeleted(fn: Listener<any>): () => void {
+    this.chatMessageDeletedListeners.add(fn);
+    return () => this.chatMessageDeletedListeners.delete(fn);
+  }
+
+  onChatReadUpdated(fn: Listener<any>): () => void {
+    this.chatReadUpdatedListeners.add(fn);
+    return () => this.chatReadUpdatedListeners.delete(fn);
+  }
+
+  onSyncRecovery(fn: Listener<any>): () => void {
+    this.syncRecoveryListeners.add(fn);
+    return () => this.syncRecoveryListeners.delete(fn);
+  }
+
+  onSyncReconcileRequired(fn: Listener<any>): () => void {
+    this.syncReconcileRequiredListeners.add(fn);
+    return () => this.syncReconcileRequiredListeners.delete(fn);
+  }
+
+  emitSyncResume(sinceSeq?: number) {
+    if (!this.socket || !this.isConnected) return;
+    this.socket.emit('sync_resume', {
+      since_seq: sinceSeq ?? this.lastAppliedSeq,
+      account_id: this.activeAccountId,
+    });
   }
 
   onContinueWatchingUpdate(fn: Listener<any>): () => void {

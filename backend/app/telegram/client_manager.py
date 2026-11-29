@@ -76,6 +76,11 @@ class MultiTenantTelegramManager:
         async with self._lock:
             for account_id, managed in list(self._active_clients.items()):
                 try:
+                    from app.services.telegram_sync import telegram_sync_service
+                    await telegram_sync_service.detach_client(managed.client, clear_scope_state=False)
+                except Exception:
+                    pass
+                try:
                     if managed.client.is_connected():
                         await managed.client.disconnect()
                 except Exception as e:
@@ -106,6 +111,11 @@ class MultiTenantTelegramManager:
                         f"Disconnecting idle Telegram client {account_id} "
                         f"(idle for {int(now - managed.last_accessed_at)}s)"
                     )
+                    try:
+                        from app.services.telegram_sync import telegram_sync_service
+                        await telegram_sync_service.detach_client(managed.client, clear_scope_state=False)
+                    except Exception:
+                        pass
                     try:
                         if managed.client.is_connected():
                             await managed.client.disconnect()
@@ -211,17 +221,36 @@ class MultiTenantTelegramManager:
                 async with self._lock:
                     self._active_clients.pop(account.id, None)
 
+            is_primary_role = (account.role == "primary")
             client = TelegramClient(
                 StringSession(session_str),
                 API_ID,
                 API_HASH,
                 device_model="TG Power Suite v3",
                 system_version="Linux Multi-Tenant",
-                app_version="3.0.0"
+                app_version="3.0.0",
+                receive_updates=is_primary_role,
+                catch_up=is_primary_role,
             )
             setattr(client, "_tenant_user_id", str(principal.user_id))
             setattr(client, "_tenant_account_id", str(account.id))
             setattr(client, "_turbo_slot", acc_idx + 1)
+            setattr(client, "_turbo_role", str(account.role or "primary"))
+            setattr(client, "_download_only", not is_primary_role)
+            if getattr(account, "telegram_user_id", None):
+                setattr(client, "_cached_self_user_id", int(account.telegram_user_id))
+
+            if is_primary_role:
+                try:
+                    from app.services.telegram_sync import telegram_sync_service
+                    telegram_sync_service.attach_to_client(
+                        client,
+                        tenant_id=str(principal.user_id),
+                        account_id=getattr(account, "telegram_user_id", None),
+                        trigger_catch_up=False,
+                    )
+                except Exception as sy_err:
+                    logger.debug(f"Pre-connect TelegramSync attach notice: {sy_err}")
 
             try:
                 await client.connect()
@@ -229,6 +258,12 @@ class MultiTenantTelegramManager:
                 if not is_auth:
                     raise RelinkRequiredError("Telegram user authorization check failed.")
             except (AuthKeyUnregisteredError, SessionRevokedError, UserDeactivatedError, RelinkRequiredError) as e:
+                if is_primary_role:
+                    try:
+                        from app.services.telegram_sync import telegram_sync_service
+                        await telegram_sync_service.detach_client(client, clear_scope_state=False)
+                    except Exception:
+                        pass
                 # Mark account as relink_required in a short-lived DB transaction
                 logger.warning(f"Telegram authorization revoked for account {account.id}: {e}")
                 async with session_maker() as err_db:
@@ -261,6 +296,16 @@ class MultiTenantTelegramManager:
                 self._active_clients[account.id] = managed
 
             if account.role == "primary":
+                try:
+                    from app.services.telegram_sync import telegram_sync_service
+                    telegram_sync_service.attach_to_client(
+                        client,
+                        tenant_id=str(principal.user_id),
+                        account_id=getattr(account, "telegram_user_id", None),
+                        trigger_catch_up=True,
+                    )
+                except Exception as sy_err:
+                    logger.debug(f"Post-auth TelegramSync attach notice: {sy_err}")
                 try:
                     from app.services.series_tracker import series_tracker
                     series_tracker.attach_to_client(client, user_id=str(principal.user_id))
@@ -314,11 +359,17 @@ class MultiTenantTelegramManager:
         remote_revoked = False
         active_client = None
 
-        # Disconnect active client if present and unregister from Rust core
+        # Disconnect active client if present and unregister from Sync & Rust core
         async with self._lock:
             if account_id in self._active_clients:
                 managed = self._active_clients.pop(account_id)
                 active_client = managed.client
+        if active_client is not None:
+            try:
+                from app.services.telegram_sync import telegram_sync_service
+                await telegram_sync_service.detach_client(active_client, clear_scope_state=True)
+            except Exception:
+                pass
         try:
             from app.config import RUST_MULTI_TENANT_ENABLED
             if RUST_MULTI_TENANT_ENABLED:
@@ -406,6 +457,24 @@ class MultiTenantTelegramManager:
             audit_repo = AuditRepository(db_session)
             success = await tg_repo.set_primary(account_id, principal.user_id)
             if success:
+                # Detach cached primary/swapped clients for this tenant so next get_client rebinds Sync cleanly
+                detached_clients = []
+                async with self._lock:
+                    for aid, managed in list(self._active_clients.items()):
+                        if str(managed.owner_user_id) == str(principal.user_id):
+                            detached_clients.append(managed.client)
+                            self._active_clients.pop(aid, None)
+                for dc in detached_clients:
+                    try:
+                        from app.services.telegram_sync import telegram_sync_service
+                        await telegram_sync_service.detach_client(dc, clear_scope_state=False)
+                    except Exception:
+                        pass
+                    try:
+                        if dc.is_connected():
+                            await dc.disconnect()
+                    except Exception:
+                        pass
                 await audit_repo.log_event(
                     event_type="telegram.primary_swapped",
                     user_id=principal.user_id,

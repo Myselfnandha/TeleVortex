@@ -236,6 +236,17 @@ class NetworkMonitor:
             except Exception:
                 pass
 
+            try:
+                from app.services.telegram_sync import telegram_sync_service
+                from app.task_utils import spawn_background_task
+                spawn_background_task(
+                    telegram_sync_service.on_network_restored(),
+                    name="netmon_sync_recover",
+                    task_logger=logger,
+                )
+            except Exception as sye:
+                logger.debug(f"NetworkMonitor: Sync catch-up recovery notice: {sye}")
+
             for fn in self._listeners:
                 try:
                     res = fn(True, payload)

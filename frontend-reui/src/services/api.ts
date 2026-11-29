@@ -7,6 +7,7 @@ import type {
   QrStatusResponse,
   ChatItem,
   ChatMessagesResponse,
+  ChatReconcileResponse,
   CinemaVideo,
   ContinueWatchingItem,
   SnifferFeedItem,
@@ -372,7 +373,14 @@ class ApiService {
     limit = 35,
     offsetId = 0,
     search?: string,
-    mediaFilter?: string
+    mediaFilter?: string,
+    syncOptions?: {
+      minId?: number;
+      maxId?: number;
+      direction?: 'backward' | 'forward';
+      fetchAll?: boolean;
+      reconcileRecent?: number;
+    }
   ): Promise<ChatMessagesResponse> {
     const params = new URLSearchParams({
       limit: String(limit),
@@ -380,19 +388,68 @@ class ApiService {
     });
     if (search && search.trim()) params.set('search', search.trim());
     if (mediaFilter && mediaFilter.trim()) params.set('media_filter', mediaFilter.trim());
+    if (syncOptions?.minId && syncOptions.minId > 0) params.set('min_id', String(syncOptions.minId));
+    if (syncOptions?.maxId && syncOptions.maxId > 0) params.set('max_id', String(syncOptions.maxId));
+    if (syncOptions?.direction) params.set('direction', syncOptions.direction);
+    if (syncOptions?.fetchAll) params.set('fetch_all', 'true');
+    if (syncOptions?.reconcileRecent && syncOptions.reconcileRecent > 0) {
+      params.set('reconcile_recent', String(syncOptions.reconcileRecent));
+    }
     return this.request<ChatMessagesResponse>(
       `/api/chats/${encodeURIComponent(chatId)}/messages?${params.toString()}`
+    );
+  }
+
+  async reconcileChat(
+    chatId: string | number,
+    payload: {
+      min_id?: number;
+      max_id?: number;
+      known_ids?: number[];
+      window_size?: number;
+      limit?: number;
+      fetch_all?: boolean;
+    }
+  ): Promise<ChatReconcileResponse> {
+    return this.request<ChatReconcileResponse>(
+      `/api/chats/${encodeURIComponent(chatId)}/reconcile`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      }
+    );
+  }
+
+  async getSyncReplay(sinceSeq: number, accountId = 'default'): Promise<{
+    version: number;
+    reconcile_required: boolean;
+    reason?: string;
+    latest_seq: number;
+    has_more?: boolean;
+    events: any[];
+  }> {
+    return this.request(
+      `/api/sync/replay?since_seq=${encodeURIComponent(String(sinceSeq))}&account_id=${encodeURIComponent(accountId)}`
     );
   }
 
   async sendChatMessage(
     chatId: string | number,
     text: string,
-    options?: { replyToMsgId?: number; silent?: boolean }
-  ): Promise<{ success: boolean; message_id?: number }> {
+    options?: { replyToMsgId?: number; silent?: boolean; clientNonce?: string }
+  ): Promise<{
+    success: boolean;
+    message_id?: number;
+    canonical_peer_id?: string;
+    account_id?: string;
+    client_nonce?: string;
+    message?: import('@/types').ChatMessage | null;
+  }> {
     const body: Record<string, any> = { text };
     if (options?.replyToMsgId) body.reply_to_msg_id = options.replyToMsgId;
     if (options?.silent) body.silent = true;
+    if (options?.clientNonce) body.client_nonce = options.clientNonce;
     return this.request(`/api/chats/${encodeURIComponent(chatId)}/send`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },

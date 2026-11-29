@@ -11,6 +11,10 @@ export interface ChatItem {
   has_avatar?: boolean;
   last_message_date?: number | null;
   is_contact?: boolean;
+  canonical_peer_id?: string | null;
+  aliases?: string[] | null;
+  account_id?: number | null;
+  last_message?: string | null;
 }
 
 export interface ChatPollOption {
@@ -81,10 +85,36 @@ export interface ChatMessage {
   reply_preview?: ChatReplyPreview | null;
   forward_from?: string | null;
   edited?: boolean;
+  edit_date?: string | null;
   pinned?: boolean;
   grouped_id?: string | null;
   reactions?: ChatMessageReaction[];
   buttons?: ChatMessageButton[][];
+  client_nonce?: string;
+  delivery_state?: 'sending' | 'confirmed' | 'failed';
+}
+
+export interface ChatSyncMeta {
+  version: number;
+  highest_observed_id: number;
+  reconciled_boundary_id: number;
+  next_cursor: number;
+  has_more_forward: boolean;
+  unread_count: number;
+  read_inbox_max_id: number;
+  read_outbox_max_id: number;
+  revision: number;
+}
+
+export interface ChatReconcileResponse {
+  version: number;
+  chat_id: string;
+  canonical_peer_id: string;
+  account_id: string;
+  upserts: ChatMessage[];
+  deleted_ids: number[];
+  has_more_forward: boolean;
+  sync_meta: ChatSyncMeta;
 }
 
 export interface ChatInfo {
@@ -100,12 +130,19 @@ export interface ChatInfo {
   left?: boolean;
   photo_url?: string | null;
   pinned_message?: ChatMessage | null;
+  canonical_peer_id?: string | null;
 }
 
 export interface ChatMessagesResponse {
   chat_id: string;
+  canonical_peer_id?: string;
+  account_id?: string;
+  aliases?: string[];
+  direction?: 'forward' | 'backward';
   count: number;
   messages: ChatMessage[];
+  edited_updates?: ChatMessage[];
+  sync_meta?: ChatSyncMeta;
 }
 
 export interface AuthStatus {

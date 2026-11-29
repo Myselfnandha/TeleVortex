@@ -1,250 +1,947 @@
-# -*- coding: utf-8 -*-
-"""
-Telegram Real-Time Message Synchronization Service
-Provides robust Telegram peer/entity resolution, canonical chat ID aliasing,
-and live MTProto event listeners (NewMessage, MessageDeleted, MessageEdited)
-to keep Cinema catalog, dialog lists, and connected frontend clients synchronized in real time.
+"""Account-scoped real-time Telegram synchronization engine (Sync & Messaging v2).
+
+Features:
+- Account-scoped `AccountSyncSession` coordinator keyed by `(tenant_id, account_id)` supporting both
+  legacy single-user clients and multi-tenant clients simultaneously.
+- Registers Telethon update handlers BEFORE triggering single-flight `catch_up()` with bounded retries
+  and exponential backoff.
+- Never installs redundant update receivers on dedicated download/streaming-only clients
+  (`_download_only=True`, `_turbo_role='turbo'`, or `_is_secondary_client=True` unless explicitly opted in).
+- Handles `NewMessage`, `MessageEdited`, `MessageDeleted`, and `MessageRead`, deduplicating across
+  primary and secondary sessions on `(account_id, canonical_peer_id, msg_id, kind, fingerprint)`.
+- Persists bounded versioned v2 events in `sync_journal`, indexes message->peer mappings for
+  incomplete `UpdateDeleteMessages`, maintains accurate unread counts (never incrementing on edits,
+  duplicates, or outgoing messages), emits compact `chats:dialog_delta` instead of full dialog lists,
+  and isolates Cinema cache updates from chat delivery.
 """
 
-import os
-import time
+from __future__ import annotations
+
 import asyncio
+from collections import OrderedDict
+from dataclasses import dataclass, field
 import logging
-from typing import Dict, List, Any, Optional, Union, Tuple
-from telethon import events, utils
-from telethon.tl.types import (
-    PeerUser,
-    PeerChat,
-    PeerChannel,
-    InputPeerSelf,
-    InputPeerUser,
-    InputPeerChat,
-    InputPeerChannel,
-    Channel,
-    Chat,
-    User,
-    DocumentAttributeVideo,
-    DocumentAttributeFilename,
+import time
+from typing import Any, Callable, Dict, Iterable, List, Optional, Set, Tuple, Union
+
+from telethon import events
+from telethon.errors import FloodWaitError
+from telethon.tl.types import PeerChannel, PeerChat, PeerUser
+
+from app.services.message_serializer import serialize_message
+from app.services.peer_identity import (
+    AmbiguousPeerIdError,
+    canonical_id_from_entity,
+    get_cached_account_id,
+    normalize_tenant_id,
+    peer_registry,
+    peer_resolver,
+    resolve_authorized_account_id,
 )
+from app.services.sync_journal import PROTOCOL_VERSION, sync_journal
+from app.task_utils import spawn_background_task
 
 logger = logging.getLogger("telegram_sync")
 
-VIDEO_EXTENSIONS = (
-    ".mp4", ".mkv", ".avi", ".mov", ".webm", ".ts",
-    ".flv", ".wmv", ".m4v", ".3gp", ".vob", ".mpg", ".mpeg"
-)
+VIDEO_EXTENSIONS = {".mp4", ".mkv", ".avi", ".mov", ".webm", ".flv", ".wmv", ".m4v", ".ts", ".m2ts"}
+
+_MAX_DEDUP_KEYS = 4096
+_DEFAULT_CATCHUP_RETRIES = 4
 
 
 def canonicalize_chat_id(chat_id: Union[int, str], my_id: Optional[int] = None) -> Tuple[str, List[str]]:
-    """
-    Normalizes any chat identifier into a canonical key and its known aliases.
-    - Saved Messages: canonical 'me', aliases ['me', str(my_id), f'-100{my_id}']
-    - Channels/Supergroups: canonical '-100{digits}', aliases ['-100{digits}', '{digits}']
-    - Users / Groups: canonical string representation and numeric aliases
+    """Backward-compatible wrapper delegating peer identity canonicalization to `peer_identity`.
+
+    Returns `(canonical_peer_id, compatibility_aliases)` using official marked IDs via Telethon
+    `utils.get_peer_id` / `utils.resolve_id`. When `my_id` is supplied, Saved Messages resolves
+    to `str(my_id)` with `'me'` preserved only in aliases.
     """
     raw = str(chat_id).strip()
-    if raw.lower() in ("me", "self", "saved", "saved messages"):
-        aliases = ["me"]
-        if my_id:
-            aliases.extend([str(my_id), f"-100{my_id}"])
-        return "me", aliases
-
-    if my_id and raw in (str(my_id), f"-100{my_id}"):
-        return "me", ["me", str(my_id), f"-100{my_id}"]
-
-    if raw.startswith("-100") and raw[4:].isdigit():
-        channel_num = raw[4:]
-        canonical = raw
-        aliases = [canonical, channel_num, f"-{channel_num}"]
-        return canonical, aliases
-
-    if raw.startswith("-") and raw[1:].isdigit():
-        return raw, [raw, raw[1:]]
-
-    if raw.isdigit():
-        return raw, [raw]
-
-    return raw, [raw]
+    resolved = peer_resolver.resolve_storage_key_sync(
+        raw,
+        account_id=int(my_id) if my_id else None,
+        reject_ambiguous=False,
+    )
+    return resolved.canonical_peer_id, list(resolved.aliases)
 
 
-async def resolve_telegram_entity(client: Any, chat_id: Union[int, str]) -> Any:
-    """
-    Resolves any Telegram chat identifier into an InputPeer or Entity in <1ms.
-    Gracefully handles:
-      - 'me' / 'self' -> InputPeerSelf
-      - Raw numeric user IDs (positive)
-      - Channel IDs (positive without -100 or marked with -100)
-      - Usernames / handles
-      - Fallback dialog matching
-    """
-    raw_str = str(chat_id).strip()
-    if raw_str.lower() in ("me", "self"):
-        return "me"
+async def resolve_telegram_entity(
+    client: Any,
+    chat_id: Union[int, str],
+    *,
+    tenant_id: Optional[str] = None,
+    reject_ambiguous: bool = True,
+) -> Any:
+    """Centralized peer entity resolution delegating to `PeerResolver`."""
+    resolved = await peer_resolver.resolve_peer(
+        client,
+        chat_id,
+        tenant_id=tenant_id,
+        allow_legacy_alias=True,
+        reject_ambiguous=reject_ambiguous,
+        resolve_entity=True,
+    )
+    if resolved.entity is not None:
+        return resolved.entity
+    if resolved.input_entity is not None:
+        return resolved.input_entity
+    if resolved.marked_id is not None:
+        return resolved.marked_id
+    return chat_id
 
-    # 1. Numeric resolution
-    if raw_str.lstrip("-").isdigit():
-        num = int(raw_str)
 
-        # Try exact numeric peer first
+def _is_download_only_client(client: Any) -> bool:
+    if getattr(client, "_download_only", False):
+        return True
+    role = str(getattr(client, "_turbo_role", "") or "").lower()
+    if role == "turbo":
+        return True
+    if bool(getattr(client, "_is_secondary_client", False)) and not bool(getattr(client, "_enable_sync_updates", False)):
+        return True
+    return False
+
+
+def _socket_target_user_id(tenant_id: str) -> Optional[str]:
+    if not tenant_id or tenant_id in ("default", "legacy_admin", "None"):
+        return None
+    return str(tenant_id)
+
+
+def _preview_text_from_msg(msg: Any) -> str:
+    txt = getattr(msg, "raw_text", None) or getattr(msg, "message", None) or ""
+    if txt:
+        return str(txt)[:100]
+    if getattr(msg, "video", None):
+        return "[Video]"
+    if getattr(msg, "photo", None):
+        return "[Photo]"
+    if getattr(msg, "document", None):
+        return "[File]"
+    return ""
+
+
+@dataclass
+class _AttachedClientRecord:
+    client: Any
+    handlers: List[Tuple[Callable[..., Any], Any]] = field(default_factory=list)
+
+
+class AccountSyncSession:
+    """Manages Telethon handlers, catch-up orchestration, and deduplication for one `(tenant, account)` scope."""
+
+    def __init__(self, coordinator: "TelegramSyncCoordinator", tenant_id: str, account_id: str):
+        self.coordinator = coordinator
+        self.tenant_id = tenant_id
+        self.account_id = account_id
+        self.numeric_account_id: Optional[int] = int(account_id) if account_id.isdigit() else None
+        self.clients: Dict[int, _AttachedClientRecord] = {}
+        self._dedup: OrderedDict[str, float] = OrderedDict()
+        self._catchup_lock = asyncio.Lock()
+        self._catchup_task: Optional[asyncio.Task] = None
+        self._active_tasks: Set[asyncio.Task] = set()
+        self._stopped = False
+        self.metrics: Dict[str, int] = {
+            "events_received": 0,
+            "events_emitted": 0,
+            "dedup_suppressed": 0,
+            "catch_up_runs": 0,
+            "catch_up_failures": 0,
+            "cinema_isolated_errors": 0,
+            "deleted_unattributed": 0,
+        }
+
+    def _track_task(self, coro, *, name: str) -> asyncio.Task:
+        t = spawn_background_task(coro, name=name, task_logger=logger)
+        self._active_tasks.add(t)
+        t.add_done_callback(lambda done: self._active_tasks.discard(done))
+        return t
+
+    def _is_duplicate(self, dedup_key: str) -> bool:
+        now = time.monotonic()
+        if dedup_key in self._dedup:
+            self._dedup.move_to_end(dedup_key)
+            return True
+        self._dedup[dedup_key] = now
+        while len(self._dedup) > _MAX_DEDUP_KEYS:
+            self._dedup.popitem(last=False)
+        return False
+
+    def attach_client(self, client: Any) -> bool:
+        """Idempotently attaches NewMessage, MessageEdited, MessageDeleted, and MessageRead handlers."""
+        self._stopped = False
+        cid = id(client)
+        if cid in self.clients:
+            return False
+
+        async def _on_new_message(event: Any) -> None:
+            await self.handle_new_message(event, client)
+
+        async def _on_message_edited(event: Any) -> None:
+            await self.handle_message_edited(event, client)
+
+        async def _on_message_deleted(event: Any) -> None:
+            await self.handle_message_deleted(event, client)
+
+        async def _on_message_read(event: Any) -> None:
+            await self.handle_message_read(event, client)
+
+        builders = [
+            (_on_new_message, events.NewMessage()),
+            (_on_message_edited, events.MessageEdited()),
+            (_on_message_deleted, events.MessageDeleted()),
+            (_on_message_read, events.MessageRead()),
+        ]
+        registered: List[Tuple[Callable[..., Any], Any]] = []
+        add_handler = getattr(client, "add_event_handler", None)
+        if callable(add_handler):
+            for fn, ev_builder in builders:
+                add_handler(fn, ev_builder)
+                registered.append((fn, ev_builder))
+
+        # Enable Telethon catch-up flag on interactive primary clients cleanly
         try:
-            return await client.get_input_entity(num)
+            setattr(client, "_catch_up", True)
         except Exception:
             pass
 
-        # If positive integer, test channel format (-100...)
-        if num > 0:
-            channel_id = int(f"-100{num}")
+        self.clients[cid] = _AttachedClientRecord(client=client, handlers=registered)
+        return True
+
+    def detach_client(self, client: Any) -> bool:
+        cid = id(client)
+        rec = self.clients.pop(cid, None)
+        if rec is None:
+            return False
+        rm_handler = getattr(client, "remove_event_handler", None)
+        if callable(rm_handler):
+            for fn, ev_builder in rec.handlers:
+                try:
+                    rm_handler(fn, ev_builder)
+                except Exception:
+                    pass
+        return True
+
+    async def stop(self) -> None:
+        self._stopped = True
+        for cid in list(self.clients.keys()):
+            rec = self.clients.get(cid)
+            if rec:
+                self.detach_client(rec.client)
+        tasks = list(self._active_tasks)
+        if self._catchup_task and not self._catchup_task.done():
+            tasks.append(self._catchup_task)
+        for t in tasks:
+            if not t.done():
+                t.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+        self._active_tasks.clear()
+        self._catchup_task = None
+
+    def _primary_client(self) -> Any:
+        for rec in self.clients.values():
+            c = rec.client
+            if not getattr(c, "_is_secondary_client", False):
+                return c
+        for rec in self.clients.values():
+            return rec.client
+        return None
+
+    async def run_catch_up_single_flight(
+        self,
+        *,
+        reason: str = "startup",
+        max_retries: int = _DEFAULT_CATCHUP_RETRIES,
+        base_backoff: float = 1.0,
+    ) -> bool:
+        """Runs single-flight `client.catch_up()` with bounded retries & exponential backoff."""
+        if self._stopped or not self.clients:
+            return False
+
+        async with self._catchup_lock:
+            existing = self._catchup_task
+            if existing is not None and not existing.done():
+                task = existing
+            else:
+                task = self._track_task(
+                    self._execute_catch_up_with_retry(reason=reason, max_retries=max_retries, base_backoff=base_backoff),
+                    name=f"sync_catchup_{self.tenant_id}_{self.account_id}",
+                )
+                self._catchup_task = task
+
+        try:
+            return await task
+        except asyncio.CancelledError:
+            return False
+
+    async def _execute_catch_up_with_retry(
+        self,
+        *,
+        reason: str,
+        max_retries: int,
+        base_backoff: float,
+    ) -> bool:
+        for attempt in range(max_retries + 1):
+            if self._stopped:
+                return False
+            client = self._primary_client()
+            if client is None:
+                return False
+            catch_fn = getattr(client, "catch_up", None)
+            if not callable(catch_fn):
+                return False
             try:
-                return await client.get_input_entity(channel_id)
-            except Exception:
-                pass
+                is_conn = getattr(client, "is_connected", lambda: True)
+                if callable(is_conn) and not is_conn():
+                    conn_fn = getattr(client, "connect", None)
+                    if callable(conn_fn):
+                        await asyncio.wait_for(conn_fn(), timeout=12.0)
 
-        # If -100 channel ID, test positive integer
-        if raw_str.startswith("-100"):
-            pos_id = int(raw_str[4:])
+                self.metrics["catch_up_runs"] += 1
+                await asyncio.wait_for(catch_fn(), timeout=20.0)
+                logger.info(f"Sync catch_up succeeded (tenant={self.tenant_id}, acct={self.account_id}, reason={reason})")
+                return True
+            except asyncio.CancelledError:
+                raise
+            except FloodWaitError as fw:
+                self.metrics["catch_up_failures"] += 1
+                wait_s = min(30.0, max(1.0, float(getattr(fw, "seconds", 2) or 2)))
+                if attempt >= max_retries:
+                    logger.warning(f"Sync catch_up hit FloodWait({fw.seconds}s) and exhausted retries")
+                    return False
+                await asyncio.sleep(wait_s)
+            except Exception as exc:
+                self.metrics["catch_up_failures"] += 1
+                if attempt >= max_retries:
+                    logger.warning(
+                        f"Sync catch_up failed after {max_retries + 1} attempts "
+                        f"(tenant={self.tenant_id}, acct={self.account_id}): {exc}"
+                    )
+                    return False
+                delay = min(16.0, base_backoff * (2 ** attempt))
+                await asyncio.sleep(delay)
+        return False
+
+    async def _resolve_event_peer(self, event: Any, msg: Any, client: Any) -> Tuple[str, bool, List[str]]:
+        """Resolves canonical peer ID `(str, is_channel, aliases)` strictly via `peer_identity`."""
+        acct_id = self.numeric_account_id
+        if acct_id is None:
+            acct_id = await resolve_authorized_account_id(client, allow_rpc=False)
+            if acct_id is not None:
+                self.numeric_account_id = acct_id
+                self.account_id = str(acct_id)
+
+        chat_ent = None
+        for attr in ("chat", "_chat"):
+            cand = getattr(event, attr, None)
+            if cand is not None:
+                chat_ent = cand
+                break
+        if chat_ent is None and callable(getattr(event, "get_chat", None)):
             try:
-                return await client.get_input_entity(pos_id)
+                chat_ent = await event.get_chat()
             except Exception:
-                pass
+                chat_ent = None
 
-    # 2. String username / entity lookup
-    try:
-        return await client.get_input_entity(chat_id)
-    except Exception:
-        pass
+        if chat_ent is not None:
+            info = canonical_id_from_entity(chat_ent, account_id=acct_id)
+            if info is not None:
+                marked_id, _, ptype = info
+                peer_registry.register_marked_peer(
+                    tenant_id=self.tenant_id,
+                    account_id=acct_id,
+                    marked_id=marked_id,
+                    account_num_id=acct_id,
+                )
+                aliases = [str(marked_id)]
+                if ptype == "saved_messages":
+                    aliases.append("me")
+                return str(marked_id), (ptype == "channel"), aliases
 
-    # 3. Direct entity lookup
-    try:
-        return await client.get_entity(chat_id)
-    except Exception:
-        pass
+        peer_obj = getattr(msg, "peer_id", None) if msg is not None else None
+        if peer_obj is not None:
+            info = canonical_id_from_entity(peer_obj, account_id=acct_id)
+            if info is not None:
+                marked_id, _, ptype = info
+                peer_registry.register_marked_peer(
+                    tenant_id=self.tenant_id,
+                    account_id=acct_id,
+                    marked_id=marked_id,
+                    account_num_id=acct_id,
+                )
+                aliases = [str(marked_id)]
+                if ptype == "saved_messages":
+                    aliases.append("me")
+                return str(marked_id), (ptype == "channel"), aliases
 
-    # 4. Dialog-primed fallback match
-    clean_digits = raw_str.lstrip("-").replace("100", "", 1) if raw_str.startswith("-100") else raw_str.lstrip("-")
-    try:
-        async for d in client.iter_dialogs(limit=250):
-            d_raw = str(d.id).lstrip("-").replace("100", "", 1) if str(d.id).startswith("-100") else str(d.id).lstrip("-")
-            if d_raw == clean_digits or str(d.id) == raw_str:
-                return d.input_entity
-            if getattr(d.entity, "username", None) and d.entity.username.lower() == raw_str.lower().lstrip("@"):
-                return d.input_entity
-    except Exception as e:
-        logger.debug(f"Dialog fallback scan notice for {chat_id}: {e}")
+        raw_cid = getattr(event, "chat_id", None)
+        if raw_cid is None and msg is not None:
+            raw_cid = getattr(msg, "chat_id", None)
+        if raw_cid is not None:
+            resolved = peer_resolver.resolve_storage_key_sync(
+                raw_cid,
+                tenant_id=self.tenant_id,
+                account_id=acct_id,
+                reject_ambiguous=False,
+            )
+            return resolved.canonical_peer_id, (resolved.peer_type == "channel"), list(resolved.aliases)
 
-    raise ValueError(f"Could not resolve Telegram entity for '{chat_id}'")
+        raise AmbiguousPeerIdError("Could not attribute update event to a canonical Telegram peer.")
 
+    async def _dispatch_versioned_event(
+        self,
+        *,
+        event_name: str,
+        canonical_peer_id: str,
+        payload: Dict[str, Any],
+        revision: Optional[int] = None,
+        event_id: Optional[str] = None,
+    ) -> Optional[Dict[str, Any]]:
+        enriched = await sync_journal.record_event(
+            tenant_id=self.tenant_id,
+            account_id=self.account_id,
+            event_name=event_name,
+            canonical_peer_id=canonical_peer_id,
+            payload=payload,
+            revision=revision,
+            event_id=event_id,
+        )
+        if enriched is None:
+            self.metrics["dedup_suppressed"] += 1
+            return None
 
-class TelegramSyncService:
-    """
-    Coordinates real-time MTProto event listening across Telegram clients.
-    Automatically captures incoming media, prunes deleted items, and updates
-    in-memory and SQLite catalogs with zero manual polling.
-    """
+        await self._emit_enriched_event(event_name, enriched)
+        return enriched
 
-    def __init__(self):
-        self._client: Optional[Any] = None
-        self._my_id: Optional[int] = None
-        self._attached = False
-        self._lock = asyncio.Lock()
+    async def _emit_enriched_event(self, event_name: str, enriched: Dict[str, Any]) -> None:
+        target_uid = _socket_target_user_id(self.tenant_id)
+        try:
+            from app.socket_handlers import emit_scoped_event
 
-    def attach_to_client(self, client: Any):
-        """Attaches real-time NewMessage, MessageDeleted, and MessageEdited handlers."""
-        if not client:
+            await emit_scoped_event(event_name, enriched, user_id=target_uid)
+            self.metrics["events_emitted"] += 1
+        except Exception as exc:
+            logger.debug(f"Scoped emit notice for {event_name}: {exc}")
+
+    def _schedule_isolated_cinema_add(self, client: Any, msg: Any, canon_cid: str) -> None:
+        async def _run() -> None:
+            try:
+                from app.services.cinema_catalog import cinema_catalog
+
+                await cinema_catalog.process_incoming_video_message(
+                    client,
+                    msg,
+                    canon_cid,
+                    user_id=self.tenant_id,
+                    account_id=self.account_id,
+                )
+            except Exception as exc:
+                self.metrics["cinema_isolated_errors"] += 1
+                logger.warning(f"Isolated Cinema add update failure for {canon_cid}: {exc}")
+
+        self._track_task(_run(), name=f"cinema_add_{self.account_id}_{canon_cid}")
+
+    def _schedule_isolated_cinema_delete(self, canon_cid: str, deleted_ids: List[int]) -> None:
+        async def _run() -> None:
+            try:
+                from app.services.cinema_catalog import cinema_catalog
+
+                await cinema_catalog.remove_deleted_video(
+                    canon_cid,
+                    deleted_ids,
+                    user_id=self.tenant_id,
+                    account_id=self.account_id,
+                )
+            except Exception as exc:
+                self.metrics["cinema_isolated_errors"] += 1
+                logger.warning(f"Isolated Cinema delete failure for {canon_cid}: {exc}")
+
+        self._track_task(_run(), name=f"cinema_del_{self.account_id}_{canon_cid}")
+
+    async def handle_new_message(self, event: Any, client: Any) -> None:
+        if self._stopped:
+            return
+        self.metrics["events_received"] += 1
+        msg = getattr(event, "message", None)
+        if not msg:
+            return
+        msg_id = getattr(msg, "id", None)
+        if not isinstance(msg_id, int) or msg_id <= 0:
             return
 
-        async def _init_listener():
-            async with self._lock:
-                if self._client is client and self._attached:
-                    return
-                self._client = client
-                try:
-                    me = await client.get_me()
-                    if me:
-                        self._my_id = me.id
-                except Exception:
-                    self._my_id = None
-
-                @client.on(events.NewMessage)
-                async def on_new_message(event):
-                    await self._handle_new_message(event)
-
-                @client.on(events.MessageDeleted)
-                async def on_message_deleted(event):
-                    await self._handle_message_deleted(event)
-
-                @client.on(events.MessageEdited)
-                async def on_message_edited(event):
-                    await self._handle_new_message(event, is_edit=True)
-
-                self._attached = True
-                logger.info(f"Telegram real-time sync service attached to MTProto client (User ID: {self._my_id}).")
-
-        from app.task_utils import spawn_background_task
-        spawn_background_task(_init_listener(), name="telegram_sync_init", task_logger=logger)
-
-    async def _handle_new_message(self, event: Any, is_edit: bool = False):
-        """Processes incoming live messages and syncs Cinema catalog and chat dialogs."""
         try:
-            msg = getattr(event, "message", None)
-            if not msg:
-                return
+            canon_cid, is_channel, aliases = await self._resolve_event_peer(event, msg, client)
+        except Exception as exc:
+            logger.debug(f"Skipping unattributable NewMessage {msg_id}: {exc}")
+            return
 
-            # Determine Chat ID
-            chat_id_num = event.chat_id
-            sender_id = getattr(event, "sender_id", None)
-            is_saved = bool(
-                self._my_id and (
-                    chat_id_num == self._my_id or
-                    (getattr(event, "is_private", False) and sender_id == self._my_id)
+        dedup_key = f"new:{canon_cid}:{msg_id}"
+        if self._is_duplicate(dedup_key):
+            self.metrics["dedup_suppressed"] += 1
+            return
+
+        is_outgoing = bool(getattr(msg, "out", False) is True)
+        serialized = serialize_message(msg, canon_cid)
+        preview = _preview_text_from_msg(msg)
+        msg_date_ts = int(msg.date.timestamp()) if getattr(msg, "date", None) else int(time.time())
+
+        def _build_delta_payload(unread_delta: int, unread_count: int) -> Dict[str, Any]:
+            try:
+                from app.routes.chats import apply_dialog_delta_cache
+
+                delta_info = apply_dialog_delta_cache(
+                    canon_cid,
+                    tenant_uid=None if self.tenant_id == "default" else self.tenant_id,
+                    unread_delta=unread_delta,
+                    unread_count=unread_count,
+                    last_message=preview,
+                    last_message_date=msg_date_ts,
+                    aliases=aliases,
                 )
+            except Exception:
+                delta_info = {
+                    "id": int(canon_cid) if canon_cid.lstrip("-").isdigit() else canon_cid,
+                    "canonical_peer_id": canon_cid,
+                    "unread_count": unread_count,
+                    "last_message_date": msg_date_ts,
+                    "last_message": preview,
+                }
+            return {
+                "chat_id": canon_cid,
+                "aliases": aliases,
+                "unread_delta": unread_delta,
+                "delta": delta_info,
+            }
+
+        msg_enriched, delta_enriched, _ = await sync_journal.record_incoming_message_tx(
+            tenant_id=self.tenant_id,
+            account_id=self.account_id,
+            canonical_peer_id=canon_cid,
+            msg_id=msg_id,
+            is_channel=is_channel,
+            is_outgoing=is_outgoing,
+            msg_event_id=f"msg_new:{self.account_id}:{canon_cid}:{msg_id}",
+            msg_payload={
+                "chat_id": canon_cid,
+                "aliases": aliases,
+                "is_outgoing": is_outgoing,
+                "message": serialized,
+            },
+            delta_event_id=f"dlg_new:{self.account_id}:{canon_cid}:{msg_id}",
+            delta_builder=_build_delta_payload,
+        )
+
+        if msg_enriched is not None:
+            await self._emit_enriched_event("chat:message_new", msg_enriched)
+        if delta_enriched is not None:
+            await self._emit_enriched_event("chats:dialog_delta", delta_enriched)
+
+        # Isolate Cinema indexing cleanly AFTER chat delivery succeeds
+        self._schedule_isolated_cinema_add(client, msg, canon_cid)
+
+    async def notify_local_outgoing(
+        self,
+        *,
+        canon_cid: str,
+        aliases: List[str],
+        msg: Any,
+        is_channel: bool = False,
+    ) -> Optional[Dict[str, Any]]:
+        """Records and emits an outgoing HTTP-sent message immediately while deduping live MTProto echo."""
+        msg_id = getattr(msg, "id", None)
+        if not isinstance(msg_id, int) or msg_id <= 0:
+            return None
+        dedup_key = f"new:{canon_cid}:{msg_id}"
+        if self._is_duplicate(dedup_key):
+            self.metrics["dedup_suppressed"] += 1
+            return None
+
+        await sync_journal.index_messages_batch([(self.tenant_id, self.account_id, msg_id, canon_cid, is_channel)])
+        wm = await sync_journal.update_watermarks(
+            tenant_id=self.tenant_id,
+            account_id=self.account_id,
+            canonical_peer_id=canon_cid,
+            observed_id=msg_id,
+            unread_delta=0,
+            bump_revision=True,
+        )
+        serialized = serialize_message(msg, canon_cid)
+        enriched = await self._dispatch_versioned_event(
+            event_name="chat:message_new",
+            canonical_peer_id=canon_cid,
+            revision=wm["revision"],
+            event_id=f"msg_new:{self.account_id}:{canon_cid}:{msg_id}",
+            payload={
+                "chat_id": canon_cid,
+                "aliases": aliases,
+                "is_outgoing": True,
+                "message": serialized,
+            },
+        )
+        preview = _preview_text_from_msg(msg)
+        msg_date_ts = int(msg.date.timestamp()) if getattr(msg, "date", None) else int(time.time())
+        try:
+            from app.routes.chats import apply_dialog_delta_cache
+
+            delta_info = apply_dialog_delta_cache(
+                canon_cid,
+                tenant_uid=None if self.tenant_id == "default" else self.tenant_id,
+                unread_delta=0,
+                last_message=preview,
+                last_message_date=msg_date_ts,
+                aliases=aliases,
+            )
+        except Exception:
+            delta_info = {"canonical_peer_id": canon_cid, "last_message": preview, "last_message_date": msg_date_ts}
+
+        await self._dispatch_versioned_event(
+            event_name="chats:dialog_delta",
+            canonical_peer_id=canon_cid,
+            revision=wm["revision"],
+            event_id=f"dlg_new:{self.account_id}:{canon_cid}:{msg_id}",
+            payload={
+                "chat_id": canon_cid,
+                "aliases": aliases,
+                "unread_delta": 0,
+                "delta": delta_info,
+            },
+        )
+        self._schedule_isolated_cinema_add(self._primary_client(), msg, canon_cid)
+        return enriched
+
+    async def handle_message_edited(self, event: Any, client: Any) -> None:
+        if self._stopped:
+            return
+        self.metrics["events_received"] += 1
+        msg = getattr(event, "message", None)
+        if not msg:
+            return
+        msg_id = getattr(msg, "id", None)
+        if not isinstance(msg_id, int) or msg_id <= 0:
+            return
+
+        try:
+            canon_cid, _, aliases = await self._resolve_event_peer(event, msg, client)
+        except Exception:
+            return
+
+        edit_stamp = getattr(msg, "edit_date", None)
+        edit_tag = edit_stamp.isoformat() if edit_stamp else str(hash(getattr(msg, "message", "") or ""))
+        dedup_key = f"edit:{canon_cid}:{msg_id}:{edit_tag}"
+        if self._is_duplicate(dedup_key):
+            self.metrics["dedup_suppressed"] += 1
+            return
+
+        # Edits NEVER increment unread_count (`unread_delta=0`)
+        wm = await sync_journal.update_watermarks(
+            tenant_id=self.tenant_id,
+            account_id=self.account_id,
+            canonical_peer_id=canon_cid,
+            observed_id=msg_id,
+            unread_delta=0,
+            bump_revision=True,
+        )
+        serialized = serialize_message(msg, canon_cid)
+        await self._dispatch_versioned_event(
+            event_name="chat:message_edited",
+            canonical_peer_id=canon_cid,
+            revision=wm["revision"],
+            event_id=f"msg_edit:{self.account_id}:{canon_cid}:{msg_id}:{wm['revision']}",
+            payload={
+                "chat_id": canon_cid,
+                "aliases": aliases,
+                "message": serialized,
+            },
+        )
+
+    async def handle_message_deleted(self, event: Any, client: Any) -> None:
+        if self._stopped:
+            return
+        self.metrics["events_received"] += 1
+        deleted_ids = [int(i) for i in (getattr(event, "deleted_ids", None) or []) if isinstance(i, int) and i > 0]
+        if not deleted_ids:
+            return
+
+        explicit_cid: Optional[str] = None
+        if getattr(event, "chat_id", None) is not None or getattr(event, "peer", None) is not None:
+            try:
+                explicit_cid, _, _ = await self._resolve_event_peer(event, None, client)
+            except Exception:
+                explicit_cid = None
+
+        grouped, unattributed = await sync_journal.resolve_deleted_peers(
+            tenant_id=self.tenant_id,
+            account_id=self.account_id,
+            msg_ids=deleted_ids,
+            explicit_peer_id=explicit_cid,
+        )
+
+        for canon_cid, ids_for_peer in grouped.items():
+            dedup_key = f"del:{canon_cid}:{','.join(map(str, sorted(ids_for_peer)))}"
+            if self._is_duplicate(dedup_key):
+                self.metrics["dedup_suppressed"] += 1
+                continue
+            rev = await sync_journal.next_peer_revision(self.tenant_id, self.account_id, canon_cid)
+            await self._dispatch_versioned_event(
+                event_name="chat:message_deleted",
+                canonical_peer_id=canon_cid,
+                revision=rev,
+                event_id=f"msg_del:{self.account_id}:{canon_cid}:{rev}:{ids_for_peer[0]}",
+                payload={
+                    "chat_id": canon_cid,
+                    "deleted_ids": ids_for_peer,
+                    "unattributed_ids": [],
+                },
+            )
+            self._schedule_isolated_cinema_delete(canon_cid, ids_for_peer)
+
+        if unattributed:
+            self.metrics["deleted_unattributed"] += len(unattributed)
+            dedup_key = f"del:__unknown__:{','.join(map(str, sorted(unattributed)))}"
+            if not self._is_duplicate(dedup_key):
+                rev = await sync_journal.next_peer_revision(self.tenant_id, self.account_id, "__unknown__")
+                await self._dispatch_versioned_event(
+                    event_name="chat:message_deleted",
+                    canonical_peer_id="__unknown__",
+                    revision=rev,
+                    event_id=f"msg_del_unattr:{self.account_id}:{rev}:{unattributed[0]}",
+                    payload={
+                        "chat_id": "__unknown__",
+                        "deleted_ids": [],
+                        "unattributed_ids": unattributed,
+                    },
+                )
+
+    async def handle_message_read(self, event: Any, client: Any) -> None:
+        if self._stopped:
+            return
+        self.metrics["events_received"] += 1
+        max_id = getattr(event, "max_id", None)
+        if not isinstance(max_id, int) or max_id < 0:
+            return
+        try:
+            canon_cid, _, aliases = await self._resolve_event_peer(event, None, client)
+        except Exception:
+            return
+
+        is_out = bool(getattr(event, "out", False) is True)
+        direction = "outbox" if is_out else "inbox"
+        dedup_key = f"read:{canon_cid}:{direction}:{max_id}"
+        if self._is_duplicate(dedup_key):
+            self.metrics["dedup_suppressed"] += 1
+            return
+
+        prev = await sync_journal.get_watermarks(self.tenant_id, self.account_id, canon_cid)
+        new_unread: Optional[int] = None
+        if not is_out:
+            hi_obs = int(prev.get("highest_observed_id") or 0)
+            new_unread = 0 if max_id >= hi_obs else None
+
+        wm = await sync_journal.update_watermarks(
+            tenant_id=self.tenant_id,
+            account_id=self.account_id,
+            canonical_peer_id=canon_cid,
+            unread_count=new_unread,
+            read_inbox_max_id=max_id if not is_out else None,
+            read_outbox_max_id=max_id if is_out else None,
+            bump_revision=True,
+        )
+
+        await self._dispatch_versioned_event(
+            event_name="chat:read_updated",
+            canonical_peer_id=canon_cid,
+            revision=wm["revision"],
+            event_id=f"read:{self.account_id}:{canon_cid}:{direction}:{max_id}",
+            payload={
+                "chat_id": canon_cid,
+                "aliases": aliases,
+                "direction": direction,
+                "max_id": max_id,
+                "unread_count": wm["unread_count"],
+            },
+        )
+
+        if not is_out:
+            try:
+                from app.routes.chats import apply_dialog_delta_cache
+
+                delta_info = apply_dialog_delta_cache(
+                    canon_cid,
+                    tenant_uid=None if self.tenant_id == "default" else self.tenant_id,
+                    unread_count=wm["unread_count"],
+                    aliases=aliases,
+                )
+            except Exception:
+                delta_info = {"canonical_peer_id": canon_cid, "unread_count": wm["unread_count"]}
+
+            await self._dispatch_versioned_event(
+                event_name="chats:dialog_delta",
+                canonical_peer_id=canon_cid,
+                revision=wm["revision"],
+                event_id=f"dlg_read:{self.account_id}:{canon_cid}:{max_id}",
+                payload={
+                    "chat_id": canon_cid,
+                    "aliases": aliases,
+                    "unread_delta": 0,
+                    "delta": delta_info,
+                },
             )
 
-            effective_chat_id = "me" if is_saved else str(chat_id_num)
 
-            # Check if message contains streamable video media
-            is_video = False
-            filename = getattr(msg.file, "name", None) if getattr(msg, "file", None) else None
-            mime = getattr(msg.file, "mime_type", "") if getattr(msg, "file", None) else ""
+class TelegramSyncCoordinator:
+    """Multi-tenant, multi-account synchronization coordinator for all active primary Telegram clients."""
 
-            if getattr(msg, "video", None) is not None:
-                is_video = True
-            elif mime and mime.startswith("video/"):
-                is_video = True
-            elif filename and any(filename.lower().endswith(ext) for ext in VIDEO_EXTENSIONS):
-                is_video = True
+    def __init__(self):
+        self._sessions: Dict[Tuple[str, str], AccountSyncSession] = {}
+        self._client_to_scope: Dict[int, Tuple[str, str]] = {}
 
-            if is_video and getattr(msg, "media", None):
-                from app.services.cinema_catalog import cinema_catalog
-                await cinema_catalog.process_incoming_video_message(self._client, msg, effective_chat_id)
-                logger.info(f"Real-time synced new video message {msg.id} in chat {effective_chat_id} (filename: {filename or 'video'})")
+    def _scope_for_client(
+        self,
+        client: Any,
+        *,
+        tenant_id: Optional[str] = None,
+        account_id: Optional[Union[int, str]] = None,
+    ) -> Tuple[str, str]:
+        tid = normalize_tenant_id(tenant_id, client=client)
+        aid = account_id if account_id is not None else get_cached_account_id(client)
+        aid_str = str(aid) if aid is not None else f"pending_{id(client)}"
+        return (tid, aid_str)
 
-            # Update dialogs cache in chats.py if present
+    def get_session(self, tenant_id: str, account_id: Union[int, str]) -> Optional[AccountSyncSession]:
+        return self._sessions.get((normalize_tenant_id(tenant_id), str(account_id)))
+
+    def attach_to_client(
+        self,
+        client: Any,
+        *,
+        tenant_id: Optional[str] = None,
+        account_id: Optional[Union[int, str]] = None,
+        trigger_catch_up: bool = True,
+        allow_secondary: bool = False,
+    ) -> Optional[AccountSyncSession]:
+        """Registers Telethon sync handlers idempotently BEFORE triggering single-flight catch-up."""
+        if client is None:
+            return None
+        if not allow_secondary and _is_download_only_client(client):
+            logger.debug("Skipping sync update registration on dedicated download/streaming client.")
+            return None
+
+        cid = id(client)
+        tid, aid_str = self._scope_for_client(client, tenant_id=tenant_id, account_id=account_id)
+
+        # Promote pending attach scope once account_id becomes known
+        existing_scope = self._client_to_scope.get(cid)
+        if existing_scope and existing_scope != (tid, aid_str):
+            old_sess = self._sessions.get(existing_scope)
+            if old_sess:
+                old_sess.detach_client(client)
+                if not old_sess.clients and existing_scope[1].startswith("pending_"):
+                    self._sessions.pop(existing_scope, None)
+
+        session = self._sessions.get((tid, aid_str))
+        if session is None:
+            session = AccountSyncSession(self, tid, aid_str)
+            self._sessions[(tid, aid_str)] = session
+
+        newly_attached = session.attach_client(client)
+        self._client_to_scope[cid] = (tid, aid_str)
+
+        async def _post_attach() -> None:
+            resolved_aid = await resolve_authorized_account_id(client, allow_rpc=True)
+            if resolved_aid is not None and aid_str.startswith("pending_"):
+                new_scope = (tid, str(resolved_aid))
+                if new_scope != (tid, aid_str):
+                    # Migrate pending session key to real authorized Telegram account ID
+                    target_sess = self._sessions.get(new_scope)
+                    if target_sess is None:
+                        session.account_id = str(resolved_aid)
+                        session.numeric_account_id = int(resolved_aid)
+                        self._sessions.pop((tid, aid_str), None)
+                        self._sessions[new_scope] = session
+                        self._client_to_scope[cid] = new_scope
+                    else:
+                        session.detach_client(client)
+                        self._sessions.pop((tid, aid_str), None)
+                        target_sess.attach_client(client)
+                        self._client_to_scope[cid] = new_scope
+                        if trigger_catch_up:
+                            await target_sess.run_catch_up_single_flight(reason="attach_promoted")
+                        return
+            if trigger_catch_up:
+                await session.run_catch_up_single_flight(reason="attach" if newly_attached else "reattach")
+
+        if trigger_catch_up or aid_str.startswith("pending_"):
             try:
-                from app.routes.chats import update_dialog_on_message
-                update_dialog_on_message(chat_id_num if not is_saved else "me", msg)
+                asyncio.get_running_loop()
+                session._track_task(_post_attach(), name=f"sync_post_attach_{tid}_{aid_str}")
+            except RuntimeError:
+                pass
+        return session
+
+    async def detach_client(self, client: Any, *, clear_scope_state: bool = False) -> None:
+        if client is None:
+            return
+        cid = id(client)
+        scope = self._client_to_scope.pop(cid, None)
+        if not scope:
+            return
+        sess = self._sessions.get(scope)
+        if sess:
+            sess.detach_client(client)
+            if not sess.clients:
+                await sess.stop()
+                self._sessions.pop(scope, None)
+                if clear_scope_state:
+                    await sync_journal.clear_account_scope(scope[0], None if scope[1].startswith("pending_") else scope[1])
+                    peer_registry.clear_scope(scope[0], None if scope[1].startswith("pending_") else scope[1])
+
+    async def on_network_restored(self) -> int:
+        """Runs single-flight `catch_up()` across all active synced accounts when network connectivity recovers."""
+        sessions = list(self._sessions.values())
+        if not sessions:
+            return 0
+        results = await asyncio.gather(
+            *(s.run_catch_up_single_flight(reason="network_restored") for s in sessions),
+            return_exceptions=True,
+        )
+        # Emit explicit sync:recovery_completed wakeup to connected clients
+        for sess in sessions:
+            try:
+                from app.socket_handlers import emit_scoped_event
+
+                await emit_scoped_event(
+                    "sync:recovery_completed",
+                    {
+                        "version": PROTOCOL_VERSION,
+                        "tenant_id": sess.tenant_id,
+                        "account_id": sess.account_id,
+                        "reason": "network_restored",
+                        "ts": round(time.time(), 3),
+                    },
+                    user_id=_socket_target_user_id(sess.tenant_id),
+                )
             except Exception:
                 pass
+        return sum(1 for r in results if r is True)
 
-        except Exception as e:
-            logger.debug(f"Real-time message sync notice: {e}")
+    async def stop(self) -> None:
+        sessions = list(self._sessions.values())
+        self._sessions.clear()
+        self._client_to_scope.clear()
+        for sess in sessions:
+            await sess.stop()
 
-    async def _handle_message_deleted(self, event: Any):
-        """Prunes deleted messages from Cinema catalog and notifies UI."""
-        try:
-            chat_id_num = event.chat_id
-            if not chat_id_num:
-                return
-            is_saved = bool(self._my_id and chat_id_num == self._my_id)
-            effective_chat_id = "me" if is_saved else str(chat_id_num)
-
-            deleted_ids = getattr(event, "deleted_ids", [])
-            if deleted_ids:
-                from app.services.cinema_catalog import cinema_catalog
-                for mid in deleted_ids:
-                    await cinema_catalog.remove_deleted_video(effective_chat_id, mid)
-                logger.info(f"Real-time pruned {len(deleted_ids)} deleted message(s) from chat {effective_chat_id}")
-        except Exception as e:
-            logger.debug(f"Real-time message deletion notice: {e}")
+    def get_diagnostics(self) -> Dict[str, Any]:
+        return {
+            "active_sessions": len(self._sessions),
+            "sessions": {
+                f"{tid}:{aid}": {
+                    "attached_clients": len(sess.clients),
+                    "metrics": dict(sess.metrics),
+                }
+                for (tid, aid), sess in self._sessions.items()
+            },
+        }
 
 
-telegram_sync_service = TelegramSyncService()
+telegram_sync_service = TelegramSyncCoordinator()

@@ -170,10 +170,12 @@ def _attach_sniffer():
     try:
         from app.services.sniffer_service import sniffer_service
         from app.services.series_tracker import series_tracker
+        from app.services.telegram_sync import telegram_sync_service
 
         async def _attach():
             client = await TelegramClientManager.get_client()
             sniffer_service.attach_to_client(client)
+            telegram_sync_service.attach_to_client(client)
             series_tracker.attach_to_client(client)
 
         _track_bg_task(_attach(), "attach_sniffer")

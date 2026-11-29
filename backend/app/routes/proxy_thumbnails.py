@@ -130,7 +130,8 @@ async def get_media_thumbnail(chat_id: str, message_id: int, request: Request = 
     thumb_root = Path(_THUMB_CACHE_DIR).resolve()
 
     # 1. Resolve candidate cache filenames across all Telegram ID formats (strictly scoped by tenant & safe path)
-    my_id = getattr(getattr(client, "session", None), "user_id", None) if client else None
+    from app.services.peer_identity import resolve_authorized_account_id
+    my_id = await resolve_authorized_account_id(client, allow_rpc=False) if client else None
     if not my_id and not tenant_user_id:
         my_info = TelegramClientManager.get_cached_me() or {}
         my_id = my_info.get("id")

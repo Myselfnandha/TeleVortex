@@ -48,6 +48,7 @@ backend/data/bin/*
 !backend/data/bin/.gitkeep
 backend/backups/
 backend/backup/
+backend/data/backups/
 *.key
 backend/data/.session_master_key
 backend/data/.playback_signing_secret

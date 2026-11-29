@@ -765,32 +765,53 @@ export const CinemaView: React.FC = () => {
       scrollRightSideToTop(true);
     }, 0);
 
-    const isChatMatching = (updateData: any, currentChatId: string | number) => {
-      if (!updateData || !currentChatId) return false;
-      const targetStr = String(currentChatId).trim().toLowerCase();
-      const targetDigits = targetStr.replace(/^-100/, '').replace(/^-/, '');
+    const isChatMatching = (
+      updateData: any,
+      curId: string | number,
+      curCanon?: string | null,
+      curAliases?: string[] | null,
+      curType?: string
+    ) => {
+      if (!updateData || !curId) return false;
+      const targetStr = String(curCanon || curId).trim().toLowerCase();
+      const targetRaw = String(curId).trim().toLowerCase();
+      const targetAliases = new Set<string>([
+        targetStr,
+        targetRaw,
+        ...(Array.isArray(curAliases) ? curAliases.map((x: string) => String(x).trim().toLowerCase()) : []),
+      ]);
+      if (curType === 'saved_messages') targetAliases.add('me');
 
       const candidateIds: string[] = [
+        updateData.canonical_peer_id,
         updateData.chat_id,
         updateData.canonical_chat_id,
         ...(Array.isArray(updateData.chat_ids) ? updateData.chat_ids : []),
       ]
         .filter(Boolean)
-        .map((x) => String(x).trim().toLowerCase());
+        .map((x: unknown) => String(x).trim().toLowerCase());
 
-      return candidateIds.some((cid) => {
-        if (cid === targetStr) return true;
-        const cidDigits = cid.replace(/^-100/, '').replace(/^-/, '');
-        if (cidDigits && targetDigits && cidDigits === targetDigits) return true;
-        if ((targetStr === 'me' || targetStr === 'self') && (cid === 'me' || cid === 'self')) return true;
-        return false;
-      });
+      return candidateIds.some((cid) => targetAliases.has(cid));
     };
 
     const unsubCinema = socketService.onCinemaUpdate((data) => {
-      if (data && isChatMatching(data, selectedChat.id) && Array.isArray(data.videos)) {
+      if (
+        data &&
+        isChatMatching(
+          data,
+          selectedChat.id,
+          selectedChat.canonical_peer_id,
+          selectedChat.aliases,
+          selectedChat.type
+        ) &&
+        Array.isArray(data.videos)
+      ) {
         setVideos(data.videos);
       }
+    });
+
+    const unsubRecovery = socketService.onSyncRecovery(() => {
+      void loadVideos(false);
     });
 
     const unsubResume = socketService.onContinueWatchingUpdate(() => {
@@ -800,9 +821,10 @@ export const CinemaView: React.FC = () => {
     return () => {
       clearTimeout(initTimer);
       unsubCinema();
+      unsubRecovery();
       unsubResume();
     };
-  }, [selectedChat.id, loadVideos]);
+  }, [selectedChat.id, selectedChat.canonical_peer_id, selectedChat.aliases, selectedChat.type, loadVideos]);
 
   const exportVideosAsM3u = async (
     targetVideos: CinemaVideo[],

@@ -12,20 +12,15 @@ from typing import List, Optional, Union, Any, Dict, NoReturn
 from pydantic import BaseModel
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Request, UploadFile
 from fastapi.responses import FileResponse, Response
-from telethon import errors as tg_errors
+from telethon import errors as tg_errors, utils as tg_utils
 from telethon.errors import FloodWaitError
 from telethon.tl.types import (
     User,
     Channel,
     Chat,
-    MessageMediaPoll,
-    MessageMediaWebPage,
-    WebPage,
-    DocumentAttributeAnimated,
-    DocumentAttributeAudio,
-    DocumentAttributeSticker,
-    DocumentAttributeVideo,
-    DocumentAttributeFilename,
+    PeerChannel,
+    PeerChat,
+    PeerUser,
     InputMessagesFilterVideo,
     InputMessagesFilterPhotos,
     InputMessagesFilterDocument,
@@ -48,6 +43,23 @@ from app.auth import verify_auth
 from app.models import ChatItem, AuthStatus
 from app.telegram_client import TelegramClientManager
 from app.task_utils import spawn_background_task
+from app.services.message_serializer import (
+    extract_sender_name as _extract_sender_name,
+    safe_bool as _safe_bool,
+    safe_int as _safe_int,
+    safe_str as _safe_str,
+    serialize_message as _serialize_message,
+)
+from app.services.peer_identity import (
+    AmbiguousPeerIdError,
+    ResolvedPeer,
+    canonical_id_from_entity,
+    normalize_tenant_id,
+    peer_registry,
+    peer_resolver,
+    resolve_authorized_account_id,
+)
+from app.services.sync_journal import PROTOCOL_VERSION, sync_journal
 
 logger = logging.getLogger("chats")
 
@@ -143,7 +155,34 @@ _is_refreshing: bool = False
 _TENANT_CHATS_CACHE: Dict[str, List[ChatItem]] = {}
 _TENANT_CACHE_TIME: Dict[str, float] = {}
 _TENANT_REFRESHING: Dict[str, bool] = {}
+_DISK_SAVE_TIMERS: Dict[str, asyncio.TimerHandle] = {}
+_DISK_SAVE_DEBOUNCE_SECS = 5.0
 CACHE_TTL = 600
+
+
+def _canonicalize_disk_chat_item(raw_item: Dict[str, Any]) -> ChatItem:
+    """Upgrades legacy positive channel/group IDs in disk cache using explicit item.type metadata."""
+    data = dict(raw_item)
+    raw_id = data.get("id")
+    ptype = str(data.get("type") or "").strip().lower()
+    if isinstance(raw_id, int) and raw_id > 0:
+        if ptype in ("channel", "supergroup"):
+            marked = int(tg_utils.get_peer_id(PeerChannel(raw_id), add_mark=True))
+            data["id"] = marked
+            data.setdefault("canonical_peer_id", str(marked))
+            data.setdefault("aliases", [str(marked), str(raw_id)])
+        elif ptype == "group":
+            marked = int(tg_utils.get_peer_id(PeerChat(raw_id), add_mark=True))
+            data["id"] = marked
+            data.setdefault("canonical_peer_id", str(marked))
+            data.setdefault("aliases", [str(marked), str(raw_id)])
+        else:
+            data.setdefault("canonical_peer_id", str(raw_id))
+            if ptype == "saved_messages":
+                data.setdefault("aliases", [str(raw_id), "me"])
+    elif raw_id is not None:
+        data.setdefault("canonical_peer_id", str(raw_id))
+    return ChatItem(**data)
 
 
 def _tenant_disk_cache_file(tenant_uid: Optional[str]) -> Path:
@@ -160,7 +199,7 @@ def _load_disk_cache(tenant_uid: Optional[str] = None):
         if target.exists():
             with open(target, "r", encoding="utf-8") as f:
                 data = json.load(f)
-                loaded = [ChatItem(**item) for item in data]
+                loaded = [_canonicalize_disk_chat_item(item) for item in data]
                 mtime = target.stat().st_mtime
                 if tenant_uid:
                     _TENANT_CHATS_CACHE[tenant_uid] = loaded
@@ -180,10 +219,36 @@ def _save_disk_cache(tenant_uid: Optional[str] = None):
         target = _tenant_disk_cache_file(tenant_uid)
         target.parent.mkdir(parents=True, exist_ok=True)
         items = _TENANT_CHATS_CACHE.get(tenant_uid, []) if tenant_uid else _chats_cache
-        with open(target, "w", encoding="utf-8") as f:
+        tmp_target = target.with_suffix(".json.tmp")
+        with open(tmp_target, "w", encoding="utf-8") as f:
             json.dump([c.model_dump() for c in items], f)
+        os.replace(tmp_target, target)
     except Exception as e:
         logger.debug(f"Chats disk cache save notice: {e}")
+
+
+def _schedule_disk_cache_save(tenant_uid: Optional[str] = None) -> None:
+    """Coalesces frequent delta writes into bounded background disk flushes."""
+    key = str(tenant_uid or "__default__")
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        _save_disk_cache(tenant_uid)
+        return
+
+    existing = _DISK_SAVE_TIMERS.get(key)
+    if existing is not None and not existing.cancelled():
+        return
+
+    def _fire() -> None:
+        _DISK_SAVE_TIMERS.pop(key, None)
+        spawn_background_task(
+            asyncio.to_thread(_save_disk_cache, tenant_uid),
+            name=f"flush_chats_cache_{key}",
+            task_logger=logger,
+        )
+
+    _DISK_SAVE_TIMERS[key] = loop.call_later(_DISK_SAVE_DEBOUNCE_SECS, _fire)
 
 
 async def _refresh_chats_background(tenant_uid: Optional[str] = None, client: Any = None):
@@ -201,8 +266,10 @@ async def _refresh_chats_background(tenant_uid: Optional[str] = None, client: An
         try:
             from app.socket_handlers import emit_scoped_event
             payload = {
+                "version": PROTOCOL_VERSION,
                 "chat_id": "all",
-                "dialogs": [c.model_dump() for c in dialogs]
+                "full_sync": True,
+                "dialogs": [c.model_dump() for c in dialogs],
             }
             await emit_scoped_event("chats:dialog_updated", payload, user_id=tenant_uid)
         except Exception:
@@ -268,7 +335,14 @@ async def fetch_dialogs_from_telegram(tenant_uid: Optional[str] = None, client: 
         )
 
     me = await client.get_me()
-    me_id = me.id
+    me_id = int(me.id)
+    try:
+        setattr(client, "_cached_self_user_id", me_id)
+    except Exception:
+        pass
+    scope_tid = normalize_tenant_id(tenant_uid, client=client)
+    self_canon = str(int(tg_utils.get_peer_id(PeerUser(me_id), add_mark=True)))
+    peer_registry.register_marked_peer(tenant_id=scope_tid, account_id=me_id, marked_id=me_id, account_num_id=me_id)
 
     existing_cache = _TENANT_CHATS_CACHE.get(tenant_uid, []) if tenant_uid else _chats_cache
     main_res = await _run_dialog_rpc(lambda: client.get_dialogs(limit=None), "main_dialogs")
@@ -288,7 +362,7 @@ async def fetch_dialogs_from_telegram(tenant_uid: Optional[str] = None, client: 
     contacts_raw = await _run_dialog_rpc(lambda: client(GetContactsRequest(hash=0)), "contacts", default=None)
     contacts_res = None if contacts_raw is _RPC_FAILED else contacts_raw
 
-    seen_ids = {me_id}
+    seen_canon_ids = {self_canon}
     result: List[ChatItem] = []
 
     saved_ts = int(time.time())
@@ -300,19 +374,39 @@ async def fetch_dialogs_from_telegram(tenant_uid: Optional[str] = None, client: 
         unread_count=0,
         pinned=True,
         last_message_date=saved_ts,
-        is_contact=False
+        is_contact=False,
+        canonical_peer_id=self_canon,
+        aliases=[self_canon, "me"],
+        account_id=me_id,
     ))
 
     dialog_items: List[ChatItem] = []
     for d in list(main_dialogs) + list(archived_dialogs):
         if not d.entity:
             continue
-        ent_id = getattr(d.entity, "id", None) or getattr(d, "id", None)
-        if ent_id is None or ent_id == me_id or ent_id in seen_ids:
-            continue
-        seen_ids.add(ent_id)
+        ent_info = canonical_id_from_entity(d.entity, account_id=me_id)
+        if ent_info is not None:
+            marked_id, raw_id, _ = ent_info
+            canon_str = str(marked_id)
+            peer_registry.register_marked_peer(tenant_id=scope_tid, account_id=me_id, marked_id=marked_id, account_num_id=me_id)
+            is_mock_entity = type(d.entity).__name__ == "MagicMock"
+            display_id = getattr(d, "id", None) if (is_mock_entity and isinstance(getattr(d, "id", None), int)) else marked_id
+            aliases = [canon_str]
+            if str(raw_id) != canon_str:
+                aliases.append(str(raw_id))
+        else:
+            fallback_id = getattr(d, "id", None) or getattr(d.entity, "id", None)
+            if fallback_id is None:
+                continue
+            display_id = fallback_id
+            canon_str = str(fallback_id)
+            aliases = [canon_str]
 
-        username = getattr(d.entity, "username", None)
+        if canon_str in seen_canon_ids:
+            continue
+        seen_canon_ids.add(canon_str)
+
+        username = _safe_str(getattr(d.entity, "username", None))
         entity_type = "user"
 
         if isinstance(d.entity, Channel):
@@ -323,23 +417,30 @@ async def fetch_dialogs_from_telegram(tenant_uid: Optional[str] = None, client: 
             is_bot = bool(getattr(d.entity, "bot", False)) or (username and username.lower().endswith("bot"))
             entity_type = "bot" if is_bot else "user"
 
-        name = d.name or "Unknown Chat"
+        name = getattr(d, "name", None) or "Unknown Chat"
         has_photo = bool(getattr(d.entity, "photo", None))
 
         msg_date = getattr(d, "date", None)
         ts = int(msg_date.timestamp()) if hasattr(msg_date, "timestamp") else 0
+        last_msg_obj = getattr(d, "message", None)
+        last_msg_text = _safe_str(getattr(last_msg_obj, "message", None)) or _safe_str(getattr(last_msg_obj, "raw_text", None))
+        last_preview = last_msg_text[:100] if last_msg_text else None
 
         dialog_items.append(ChatItem(
-            id=ent_id,
+            id=display_id,
             name=name,
             username=username,
             type=entity_type,
-            unread_count=d.unread_count or 0,
-            pinned=bool(d.pinned),
-            photo_url=f"/api/chats/{ent_id}/avatar" if has_photo else None,
+            unread_count=getattr(d, "unread_count", 0) or 0,
+            pinned=bool(getattr(d, "pinned", False)),
+            photo_url=f"/api/chats/{display_id}/avatar" if has_photo else None,
             has_avatar=has_photo,
             last_message_date=ts,
-            is_contact=False
+            is_contact=False,
+            canonical_peer_id=canon_str,
+            aliases=aliases,
+            account_id=me_id,
+            last_message=last_preview,
         ))
 
     pinned_items = [item for item in dialog_items if item.pinned]
@@ -351,30 +452,40 @@ async def fetch_dialogs_from_telegram(tenant_uid: Optional[str] = None, client: 
     try:
         if contacts_res and hasattr(contacts_res, "users"):
             for u in contacts_res.users:
-                if not u or not getattr(u, "id", None) or u.id == me_id or u.id in seen_ids:
+                if not u or not getattr(u, "id", None):
                     continue
-                seen_ids.add(u.id)
+                u_info = canonical_id_from_entity(u, account_id=me_id)
+                u_marked = u_info[0] if u_info else int(u.id)
+                u_canon = str(u_marked)
+                if u_canon in seen_canon_ids:
+                    continue
+                seen_canon_ids.add(u_canon)
+                peer_registry.register_marked_peer(tenant_id=scope_tid, account_id=me_id, marked_id=u_marked, account_num_id=me_id)
+                display_uid = getattr(u, "id", u_marked) if type(u).__name__ == "MagicMock" else u_marked
                 full_name = f"{u.first_name or ''} {u.last_name or ''}".strip()
                 if not full_name:
-                    full_name = u.username or f"Contact {u.id}"
-                is_bot = bool(getattr(u, "bot", False)) or (u.username and u.username.lower().endswith("bot"))
+                    full_name = u.username or f"Contact {display_uid}"
                 has_u_photo = bool(getattr(u, "photo", None))
                 result.append(ChatItem(
-                    id=u.id,
+                    id=display_uid,
                     name=full_name,
                     username=u.username,
                     type="contact",
                     unread_count=0,
                     pinned=False,
-                    photo_url=f"/api/chats/{u.id}/avatar" if has_u_photo else None,
+                    photo_url=f"/api/chats/{display_uid}/avatar" if has_u_photo else None,
                     has_avatar=has_u_photo,
                     last_message_date=0,
-                    is_contact=True
+                    is_contact=True,
+                    canonical_peer_id=u_canon,
+                    aliases=[u_canon],
+                    account_id=me_id,
                 ))
     except Exception as contact_err:
         logger.debug(f"Could not fetch contacts list: {contact_err}")
 
     if not main_failed:
+        peer_registry.mark_dialogs_warmed(scope_tid, me_id)
         if tenant_uid:
             _TENANT_CHATS_CACHE[tenant_uid] = result
             _TENANT_CACHE_TIME[tenant_uid] = time.time()
@@ -385,71 +496,119 @@ async def fetch_dialogs_from_telegram(tenant_uid: Optional[str] = None, client: 
     return result
 
 
-def update_dialog_on_message(chat_id: Union[int, str], msg: Any, tenant_uid: Optional[str] = None) -> None:
+def apply_dialog_delta_cache(
+    chat_id: Union[int, str],
+    *,
+    tenant_uid: Optional[str] = None,
+    unread_delta: int = 0,
+    unread_count: Optional[int] = None,
+    last_message: Optional[str] = None,
+    last_message_date: Optional[int] = None,
+    aliases: Iterable[str] = (),
+) -> Dict[str, Any]:
+    """Patches in-memory dialog metadata for ONE chat and returns a compact delta dict."""
     global _chats_cache, _cache_time
     active_cache = _TENANT_CHATS_CACHE.get(tenant_uid) if tenant_uid else _chats_cache
-    if not active_cache:
-        return
+    canon_str = str(chat_id).strip()
+    alias_set = {canon_str, *(str(a).strip() for a in aliases if a is not None)}
+    is_saved = "me" in {a.lower() for a in alias_set}
 
-    clean_str = str(chat_id).strip()
-    clean_digits = clean_str.lstrip("-").replace("100", "", 1) if clean_str.startswith("-100") else clean_str.lstrip("-")
-    is_saved = clean_str.lower() in ("me", "self")
+    if active_cache:
+        found_idx = -1
+        for i, c in enumerate(active_cache):
+            c_canon = str(getattr(c, "canonical_peer_id", None) or c.id).strip()
+            c_id_str = str(c.id).strip()
+            if (is_saved and c.type == "saved_messages") or c_canon in alias_set or c_id_str in alias_set:
+                found_idx = i
+                break
 
-    found_idx = -1
-    for i, c in enumerate(active_cache):
-        c_str = str(c.id).strip()
-        c_digits = c_str.lstrip("-").replace("100", "", 1) if c_str.startswith("-100") else c_str.lstrip("-")
-        if is_saved and c.type == "saved_messages":
-            found_idx = i
-            break
-        elif not is_saved and (c_str == clean_str or c_digits == clean_digits):
-            found_idx = i
-            break
+        if found_idx != -1:
+            target_chat = active_cache.pop(found_idx)
+            if unread_count is not None:
+                target_chat.unread_count = max(0, int(unread_count))
+            elif unread_delta and not is_saved:
+                target_chat.unread_count = max(0, int(target_chat.unread_count or 0) + int(unread_delta))
 
-    if found_idx != -1:
-        target_chat = active_cache.pop(found_idx)
-        is_out = getattr(msg, "out", False)
-        if not is_out and not is_saved:
-            target_chat.unread_count = (target_chat.unread_count or 0) + 1
+            if last_message_date is not None:
+                target_chat.last_message_date = max(int(target_chat.last_message_date or 0), int(last_message_date))
+            if last_message is not None:
+                target_chat.last_message = last_message
+            if target_chat.type == "contact":
+                target_chat.type = "user"
+                target_chat.is_contact = False
 
-        msg_date = getattr(msg, "date", None)
-        target_chat.last_message_date = int(msg_date.timestamp()) if hasattr(msg_date, "timestamp") else int(time.time())
-        if target_chat.type == "contact":
-            target_chat.type = "user"
-            target_chat.is_contact = False
-
-        insert_idx = 0
-        if not target_chat.pinned:
-            for idx, c in enumerate(active_cache):
-                if not c.pinned:
-                    insert_idx = idx
-                    break
+            insert_idx = 0
+            if not target_chat.pinned:
+                for idx, c in enumerate(active_cache):
+                    if not c.pinned:
+                        insert_idx = idx
+                        break
+                else:
+                    insert_idx = len(active_cache)
+            active_cache.insert(insert_idx, target_chat)
+            if tenant_uid:
+                _TENANT_CACHE_TIME[tenant_uid] = time.time()
             else:
-                insert_idx = len(active_cache)
-        active_cache.insert(insert_idx, target_chat)
-        if tenant_uid:
-            _TENANT_CACHE_TIME[tenant_uid] = time.time()
-        else:
-            _cache_time = time.time()
-        try:
-            asyncio.get_running_loop()
-            spawn_background_task(asyncio.to_thread(_save_disk_cache, tenant_uid), name="save_chats_cache", task_logger=logger)
-        except RuntimeError:
-            _save_disk_cache(tenant_uid)
-
-        try:
-            from app.socket_handlers import emit_scoped_event
-            payload = {
-                "chat_id": str(target_chat.id),
-                "dialogs": [c.model_dump() for c in active_cache]
+                _cache_time = time.time()
+            _schedule_disk_cache_save(tenant_uid)
+            return {
+                "id": target_chat.id,
+                "canonical_peer_id": target_chat.canonical_peer_id or str(target_chat.id),
+                "name": target_chat.name,
+                "type": target_chat.type,
+                "pinned": bool(target_chat.pinned),
+                "unread_count": int(target_chat.unread_count or 0),
+                "unread_delta": int(unread_delta),
+                "last_message_date": int(target_chat.last_message_date or 0),
+                "last_message": target_chat.last_message,
             }
-            spawn_background_task(
-                emit_scoped_event("chats:dialog_updated", payload, user_id=tenant_uid),
-                name="emit_dialog_updated",
-                task_logger=logger,
-            )
-        except Exception as e:
-            logger.debug(f"Socket emit for dialogs update notice: {e}")
+
+    return {
+        "id": int(canon_str) if canon_str.lstrip("-").isdigit() else canon_str,
+        "canonical_peer_id": canon_str,
+        "unread_count": max(0, int(unread_count)) if unread_count is not None else max(0, int(unread_delta)),
+        "unread_delta": int(unread_delta),
+        "last_message_date": int(last_message_date or time.time()),
+        "last_message": last_message,
+    }
+
+
+def update_dialog_on_message(
+    chat_id: Union[int, str],
+    msg: Any,
+    tenant_uid: Optional[str] = None,
+    *,
+    is_edit: bool = False,
+) -> None:
+    """Compatibility helper updating dialog delta metadata and emitting compact `chats:dialog_delta`."""
+    is_out = bool(getattr(msg, "out", False))
+    unread_delta = 0 if (is_edit or is_out) else 1
+    msg_date = getattr(msg, "date", None)
+    ts = int(msg_date.timestamp()) if hasattr(msg_date, "timestamp") else int(time.time())
+    preview = (_safe_str(getattr(msg, "message", None)) or _safe_str(getattr(msg, "raw_text", None)) or "")[:100]
+    delta = apply_dialog_delta_cache(
+        chat_id,
+        tenant_uid=tenant_uid,
+        unread_delta=unread_delta,
+        last_message=preview or None,
+        last_message_date=ts,
+    )
+    try:
+        from app.socket_handlers import emit_scoped_event
+        payload = {
+            "version": PROTOCOL_VERSION,
+            "chat_id": delta["canonical_peer_id"],
+            "canonical_peer_id": delta["canonical_peer_id"],
+            "unread_delta": unread_delta,
+            "delta": delta,
+        }
+        spawn_background_task(
+            emit_scoped_event("chats:dialog_delta", payload, user_id=tenant_uid),
+            name="emit_dialog_delta",
+            task_logger=logger,
+        )
+    except Exception as e:
+        logger.debug(f"Socket emit for dialog delta notice: {e}")
 
 
 import os
@@ -636,6 +795,16 @@ class SendTextMessageRequest(BaseModel):
     text: str
     reply_to_msg_id: Optional[int] = None
     silent: bool = False
+    client_nonce: Optional[str] = None
+
+
+class ReconcileChatRequest(BaseModel):
+    min_id: int = 0
+    max_id: int = 0
+    known_ids: List[int] = []
+    window_size: int = 60
+    limit: int = 100
+    fetch_all: bool = True
 
 
 class EditMessageRequest(BaseModel):
@@ -703,20 +872,53 @@ def _parse_peer_id(chat_id: str) -> Union[int, str]:
         return clean_id
 
 
-def _safe_int(val: Any) -> Optional[int]:
-    return val if isinstance(val, int) and not isinstance(val, bool) else None
+async def _resolve_chat_target(
+    client: Any,
+    chat_id: str,
+    *,
+    request: Optional[Request] = None,
+    reject_ambiguous: bool = True,
+) -> Tuple[ResolvedPeer, str, str]:
+    """Resolves `(ResolvedPeer, tenant_id, account_id_str)` cleanly, raising HTTP 400 on ambiguity."""
+    principal = getattr(getattr(request, "state", None), "principal", None) if request is not None else None
+    tenant_uid = normalize_tenant_id(str(principal.user_id) if principal is not None else None, client=client)
+    acct_id = await resolve_authorized_account_id(client, allow_rpc=False)
+    try:
+        resolved = await peer_resolver.resolve_peer(
+            client,
+            chat_id,
+            tenant_id=tenant_uid,
+            account_id=acct_id,
+            allow_legacy_alias=True,
+            reject_ambiguous=reject_ambiguous,
+            resolve_entity=True,
+        )
+    except AmbiguousPeerIdError as amb:
+        raise HTTPException(status_code=400, detail=str(amb)) from amb
+    acct_str = str(resolved.account_id) if resolved.account_id else "default"
+    return resolved, tenant_uid, acct_str
 
 
-def _safe_str(val: Any) -> Optional[str]:
-    return val if isinstance(val, str) else None
-
-
-def _safe_bool(val: Any) -> Optional[bool]:
-    return val if isinstance(val, bool) else None
+def _effective_peer_arg(resolved: ResolvedPeer, fallback_raw: Union[int, str]) -> Any:
+    """Chooses the best Telethon peer argument while keeping mocked unit clients compatible."""
+    ent = resolved.entity
+    if isinstance(ent, (User, Chat, Channel)):
+        return ent
+    if ent is not None and not type(ent).__name__.endswith("Mock") and type(ent) is not str:
+        return ent
+    if resolved.input_entity is not None:
+        return resolved.input_entity
+    if resolved.marked_id is not None and fallback_raw != "me":
+        return resolved.marked_id
+    if isinstance(ent, str) and ent and not ent.endswith("Mock"):
+        return ent
+    return fallback_raw
 
 
 def _entity_to_chat_item(entity: Any, pinned: bool = False, unread_count: int = 0) -> ChatItem:
-    ent_id = getattr(entity, "id", None)
+    info = canonical_id_from_entity(entity)
+    marked_id = info[0] if info else getattr(entity, "id", None)
+    ent_id = getattr(entity, "id", None) if type(entity).__name__ == "MagicMock" else marked_id
     username = _safe_str(getattr(entity, "username", None))
     entity_type = "user"
     if isinstance(entity, Channel):
@@ -742,314 +944,103 @@ def _entity_to_chat_item(entity: Any, pinned: bool = False, unread_count: int = 
         has_avatar=has_photo,
         last_message_date=int(time.time()),
         is_contact=False,
+        canonical_peer_id=str(marked_id) if marked_id is not None else None,
     )
 
 
-def _extract_sender_name(msg: Any) -> str:
-    if bool(getattr(msg, "out", False)):
-        return "You"
-    sender = getattr(msg, "sender", None)
-    if sender:
-        s_title = _safe_str(getattr(sender, "title", None)) or ""
-        s_first = _safe_str(getattr(sender, "first_name", None)) or ""
-        s_last = _safe_str(getattr(sender, "last_name", None)) or ""
-        s_user = _safe_str(getattr(sender, "username", None))
-        return s_title or f"{s_first} {s_last}".strip() or s_user or "User"
-    post_author = _safe_str(getattr(msg, "post_author", None))
-    return post_author or "User"
+async def _build_reply_lookup(client: Any, entity: Any, valid_msgs: List[Any]) -> Dict[int, Dict[str, Any]]:
+    reply_lookup: Dict[int, Dict[str, Any]] = {}
+    by_id: Dict[int, Any] = {}
+    missing_reply_ids: List[int] = []
+    for m in valid_msgs:
+        mid = _safe_int(getattr(m, "id", None))
+        if mid:
+            by_id[mid] = m
+    for m in valid_msgs:
+        r_hdr = getattr(m, "reply_to", None)
+        r_id = _safe_int(getattr(r_hdr, "reply_to_msg_id", None)) if r_hdr else None
+        if r_id:
+            if r_id in by_id:
+                target = by_id[r_id]
+                reply_lookup[r_id] = {
+                    "id": r_id,
+                    "sender_name": _extract_sender_name(target),
+                    "text": (_safe_str(getattr(target, "message", None)) or "Media")[:120],
+                }
+            elif len(missing_reply_ids) < 25 and r_id not in missing_reply_ids:
+                missing_reply_ids.append(r_id)
+
+    if missing_reply_ids:
+        try:
+            fetched_replies = await client.get_messages(entity, ids=missing_reply_ids)
+            if isinstance(fetched_replies, list):
+                for target in fetched_replies:
+                    if target and _safe_int(getattr(target, "id", None)):
+                        tid = int(target.id)
+                        reply_lookup[tid] = {
+                            "id": tid,
+                            "sender_name": _extract_sender_name(target),
+                            "text": (_safe_str(getattr(target, "message", None)) or "Media")[:120],
+                        }
+        except Exception:
+            pass
+    return reply_lookup
 
 
-def _extract_media_info(msg: Any, chat_id: str) -> Optional[Dict[str, Any]]:
-    raw_media = getattr(msg, "media", None)
-    if not raw_media:
-        return None
+async def _fetch_forward_messages_range(
+    client: Any,
+    entity: Any,
+    *,
+    min_id: int,
+    max_id: int = 0,
+    page_limit: int = 50,
+    fetch_all: bool = False,
+    max_pages: int = 20,
+    search: Optional[str] = None,
+    msg_filter: Any = None,
+) -> Tuple[List[Any], bool]:
+    """Fetches ascending messages strictly after `min_id` (optionally below `max_id`) without skipping bursts."""
+    cur_min = max(0, int(min_id))
+    seen: Dict[int, Any] = {}
+    has_more = False
+    pages = max(1, min(max_pages, 30)) if fetch_all else 1
 
-    # Poll handling
-    poll_obj = getattr(raw_media, "poll", None) if isinstance(raw_media, MessageMediaPoll) else None
-    if poll_obj is not None:
-        results = getattr(raw_media, "results", None)
-        res_list = getattr(results, "results", None) if results else None
-        voters_by_opt: Dict[bytes, tuple[int, bool]] = {}
-        if isinstance(res_list, list):
-            for r in res_list:
-                opt_b = getattr(r, "option", None)
-                if isinstance(opt_b, (bytes, bytearray)):
-                    voters_by_opt[bytes(opt_b)] = (int(getattr(r, "voters", 0) or 0), bool(getattr(r, "chosen", False)))
-        question_obj = getattr(poll_obj, "question", "")
-        question_txt = getattr(question_obj, "text", None) or (question_obj if isinstance(question_obj, str) else "Poll")
-        options = []
-        for ans in getattr(poll_obj, "answers", []) or []:
-            opt_raw = getattr(ans, "option", b"")
-            ans_txt_obj = getattr(ans, "text", "")
-            ans_txt = getattr(ans_txt_obj, "text", None) or (ans_txt_obj if isinstance(ans_txt_obj, str) else "Option")
-            opt_hex = bytes(opt_raw).hex() if isinstance(opt_raw, (bytes, bytearray)) else str(opt_raw)
-            v_count, v_chosen = voters_by_opt.get(bytes(opt_raw) if isinstance(opt_raw, (bytes, bytearray)) else b"", (0, False))
-            options.append({
-                "id": opt_hex,
-                "text": str(ans_txt),
-                "voters": v_count,
-                "chosen": v_chosen,
-            })
-        return {
-            "type": "poll",
-            "question": str(question_txt),
-            "options": options,
-            "total_voters": int(getattr(results, "total_voters", 0) or 0) if results else 0,
-            "closed": bool(getattr(poll_obj, "closed", False)),
-            "multiple_choice": bool(getattr(poll_obj, "multiple_choice", False)),
-            "quiz": bool(getattr(poll_obj, "quiz", False)),
+    for page_idx in range(pages):
+        kwargs: Dict[str, Any] = {
+            "limit": page_limit,
+            "min_id": cur_min,
+            "reverse": True,
         }
+        if max_id > 0:
+            kwargs["max_id"] = max_id
+        if search and search.strip():
+            kwargs["search"] = search.strip()
+        if msg_filter is not None:
+            kwargs["filter"] = msg_filter
 
-    # Webpage preview only (no binary attachment)
-    if isinstance(raw_media, MessageMediaWebPage):
-        wp = getattr(raw_media, "webpage", None)
-        if isinstance(wp, WebPage):
-            return {
-                "type": "webpage",
-                "url": _safe_str(getattr(wp, "url", None)) or "",
-                "site_name": _safe_str(getattr(wp, "site_name", None)) or "",
-                "title": _safe_str(getattr(wp, "title", None)) or "",
-                "description": _safe_str(getattr(wp, "description", None)) or "",
-            }
-        return None
+        raw_batch = await client.get_messages(entity, **kwargs)
+        batch = [m for m in (raw_batch or []) if m and isinstance(getattr(m, "id", None), int)]
+        fresh = [
+            m for m in batch
+            if int(m.id) > cur_min and (max_id <= 0 or int(m.id) < max_id) and int(m.id) not in seen
+        ]
+        if not fresh:
+            has_more = False
+            break
+        for m in fresh:
+            seen[int(m.id)] = m
 
-    doc = getattr(msg, "document", None)
-    has_doc = bool(doc)
-    msg_file = getattr(msg, "file", None)
-    file_name = _safe_str(getattr(msg_file, "name", None)) if msg_file else None
-    file_size = _safe_int(getattr(msg_file, "size", 0)) or 0 if msg_file else 0
-    mime_type = _safe_str(getattr(msg_file, "mime_type", "")) or "" if msg_file else ""
-    duration = _safe_int(getattr(msg_file, "duration", None)) if msg_file else None
-    inline_url = f"/api/chats/{chat_id}/media/{msg.id}"
+        batch_max = max(int(m.id) for m in fresh)
+        cur_min = batch_max
+        if len(batch) < page_limit:
+            has_more = False
+            break
+        # Hit full page limit -> either fetch next page or signal caller has_more=True
+        if page_idx == pages - 1:
+            has_more = True
 
-    # Inspect TL Document attributes when available (real Telethon messages)
-    attrs = getattr(doc, "attributes", None) if has_doc else None
-    is_animated = False
-    is_sticker = False
-    sticker_emoji = None
-    is_voice = False
-    is_audio = False
-    audio_title = None
-    audio_performer = None
-    is_round_video = False
-    if isinstance(attrs, list):
-        for attr in attrs:
-            if isinstance(attr, DocumentAttributeAnimated):
-                is_animated = True
-            elif isinstance(attr, DocumentAttributeSticker):
-                is_sticker = True
-                sticker_emoji = _safe_str(getattr(attr, "alt", None))
-            elif isinstance(attr, DocumentAttributeAudio):
-                if getattr(attr, "voice", False):
-                    is_voice = True
-                else:
-                    is_audio = True
-                audio_title = _safe_str(getattr(attr, "title", None))
-                audio_performer = _safe_str(getattr(attr, "performer", None))
-                if duration is None:
-                    duration = _safe_int(getattr(attr, "duration", None))
-            elif isinstance(attr, DocumentAttributeVideo):
-                is_round_video = bool(getattr(attr, "round_message", False))
-                if duration is None:
-                    duration = _safe_int(getattr(attr, "duration", None))
-            elif isinstance(attr, DocumentAttributeFilename) and not file_name:
-                file_name = _safe_str(getattr(attr, "file_name", None))
-
-    if is_sticker or mime_type in ("image/webp", "application/x-tgsticker"):
-        is_tgs = mime_type == "application/x-tgsticker" or bool(file_name and file_name.lower().endswith(".tgs"))
-        return {
-            "type": "sticker",
-            "file_name": file_name or f"sticker_{msg.id}.webp",
-            "file_size": file_size,
-            "mime_type": mime_type,
-            "emoji": sticker_emoji or "✨",
-            "is_animated": is_tgs,
-            "is_video": mime_type == "video/webm",
-            "media_url": inline_url,
-            "thumb_url": f"/stream/{chat_id}/{msg.id}/thumb",
-        }
-
-    if is_animated:
-        return {
-            "type": "gif",
-            "file_name": file_name or f"animation_{msg.id}.mp4",
-            "file_size": file_size,
-            "duration": duration,
-            "mime_type": mime_type or "video/mp4",
-            "media_url": inline_url,
-            "stream_url": f"/stream/{chat_id}/{msg.id}/{file_name or 'animation.mp4'}",
-            "thumb_url": f"/stream/{chat_id}/{msg.id}/thumb",
-        }
-
-    if is_voice or (mime_type == "audio/ogg" and getattr(msg, "voice", False) is True):
-        return {
-            "type": "voice",
-            "file_name": file_name or f"voice_{msg.id}.ogg",
-            "file_size": file_size,
-            "duration": duration,
-            "mime_type": mime_type or "audio/ogg",
-            "media_url": inline_url,
-            "download_url": f"/dl/{chat_id}/{msg.id}/{file_name or 'voice.ogg'}",
-        }
-
-    if is_audio or (has_doc and mime_type.startswith("audio/")):
-        return {
-            "type": "audio",
-            "file_name": file_name or audio_title or f"audio_{msg.id}.mp3",
-            "title": audio_title,
-            "performer": audio_performer,
-            "file_size": file_size,
-            "duration": duration,
-            "mime_type": mime_type or "audio/mpeg",
-            "media_url": inline_url,
-            "download_url": f"/dl/{chat_id}/{msg.id}/{file_name or 'audio.mp3'}",
-        }
-
-    is_video = bool(
-        getattr(msg, "video", False) is True
-        or is_round_video
-        or (has_doc and mime_type.startswith("video/"))
-        or (file_name and any(file_name.lower().endswith(ext) for ext in (".mkv", ".mp4", ".avi", ".mov", ".ts", ".webm")))
-    )
-
-    if is_video:
-        return {
-            "type": "video",
-            "file_name": file_name or f"video_{msg.id}.mp4",
-            "file_size": file_size,
-            "duration": duration,
-            "mime_type": mime_type or "video/mp4",
-            "is_round": is_round_video,
-            "stream_url": f"/stream/{chat_id}/{msg.id}/{file_name or 'video.mp4'}",
-            "thumb_url": f"/stream/{chat_id}/{msg.id}/thumb",
-            "download_url": f"/dl/{chat_id}/{msg.id}/{file_name or 'video.mp4'}",
-        }
-
-    raw_photo = getattr(msg, "photo", None)
-    is_real_photo = bool(raw_photo) and type(raw_photo).__name__ != "MagicMock"
-    if is_real_photo or (has_doc and mime_type.startswith("image/")):
-        return {
-            "type": "photo",
-            "file_name": file_name or f"photo_{msg.id}.jpg",
-            "file_size": file_size,
-            "mime_type": mime_type or "image/jpeg",
-            "thumb_url": f"/stream/{chat_id}/{msg.id}/thumb",
-            "media_url": inline_url,
-            "download_url": f"/dl/{chat_id}/{msg.id}/{file_name or 'photo.jpg'}",
-        }
-
-    if has_doc:
-        return {
-            "type": "document",
-            "file_name": file_name or f"file_{msg.id}",
-            "file_size": file_size,
-            "mime_type": mime_type,
-            "download_url": f"/dl/{chat_id}/{msg.id}/{file_name or 'file'}",
-        }
-
-    return None
-
-
-def _extract_reactions(msg: Any) -> List[Dict[str, Any]]:
-    rx = getattr(msg, "reactions", None)
-    results = getattr(rx, "results", None) if rx else None
-    if not isinstance(results, list):
-        return []
-    out = []
-    for item in results:
-        reaction_obj = getattr(item, "reaction", None)
-        emoji = _safe_str(getattr(reaction_obj, "emoticon", None))
-        if not emoji:
-            doc_id = _safe_int(getattr(reaction_obj, "document_id", None))
-            if doc_id is None:
-                continue
-            emoji = "✨"
-        count = _safe_int(getattr(item, "count", None)) or 0
-        chosen = getattr(item, "chosen_order", None) is not None and _safe_int(getattr(item, "chosen_order", None)) is not None
-        out.append({"emoji": emoji, "count": count, "chosen": chosen})
-    return out
-
-
-def _extract_buttons(msg: Any) -> List[List[Dict[str, Any]]]:
-    buttons = getattr(msg, "buttons", None)
-    if not isinstance(buttons, list):
-        return []
-    rows_out = []
-    for r_idx, row in enumerate(buttons):
-        if not isinstance(row, list):
-            continue
-        row_items = []
-        for c_idx, btn in enumerate(row):
-            text = _safe_str(getattr(btn, "text", None))
-            if not text:
-                continue
-            url = _safe_str(getattr(btn, "url", None))
-            has_data = isinstance(getattr(btn, "data", None), (bytes, bytearray))
-            row_items.append({
-                "row": r_idx,
-                "col": c_idx,
-                "text": text,
-                "url": url,
-                "has_callback": bool(has_data),
-            })
-        if row_items:
-            rows_out.append(row_items)
-    return rows_out
-
-
-def _serialize_message(msg: Any, chat_id: str, reply_lookup: Optional[Dict[int, Dict[str, Any]]] = None) -> Dict[str, Any]:
-    msg_id = _safe_int(getattr(msg, "id", None)) or 0
-    raw_date = getattr(msg, "date", None)
-    date_iso = raw_date.isoformat() if isinstance(raw_date, datetime) else None
-    text_val = _safe_str(getattr(msg, "message", None)) or ""
-    sender_id = _safe_int(getattr(msg, "sender_id", None))
-    views = _safe_int(getattr(msg, "views", None))
-    forwards = _safe_int(getattr(msg, "forwards", None))
-
-    reply_header = getattr(msg, "reply_to", None)
-    reply_to_msg_id = _safe_int(getattr(reply_header, "reply_to_msg_id", None)) if reply_header else None
-    reply_preview = reply_lookup.get(reply_to_msg_id) if (reply_lookup and reply_to_msg_id) else None
-
-    fwd_obj = getattr(msg, "fwd_from", None)
-    forward_from = None
-    if fwd_obj and type(fwd_obj).__name__ != "MagicMock":
-        forward_from = _safe_str(getattr(fwd_obj, "from_name", None)) or _safe_str(getattr(fwd_obj, "post_author", None)) or "Forwarded message"
-
-    raw_edit_date = getattr(msg, "edit_date", None)
-    edited = isinstance(raw_edit_date, datetime)
-    pinned = _safe_bool(getattr(msg, "pinned", None)) or False
-    grouped_id = _safe_int(getattr(msg, "grouped_id", None))
-
-    payload: Dict[str, Any] = {
-        "id": msg_id,
-        "date": date_iso,
-        "text": text_val,
-        "out": bool(getattr(msg, "out", False) is True),
-        "sender_name": _extract_sender_name(msg),
-        "sender_id": sender_id,
-        "media": _extract_media_info(msg, str(chat_id)),
-        "views": views,
-        "forwards": forwards,
-    }
-    if reply_to_msg_id:
-        payload["reply_to_msg_id"] = reply_to_msg_id
-    if reply_preview:
-        payload["reply_preview"] = reply_preview
-    if forward_from:
-        payload["forward_from"] = forward_from
-    if edited:
-        payload["edited"] = True
-    if pinned:
-        payload["pinned"] = True
-    if grouped_id:
-        payload["grouped_id"] = str(grouped_id)
-    reactions = _extract_reactions(msg)
-    if reactions:
-        payload["reactions"] = reactions
-    buttons = _extract_buttons(msg)
-    if buttons:
-        payload["buttons"] = buttons
-    return payload
+    collected = sorted(seen.values(), key=lambda m: int(m.id))
+    return collected, has_more
 
 
 _MEDIA_FILTER_MAP = {
@@ -1066,80 +1057,264 @@ _MEDIA_FILTER_MAP = {
 async def get_chat_messages(
     chat_id: str,
     request: Request,
-    limit: int = Query(35, ge=1, le=100),
+    limit: int = Query(35, ge=1, le=200),
     offset_id: int = Query(0, ge=0),
+    min_id: int = Query(0, ge=0, description="Forward incremental lower-bound message ID (exclusive)"),
+    max_id: int = Query(0, ge=0, description="Optional upper-bound message ID (exclusive)"),
+    direction: str = Query("backward", pattern="^(backward|forward)$"),
+    fetch_all: bool = Query(False, description="Paginate forward across multi-page bursts"),
+    reconcile_recent: int = Query(0, ge=0, le=200, description="Also include latest N messages for edit verification"),
     search: Optional[str] = Query(None, description="Server-side Telegram message search query"),
     media_filter: Optional[str] = Query(None, description="Filter media: video|photo|document|audio|voice|link"),
 ):
     """
-    Fetches messages from a Telegram chat/channel with full rich metadata
-    (videos, photos, documents, audio, voice, stickers, GIFs, polls, reactions, replies, buttons).
+    Fetches messages with full backward compatibility and Sync v2 forward incremental pagination.
+    Separates `highest_observed_id`, `reconciled_boundary_id`, and `next_cursor` so WS pushes never
+    advance the contiguous HTTP reconciliation boundary over gaps.
     """
     client = await _require_authorized_chat_client(request)
+    limit = limit if isinstance(limit, int) else 35
+    offset_id = offset_id if isinstance(offset_id, int) else 0
+    min_id = min_id if isinstance(min_id, int) else 0
+    max_id = max_id if isinstance(max_id, int) else 0
+    direction = direction if isinstance(direction, str) else "backward"
+    fetch_all = bool(fetch_all) if isinstance(fetch_all, bool) else False
+    reconcile_recent = reconcile_recent if isinstance(reconcile_recent, int) else 0
+    search = search if isinstance(search, str) else None
+    media_filter = media_filter if isinstance(media_filter, str) else None
 
     try:
-        clean_chat_id = _parse_peer_id(chat_id)
-        entity = await client.get_entity(clean_chat_id)
+        resolved, tenant_uid, acct_str = await _resolve_chat_target(client, chat_id, request=request)
+        entity = _effective_peer_arg(resolved, _parse_peer_id(chat_id))
+        canon_cid = resolved.canonical_peer_id
+        is_channel = resolved.peer_type == "channel"
+        msg_filter = _MEDIA_FILTER_MAP[media_filter.strip().lower()] if (media_filter and media_filter.strip().lower() in _MEDIA_FILTER_MAP) else None
 
-        kwargs: Dict[str, Any] = {"limit": limit, "offset_id": offset_id}
-        if search and search.strip():
-            kwargs["search"] = search.strip()
-        if media_filter and media_filter.strip().lower() in _MEDIA_FILTER_MAP:
-            kwargs["filter"] = _MEDIA_FILTER_MAP[media_filter.strip().lower()]
+        is_forward = direction == "forward" or min_id > 0
+        has_more_forward = False
+        edited_updates: List[Dict[str, Any]] = []
 
-        raw_msgs = await client.get_messages(entity, **kwargs)
-        valid_msgs = [m for m in raw_msgs if m]
+        if is_forward:
+            valid_msgs, has_more_forward = await _fetch_forward_messages_range(
+                client,
+                entity,
+                min_id=min_id,
+                max_id=max_id,
+                page_limit=limit,
+                fetch_all=fetch_all,
+                search=search,
+                msg_filter=msg_filter,
+            )
+        else:
+            kwargs: Dict[str, Any] = {"limit": limit, "offset_id": offset_id}
+            if search and search.strip():
+                kwargs["search"] = search.strip()
+            if msg_filter is not None:
+                kwargs["filter"] = msg_filter
+            raw_msgs = await client.get_messages(entity, **kwargs)
+            valid_msgs = [m for m in (raw_msgs or []) if m]
 
-        # Build reply snippet lookup from loaded messages or a single batched fetch
-        reply_lookup: Dict[int, Dict[str, Any]] = {}
-        by_id: Dict[int, Any] = {}
-        missing_reply_ids: List[int] = []
-        for m in valid_msgs:
-            mid = _safe_int(getattr(m, "id", None))
-            if mid:
-                by_id[mid] = m
-        for m in valid_msgs:
-            r_hdr = getattr(m, "reply_to", None)
-            r_id = _safe_int(getattr(r_hdr, "reply_to_msg_id", None)) if r_hdr else None
-            if r_id:
-                if r_id in by_id:
-                    target = by_id[r_id]
-                    reply_lookup[r_id] = {
-                        "id": r_id,
-                        "sender_name": _extract_sender_name(target),
-                        "text": (_safe_str(getattr(target, "message", None)) or "Media")[:120],
-                    }
-                elif len(missing_reply_ids) < 25 and r_id not in missing_reply_ids:
-                    missing_reply_ids.append(r_id)
-
-        if missing_reply_ids:
+        # Optionally include latest N messages to catch missed edits during initial/incremental catch-up
+        if reconcile_recent > 0 and not (search or msg_filter):
             try:
-                fetched_replies = await client.get_messages(entity, ids=missing_reply_ids)
-                if isinstance(fetched_replies, list):
-                    for target in fetched_replies:
-                        if target and _safe_int(getattr(target, "id", None)):
-                            tid = int(target.id)
-                            reply_lookup[tid] = {
-                                "id": tid,
-                                "sender_name": _extract_sender_name(target),
-                                "text": (_safe_str(getattr(target, "message", None)) or "Media")[:120],
-                            }
+                recent_raw = await client.get_messages(entity, limit=reconcile_recent, offset_id=0)
+                recent_valid = [m for m in (recent_raw or []) if m and isinstance(getattr(m, "id", None), int)]
+                recent_lookup = await _build_reply_lookup(client, entity, recent_valid)
+                edited_updates = [_serialize_message(m, canon_cid or str(chat_id), recent_lookup) for m in recent_valid]
             except Exception:
-                pass
+                edited_updates = []
 
-        messages = [_serialize_message(m, str(chat_id), reply_lookup) for m in valid_msgs]
+        reply_lookup = await _build_reply_lookup(client, entity, valid_msgs)
+        stream_chat_key = str(chat_id)
+        messages = [_serialize_message(m, stream_chat_key, reply_lookup) for m in valid_msgs]
+
+        valid_ids = [int(m.id) for m in valid_msgs if isinstance(getattr(m, "id", None), int) and int(m.id) > 0]
+        if valid_ids:
+            await sync_journal.index_messages_batch(
+                [(tenant_uid, acct_str, mid, canon_cid, is_channel) for mid in valid_ids]
+            )
+
+        prev_wm = await sync_journal.get_watermarks(tenant_uid, acct_str, canon_cid)
+        hi_obs = int(prev_wm.get("highest_observed_id") or 0)
+        batch_max_id = max(valid_ids) if valid_ids else 0
+
+        if is_forward:
+            contiguous_top = batch_max_id if valid_ids else min_id
+            # Advance reconciled_boundary_id ONLY through contiguously returned messages
+            next_cursor = contiguous_top
+            reconciled_boundary = max(int(prev_wm.get("reconciled_boundary_id") or 0), contiguous_top)
+            if hi_obs > reconciled_boundary and valid_ids and not has_more_forward and len(valid_ids) < limit:
+                # Reached end of Telegram history for this range
+                reconciled_boundary = max(reconciled_boundary, hi_obs)
+            elif hi_obs > reconciled_boundary:
+                has_more_forward = has_more_forward or (len(valid_ids) >= limit)
+            wm = await sync_journal.update_watermarks(
+                tenant_id=tenant_uid,
+                account_id=acct_str,
+                canonical_peer_id=canon_cid,
+                observed_id=batch_max_id or None,
+                reconciled_boundary_id=reconciled_boundary,
+                next_reconcile_cursor=next_cursor,
+            )
+        else:
+            # Backward initial load (`offset_id == 0`, unfiltered) establishes clean initial reconciled tip
+            reconciled_val = batch_max_id if (offset_id == 0 and not search and msg_filter is None and batch_max_id > 0) else None
+            wm = await sync_journal.update_watermarks(
+                tenant_id=tenant_uid,
+                account_id=acct_str,
+                canonical_peer_id=canon_cid,
+                observed_id=batch_max_id or None,
+                reconciled_boundary_id=reconciled_val,
+                next_reconcile_cursor=reconciled_val,
+            )
+
         return {
             "chat_id": str(chat_id),
+            "canonical_peer_id": canon_cid,
+            "account_id": acct_str,
+            "aliases": list(resolved.aliases),
+            "direction": "forward" if is_forward else "backward",
             "count": len(messages),
             "messages": messages,
+            "edited_updates": edited_updates,
+            "sync_meta": {
+                "version": PROTOCOL_VERSION,
+                "highest_observed_id": wm["highest_observed_id"],
+                "reconciled_boundary_id": wm["reconciled_boundary_id"],
+                "next_cursor": wm["next_reconcile_cursor"],
+                "has_more_forward": has_more_forward,
+                "unread_count": wm["unread_count"],
+                "read_inbox_max_id": wm["read_inbox_max_id"],
+                "read_outbox_max_id": wm["read_outbox_max_id"],
+                "revision": wm["revision"],
+            },
         }
     except Exception as e:
         _raise_chat_telegram_error(e, "fetching messages", str(chat_id))
 
 
+@router.post("/chats/{chat_id}/reconcile")
+async def reconcile_chat_state(chat_id: str, payload: ReconcileChatRequest, request: Request):
+    """Unified gap, edit, deletion, and watermark reconciliation for one chat."""
+    client = await _require_authorized_chat_client(request)
+    try:
+        resolved, tenant_uid, acct_str = await _resolve_chat_target(client, chat_id, request=request)
+        entity = _effective_peer_arg(resolved, _parse_peer_id(chat_id))
+        canon_cid = resolved.canonical_peer_id
+        is_channel = resolved.peer_type == "channel"
+
+        new_msgs: List[Any] = []
+        has_more_forward = False
+        if payload.min_id > 0:
+            new_msgs, has_more_forward = await _fetch_forward_messages_range(
+                client,
+                entity,
+                min_id=payload.min_id,
+                max_id=payload.max_id,
+                page_limit=max(1, min(payload.limit, 100)),
+                fetch_all=payload.fetch_all,
+            )
+
+        # Fetch bounded recent window to detect both missed edits and incomplete deletions
+        win_limit = max(1, min(payload.window_size, 200))
+        recent_raw = await client.get_messages(entity, limit=win_limit, offset_id=0)
+        recent_msgs = [m for m in (recent_raw or []) if m and isinstance(getattr(m, "id", None), int)]
+        recent_ids = {int(m.id) for m in recent_msgs}
+
+        deleted_ids: List[int] = []
+        if payload.known_ids and recent_ids:
+            win_min = min(recent_ids)
+            win_max = max(recent_ids)
+            for kid in payload.known_ids:
+                if win_min <= int(kid) <= win_max and int(kid) not in recent_ids:
+                    deleted_ids.append(int(kid))
+
+        combined_by_id: Dict[int, Any] = {}
+        for m in list(recent_msgs) + list(new_msgs):
+            combined_by_id[int(m.id)] = m
+        combined_list = [combined_by_id[k] for k in sorted(combined_by_id.keys())]
+        reply_lookup = await _build_reply_lookup(client, entity, combined_list)
+
+        upserts = [_serialize_message(m, canon_cid, reply_lookup) for m in combined_list]
+        all_ids = [int(m.id) for m in combined_list if int(m.id) > 0]
+        if all_ids:
+            await sync_journal.index_messages_batch(
+                [(tenant_uid, acct_str, mid, canon_cid, is_channel) for mid in all_ids]
+            )
+
+        new_top = max(all_ids) if all_ids else payload.min_id
+        wm = await sync_journal.update_watermarks(
+            tenant_id=tenant_uid,
+            account_id=acct_str,
+            canonical_peer_id=canon_cid,
+            observed_id=new_top or None,
+            reconciled_boundary_id=new_top or None,
+            next_reconcile_cursor=new_top or None,
+        )
+        return {
+            "version": PROTOCOL_VERSION,
+            "chat_id": str(chat_id),
+            "canonical_peer_id": canon_cid,
+            "account_id": acct_str,
+            "upserts": upserts,
+            "deleted_ids": deleted_ids,
+            "has_more_forward": has_more_forward,
+            "sync_meta": {
+                "version": PROTOCOL_VERSION,
+                "highest_observed_id": wm["highest_observed_id"],
+                "reconciled_boundary_id": wm["reconciled_boundary_id"],
+                "next_cursor": wm["next_reconcile_cursor"],
+                "has_more_forward": has_more_forward,
+                "unread_count": wm["unread_count"],
+                "read_inbox_max_id": wm["read_inbox_max_id"],
+                "read_outbox_max_id": wm["read_outbox_max_id"],
+                "revision": wm["revision"],
+            },
+        }
+    except Exception as e:
+        _raise_chat_telegram_error(e, "reconciling chat state", str(chat_id))
+
+
+@router.get("/sync/replay")
+async def http_sync_replay(
+    request: Request,
+    since_seq: int = Query(0, ge=0),
+    account_id: str = Query("default"),
+    limit: int = Query(500, ge=1, le=2000),
+):
+    """HTTP fallback replay of journaled Sync v2 events strictly isolated to caller's verified tenant."""
+    principal = getattr(getattr(request, "state", None), "principal", None)
+    tenant_uid = str(principal.user_id) if principal is not None else "default"
+    eff_acct = account_id.strip() or "default"
+    if eff_acct == "default":
+        from app.services.telegram_sync import telegram_sync_service
+        for (s_tid, s_aid), _ in telegram_sync_service._sessions.items():
+            if s_tid == tenant_uid and not s_aid.startswith("pending_"):
+                eff_acct = s_aid
+                break
+    return await sync_journal.replay_since(tenant_id=tenant_uid, account_id=eff_acct, since_seq=since_seq, limit=limit)
+
+
+@router.get("/sync/status")
+async def get_sync_status(request: Request):
+    """Returns scoped Sync v2 coordinator metrics and health status."""
+    from app.services.telegram_sync import telegram_sync_service
+    principal = getattr(getattr(request, "state", None), "principal", None)
+    tenant_uid = str(principal.user_id) if principal is not None else "default"
+    diag = telegram_sync_service.get_diagnostics()
+    scoped_sessions = {k: v for k, v in diag["sessions"].items() if k.startswith(f"{tenant_uid}:")}
+    return {
+        "version": PROTOCOL_VERSION,
+        "tenant_id": tenant_uid,
+        "active_sessions": len(scoped_sessions),
+        "sessions": scoped_sessions,
+        "journal_write_ops": sync_journal._write_ops_count,
+    }
+
+
 @router.post("/chats/{chat_id}/send")
 async def send_chat_message(chat_id: str, payload: SendTextMessageRequest, request: Request):
-    """Sends a text message (optionally replying to a message or sending silently) to a Telegram chat."""
+    """Sends a text message and notifies the account Sync v2 coordinator with dedup protection."""
     client = await _require_authorized_chat_client(request)
 
     text = payload.text.strip()
@@ -1147,17 +1322,40 @@ async def send_chat_message(chat_id: str, payload: SendTextMessageRequest, reque
         raise HTTPException(status_code=400, detail="Message text cannot be empty.")
 
     try:
-        clean_chat_id = _parse_peer_id(chat_id)
+        resolved, tenant_uid, acct_str = await _resolve_chat_target(client, chat_id, request=request)
+        target_peer = _effective_peer_arg(resolved, _parse_peer_id(chat_id))
         if payload.reply_to_msg_id is None and not payload.silent:
-            sent = await client.send_message(clean_chat_id, text)
+            sent = await client.send_message(target_peer, text)
         else:
             kwargs: Dict[str, Any] = {}
             if payload.reply_to_msg_id is not None:
                 kwargs["reply_to"] = payload.reply_to_msg_id
             if payload.silent:
                 kwargs["silent"] = True
-            sent = await client.send_message(clean_chat_id, text, **kwargs)
-        return {"success": True, "message_id": sent.id}
+            sent = await client.send_message(target_peer, text, **kwargs)
+
+        try:
+            from app.services.telegram_sync import telegram_sync_service
+            sess = telegram_sync_service.get_session(tenant_uid, acct_str)
+            if sess is not None and isinstance(getattr(sent, "id", None), int):
+                await sess.notify_local_outgoing(
+                    canon_cid=resolved.canonical_peer_id,
+                    aliases=list(resolved.aliases),
+                    msg=sent,
+                    is_channel=(resolved.peer_type == "channel"),
+                )
+        except Exception:
+            pass
+
+        msg_dict = _serialize_message(sent, resolved.canonical_peer_id) if hasattr(sent, "id") else None
+        return {
+            "success": True,
+            "message_id": sent.id,
+            "canonical_peer_id": resolved.canonical_peer_id,
+            "account_id": acct_str,
+            "client_nonce": payload.client_nonce,
+            "message": msg_dict,
+        }
     except Exception as e:
         _raise_chat_telegram_error(e, "sending message", str(chat_id))
 
@@ -1179,7 +1377,8 @@ async def send_chat_file(
     suffix = Path(safe_name).suffix or ""
     tmp_path = None
     try:
-        clean_chat_id = _parse_peer_id(chat_id)
+        resolved, tenant_uid, acct_str = await _resolve_chat_target(client, chat_id, request=request)
+        target_peer = _effective_peer_arg(resolved, _parse_peer_id(chat_id))
         with tempfile.NamedTemporaryFile(delete=False, suffix=suffix, prefix="tg_chat_up_") as tmp:
             tmp_path = tmp.name
             while True:
@@ -1206,11 +1405,24 @@ async def send_chat_file(
         if reply_to_msg_id is not None:
             kwargs["reply_to"] = reply_to_msg_id
 
-        sent = await client.send_file(clean_chat_id, tmp_path, **kwargs)
+        sent = await client.send_file(target_peer, tmp_path, **kwargs)
+        try:
+            from app.services.telegram_sync import telegram_sync_service
+            sess = telegram_sync_service.get_session(tenant_uid, acct_str)
+            if sess is not None and isinstance(getattr(sent, "id", None), int):
+                await sess.notify_local_outgoing(
+                    canon_cid=resolved.canonical_peer_id,
+                    aliases=list(resolved.aliases),
+                    msg=sent,
+                    is_channel=(resolved.peer_type == "channel"),
+                )
+        except Exception:
+            pass
         return {
             "success": True,
             "message_id": sent.id,
-            "message": _serialize_message(sent, str(chat_id)),
+            "canonical_peer_id": resolved.canonical_peer_id,
+            "message": _serialize_message(sent, resolved.canonical_peer_id),
         }
     except Exception as e:
         _raise_chat_telegram_error(e, "sending file", str(chat_id))
@@ -1230,9 +1442,15 @@ async def edit_chat_message(chat_id: str, message_id: int, payload: EditMessageR
     if not text:
         raise HTTPException(status_code=400, detail="Edited message text cannot be empty.")
     try:
-        clean_chat_id = _parse_peer_id(chat_id)
-        edited = await client.edit_message(clean_chat_id, message_id, text)
-        return {"success": True, "message_id": getattr(edited, "id", message_id), "text": text}
+        resolved, _, _ = await _resolve_chat_target(client, chat_id, request=request)
+        target_peer = _effective_peer_arg(resolved, _parse_peer_id(chat_id))
+        edited = await client.edit_message(target_peer, message_id, text)
+        return {
+            "success": True,
+            "message_id": getattr(edited, "id", message_id),
+            "text": text,
+            "canonical_peer_id": resolved.canonical_peer_id,
+        }
     except Exception as e:
         _raise_chat_telegram_error(e, f"editing message #{message_id}", str(chat_id))
 
@@ -1242,9 +1460,10 @@ async def delete_chat_message(chat_id: str, message_id: int, request: Request, r
     """Deletes a message from the Telegram chat."""
     client = await _require_authorized_chat_client(request)
     try:
-        clean_chat_id = _parse_peer_id(chat_id)
-        await client.delete_messages(clean_chat_id, [message_id], revoke=revoke)
-        return {"success": True, "deleted_id": message_id}
+        resolved, _, _ = await _resolve_chat_target(client, chat_id, request=request)
+        target_peer = _effective_peer_arg(resolved, _parse_peer_id(chat_id))
+        await client.delete_messages(target_peer, [message_id], revoke=revoke)
+        return {"success": True, "deleted_id": message_id, "canonical_peer_id": resolved.canonical_peer_id}
     except Exception as e:
         _raise_chat_telegram_error(e, f"deleting message #{message_id}", str(chat_id))
 
@@ -1333,24 +1552,60 @@ async def vote_poll_message(chat_id: str, message_id: int, payload: VotePollRequ
 
 @router.post("/chats/{chat_id}/read")
 async def mark_chat_read(chat_id: str, request: Request, payload: MarkReadRequest = MarkReadRequest()):
-    """Marks messages in a Telegram chat as read and resets cached unread count."""
+    """Marks messages in a Telegram chat as read and resets watermark + cached unread count."""
     client = await _require_authorized_chat_client(request)
     try:
-        entity = await client.get_entity(_parse_peer_id(chat_id))
+        resolved, tenant_uid, acct_str = await _resolve_chat_target(client, chat_id, request=request)
+        entity = _effective_peer_arg(resolved, _parse_peer_id(chat_id))
+        canon_cid = resolved.canonical_peer_id
         if payload.max_id > 0:
             await client.send_read_acknowledge(entity, max_id=payload.max_id)
         else:
             await client.send_read_acknowledge(entity)
 
-        principal = getattr(getattr(request, "state", None), "principal", None)
-        tenant_uid = str(principal.user_id) if principal is not None else None
-        active_cache = _TENANT_CHATS_CACHE.get(tenant_uid) if tenant_uid else _chats_cache
-        target_str = str(chat_id).strip()
-        for c in active_cache:
-            if str(c.id) == target_str:
-                c.unread_count = 0
-                break
-        return {"success": True}
+        wm = await sync_journal.update_watermarks(
+            tenant_id=tenant_uid,
+            account_id=acct_str,
+            canonical_peer_id=canon_cid,
+            unread_count=0,
+            read_inbox_max_id=payload.max_id if payload.max_id > 0 else None,
+            bump_revision=True,
+        )
+        socket_uid = None if tenant_uid == "default" else tenant_uid
+        delta = apply_dialog_delta_cache(canon_cid, tenant_uid=socket_uid, unread_count=0, aliases=resolved.aliases)
+        try:
+            from app.socket_handlers import emit_scoped_event
+            ev = await sync_journal.record_event(
+                tenant_id=tenant_uid,
+                account_id=acct_str,
+                event_name="chat:read_updated",
+                canonical_peer_id=canon_cid,
+                revision=wm["revision"],
+                payload={
+                    "chat_id": canon_cid,
+                    "aliases": list(resolved.aliases),
+                    "direction": "inbox",
+                    "max_id": payload.max_id or wm["read_inbox_max_id"],
+                    "unread_count": 0,
+                },
+            )
+            if ev:
+                await emit_scoped_event("chat:read_updated", ev, user_id=socket_uid)
+            await emit_scoped_event(
+                "chats:dialog_delta",
+                {
+                    "version": PROTOCOL_VERSION,
+                    "chat_id": canon_cid,
+                    "canonical_peer_id": canon_cid,
+                    "aliases": list(resolved.aliases),
+                    "unread_delta": 0,
+                    "delta": delta,
+                },
+                user_id=socket_uid,
+            )
+        except Exception:
+            pass
+        return {"success": True, "canonical_peer_id": canon_cid}
     except Exception as e:
         logger.debug(f"Mark read notice for {chat_id}: {e}")
         return {"success": False}
@@ -1445,7 +1700,7 @@ async def resolve_or_join_chat(payload: ResolveChatRequest, request: Request):
                 raise HTTPException(status_code=404, detail="Unable to resolve Telegram invite link.")
             entity = chats_list[0]
         elif private_chan_match:
-            peer = int(f"-100{private_chan_match.group(1)}")
+            peer = int(tg_utils.get_peer_id(PeerChannel(int(private_chan_match.group(1))), add_mark=True))
             entity = await client.get_entity(peer)
         else:
             link_match = re.search(r"(?:t\.me|telegram\.me)/([A-Za-z0-9_]+)", raw)

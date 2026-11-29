@@ -444,12 +444,11 @@ async def handle_proxy_download(
         raise HTTPException(status_code=500, detail=f"Telegram client error: {str(e)}")
 
     clean_chat_id: Union[int, str] = chat_id
-    my_id = None
-    if tenant_user_id is None:
+    from app.services.peer_identity import resolve_authorized_account_id
+    my_id = await resolve_authorized_account_id(client, allow_rpc=False)
+    if not my_id and tenant_user_id is None:
         my_info = TelegramClientManager.get_cached_me() or {}
         my_id = my_info.get("id")
-    else:
-        my_id = getattr(getattr(client, "session", None), "user_id", None)
     if chat_id == "me" or (my_id and str(chat_id) in (str(my_id), f"-100{my_id}")):
         clean_chat_id = "me"
     else:

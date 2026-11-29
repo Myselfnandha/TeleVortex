@@ -550,8 +550,10 @@ class StreamEngine:
             active_clients = [client] if client else (active_clients or [client])
 
         worker_file_locs = {id(client): file_loc}
+        from app.services.peer_identity import get_cached_account_id
+        acct_id = get_cached_account_id(client)
         is_saved_messages = str(chat_id).lower() == "me" or (
-            hasattr(client, "session") and str(chat_id) == str(getattr(client.session, "user_id", ""))
+            acct_id is not None and str(chat_id) == str(acct_id)
         )
 
         if not is_saved_messages and len(active_clients) > 1 and get_fresh_message_fn:
@@ -564,7 +566,7 @@ class StreamEngine:
             for sec_client in active_clients:
                 if sec_client is client:
                     continue
-                sec_uid = getattr(getattr(sec_client, "session", None), "user_id", None) or id(sec_client)
+                sec_uid = get_cached_account_id(sec_client) or getattr(sec_client, "_turbo_slot", None) or id(sec_client)
                 wcache_key = (sec_uid, str(chat_id), int(message_id), fn_id)
                 cached_entry = self._worker_loc_cache.get(wcache_key)
                 if cached_entry and cached_entry[1] > now_mono:
@@ -924,9 +926,10 @@ class StreamEngine:
                         RecoveryReason,
                         ConnectionState,
                     )
+                    from app.services.peer_identity import get_cached_account_id
                     scope = RecoveryScope(
                         tenant_id=str(tenant_id),
-                        account_id=str(account_id or getattr(getattr(worker_client, "session", None), "user_id", "default")),
+                        account_id=str(account_id or get_cached_account_id(worker_client) or getattr(worker_client, "_turbo_slot", None) or "default"),
                         dc_id=dc_id,
                         transport="telethon"
                     )

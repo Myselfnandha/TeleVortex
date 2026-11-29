@@ -217,6 +217,16 @@ async def connect(sid, environ, auth=None):
         await sio.emit("sniffer:status", sniffer_service.get_status(), room=sid)
         await sio.emit("sniffer:feed_snapshot", sniffer_service.recent_feed, room=sid)
 
+    await sio.emit(
+        "sync:hello",
+        {
+            "version": 2,
+            "room": f"user_{principal.user_id}" if principal else "legacy_admin",
+            "tenant_id": str(principal.user_id) if principal else "default",
+        },
+        room=sid,
+    )
+
 
 async def _get_authorized_socket_session(sid: str) -> Optional[Dict[str, Any]]:
     try:
@@ -226,6 +236,44 @@ async def _get_authorized_socket_session(sid: str) -> Optional[Dict[str, Any]]:
     except Exception:
         pass
     return None
+
+
+@sio.event
+async def sync_resume(sid, data: Any = None):
+    """Server-authoritative event journal replay strictly isolated to the socket's authenticated tenant."""
+    sess = await _get_authorized_socket_session(sid)
+    if not sess:
+        return {"reconcile_required": True, "reason": "unauthorized", "events": []}
+
+    tenant_id = str(sess["user_id"]) if sess.get("user_id") else "default"
+    since_seq = 0
+    account_id = "default"
+    if isinstance(data, dict):
+        try:
+            since_seq = max(0, int(data.get("since_seq", 0) or 0))
+        except (TypeError, ValueError):
+            since_seq = 0
+        raw_acc = data.get("account_id")
+        if raw_acc is not None and str(raw_acc).strip():
+            account_id = str(raw_acc).strip()
+
+    from app.services.sync_journal import sync_journal
+    if account_id == "default":
+        from app.services.telegram_sync import telegram_sync_service
+        for (s_tid, s_aid), _ in telegram_sync_service._sessions.items():
+            if s_tid == tenant_id and not s_aid.startswith("pending_"):
+                account_id = s_aid
+                break
+
+    replay = await sync_journal.replay_since(
+        tenant_id=tenant_id,
+        account_id=account_id,
+        since_seq=since_seq,
+    )
+    replay["tenant_id"] = tenant_id
+    replay["account_id"] = account_id
+    await sio.emit("sync:replay_batch", replay, room=sid)
+    return replay
 
 
 def _can_access_task(sess: Dict[str, Any], task_user_id: Any) -> bool:

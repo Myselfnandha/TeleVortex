@@ -831,8 +831,15 @@ class TelegramClientManager:
                         connection_retries=None,  # Infinite retries so network drops never permanently kill client
                         retry_delay=3,
                         auto_reconnect=True,
-                        timeout=15  # 15s: must be below VLC's HTTP timeout (~10-15s) to fail fast
+                        timeout=15,  # 15s: must be below VLC's HTTP timeout (~10-15s) to fail fast
+                        receive_updates=True,
+                        catch_up=True,
                     )
+                    try:
+                        from app.services.telegram_sync import telegram_sync_service
+                        telegram_sync_service.attach_to_client(cls._client, trigger_catch_up=False)
+                    except Exception:
+                        pass
 
                 was_ready = cls._is_ready
                 if not cls._client.is_connected():
@@ -916,12 +923,14 @@ class TelegramClientManager:
                                     "username": getattr(me, "username", None),
                                     "is_premium": is_prem
                                 }
+                                if getattr(me, "id", None):
+                                    setattr(cls._client, "_cached_self_user_id", int(me.id))
                                 cls.sync_tier_limits()
                                 logger.info(f"Telegram user client authorized as: {getattr(me, 'first_name', '')} (@{getattr(me, 'username', 'N/A')}, Premium: {is_prem})")
                                 try:
                                     from app.services.telegram_sync import telegram_sync_service
                                     from app.services.series_tracker import series_tracker
-                                    telegram_sync_service.attach_to_client(cls._client)
+                                    telegram_sync_service.attach_to_client(cls._client, account_id=getattr(me, "id", None), trigger_catch_up=True)
                                     series_tracker.attach_to_client(cls._client)
                                 except Exception:
                                     pass
@@ -956,6 +965,11 @@ class TelegramClientManager:
     async def reconnect_primary(cls, timeout: float = 15.0) -> bool:
         async with cls._lock:
             if cls._client:
+                try:
+                    from app.services.telegram_sync import telegram_sync_service
+                    await telegram_sync_service.detach_client(cls._client, clear_scope_state=False)
+                except Exception:
+                    pass
                 try:
                     await sender_pool.disconnect_all(cls._client)
                 except Exception:
@@ -1346,6 +1360,12 @@ class TelegramClientManager:
         if cls._qr_wait_task and not cls._qr_wait_task.done():
             cls._qr_wait_task.cancel()
         async with cls._lock:
+            if cls._client:
+                try:
+                    from app.services.telegram_sync import telegram_sync_service
+                    await telegram_sync_service.detach_client(cls._client, clear_scope_state=True)
+                except Exception:
+                    pass
             if cls._client and cls._client.is_connected():
                 try:
                     await cls._client.log_out()
@@ -1409,9 +1429,12 @@ class TelegramClientManager:
                         connection_retries=None,
                         retry_delay=3,
                         auto_reconnect=True,
-                        timeout=15
+                        timeout=15,
+                        receive_updates=False,
+                        catch_up=False,
                     )
                     cls._secondary_client._is_secondary_client = True
+                    cls._secondary_client._download_only = True
 
                 if not cls._secondary_client.is_connected():
                     if getattr(cls, "_secondary_connect_backoff_until", 0.0) > time.monotonic():
@@ -1572,8 +1595,11 @@ class TelegramClientManager:
                     retry_delay=2,
                     auto_reconnect=True,
                     timeout=15,
+                    receive_updates=False,
+                    catch_up=False,
                 )
                 client._is_secondary_client = True
+                client._download_only = True
                 client._turbo_slot = slot
                 cls._extra_clients[slot] = client
             else:
@@ -1765,17 +1791,27 @@ class TelegramClientManager:
         if slot == 1:
             cls._persist_authorized_session(auth_client, SESSION_FILE_PATH, slot=1)
             auth_client._is_secondary_client = False
+            auth_client._download_only = False
             auth_client._turbo_slot = 1
+            if getattr(profile, "get", None) and profile.get("id"):
+                setattr(auth_client, "_cached_self_user_id", int(profile["id"]))
             if cls._client and cls._client is not auth_client:
+                try:
+                    from app.services.telegram_sync import telegram_sync_service
+                    await telegram_sync_service.detach_client(cls._client, clear_scope_state=True)
+                except Exception:
+                    pass
                 await cls._close_client_safely(cls._client)
             cls._client = auth_client
             cls._cached_me = None
             cls._is_ready = True
             me_info = await cls.get_me_info() or profile
+            if me_info and me_info.get("id"):
+                setattr(auth_client, "_cached_self_user_id", int(me_info["id"]))
             try:
                 from app.services.telegram_sync import telegram_sync_service
                 from app.services.series_tracker import series_tracker
-                telegram_sync_service.attach_to_client(auth_client)
+                telegram_sync_service.attach_to_client(auth_client, account_id=(me_info or {}).get("id"), trigger_catch_up=True)
                 series_tracker.attach_to_client(auth_client)
             except Exception:
                 pass
@@ -2497,6 +2533,11 @@ class TelegramClientManager:
         async with cls._lock:
             if cls._client is not None:
                 logger.info("Disconnecting Telethon user client...")
+                try:
+                    from app.services.telegram_sync import telegram_sync_service
+                    await telegram_sync_service.detach_client(cls._client, clear_scope_state=False)
+                except Exception:
+                    pass
                 try:
                     if cls._client.is_connected():
                         await cls._client.disconnect()

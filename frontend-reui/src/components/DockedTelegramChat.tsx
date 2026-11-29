@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { ChatInfo, ChatItem, ChatMessage, CinemaVideo } from '@/types';
 import { api, toContextualError } from '@/services/api';
 import { socketService } from '@/services/socket';
+import { chatSyncStore, useSyncStoreVersion, useThreadSyncState } from '@/services/chatSyncStore';
 import { useApp } from '@/context/AppContext';
 import { formatBytes } from '@/lib/formatters';
 import { safeCopyToClipboard } from '@/lib/clipboard';
@@ -70,11 +71,6 @@ interface LightboxPhoto {
 const QUICK_REACTIONS = ['👍', '❤️', '🔥', '😂', '👏', '😢', '🎉', '🤔'];
 const COMPOSER_EMOJIS = ['😀', '😂', '❤️', '🔥', '👍', '🎉', '😍', '🤔', '👏', '😭', '🙏', '✨', '⚡', '🎬', '🎧', '📎'];
 
-const normalizeId = (id: string | number | undefined | null): string => {
-  if (id === undefined || id === null) return '';
-  return String(id).trim().replace(/^-100/, '').replace(/^-/, '');
-};
-
 const getDateDivider = (isoDate?: string | null): string => {
   if (!isoDate) return '';
   const d = new Date(isoDate);
@@ -113,13 +109,20 @@ export const DockedTelegramChat: React.FC<DockedTelegramChatProps> = ({
   showExpandControl = true,
 }) => {
   const { addToast, v3User } = useApp();
-  const [messages, setMessages] = useState<ChatMessage[]>([]);
+  useSyncStoreVersion();
+  const { scopeKey } = chatSyncStore.resolveScopeForChat(chat);
+  const thread = useThreadSyncState(chat);
+  const syncHealth = chatSyncStore.getSyncHealth();
+  const effectiveChatId = chat.canonical_peer_id ?? chat.id;
+
+  const [filteredMessages, setFilteredMessages] = useState<ChatMessage[]>([]);
+  const [filteredHasMore, setFilteredHasMore] = useState(false);
+  const [filteredLoading, setFilteredLoading] = useState(false);
   const [chatInfo, setChatInfo] = useState<ChatInfo | null>(null);
   const [loadingInfo, setLoadingInfo] = useState(false);
   const [showInfo, setShowInfo] = useState(false);
-  const [loading, setLoading] = useState(false);
+  const [localLoading, setLocalLoading] = useState(false);
   const [loadingOlder, setLoadingOlder] = useState(false);
-  const [hasMore, setHasMore] = useState(false);
   const [errorInfo, setErrorInfo] = useState<ContextualErrorInfo | null>(null);
 
   const [inputText, setInputText] = useState('');
@@ -154,6 +157,18 @@ export const DockedTelegramChat: React.FC<DockedTelegramChatProps> = ({
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const composerRef = useRef<HTMLTextAreaElement | null>(null);
   const activeChatIdRef = useRef<string | number>(chat.id);
+  const showScrollBottomRef = useRef(false);
+  useEffect(() => {
+    showScrollBottomRef.current = showScrollBottom;
+  }, [showScrollBottom]);
+
+  const isFilteredView = Boolean(serverSearchQuery.trim() || mediaFilter !== 'all');
+  const messages = useMemo(
+    () => (isFilteredView ? filteredMessages : thread.orderedMessages),
+    [isFilteredView, filteredMessages, thread.orderedMessages]
+  );
+  const hasMore = isFilteredView ? filteredHasMore : thread.hasMoreOlder;
+  const loading = isFilteredView ? filteredLoading : localLoading && messages.length === 0;
 
   const PAGE_SIZE = 40;
 
@@ -164,21 +179,54 @@ export const DockedTelegramChat: React.FC<DockedTelegramChatProps> = ({
       searchTerm = serverSearchQuery,
       filterType: ChatMediaFilterType = mediaFilter
     ) => {
+      const targetScope = chatSyncStore.resolveScopeForChat({
+        id: chatId,
+        type: chat.type,
+        canonical_peer_id: chat.canonical_peer_id,
+        account_id: chat.account_id,
+        aliases: chat.aliases,
+      }).scopeKey;
+      const mfParam = filterType !== 'all' ? filterType : undefined;
+      const hasFilter = Boolean((searchTerm || '').trim() || mfParam);
+
       if (!silent) {
-        setLoading(true);
+        if (hasFilter) setFilteredLoading(true);
+        else setLocalLoading(true);
         setErrorInfo(null);
       }
+
       try {
-        const mfParam = filterType !== 'all' ? filterType : undefined;
-        const res = await api.getChatMessages(chatId, PAGE_SIZE, 0, searchTerm || undefined, mfParam);
+        if (hasFilter) {
+          const res = await api.getChatMessages(chatId, PAGE_SIZE, 0, searchTerm || undefined, mfParam);
+          if (String(activeChatIdRef.current) !== String(chatId)) return;
+          const chronological = [...(res.messages || [])].reverse();
+          setFilteredMessages(chronological);
+          setFilteredHasMore((res.messages || []).length >= PAGE_SIZE);
+          if (!silent) {
+            setTimeout(() => {
+              bottomRef.current?.scrollIntoView({ behavior: 'auto' });
+              setShowScrollBottom(false);
+            }, 60);
+          }
+          return;
+        }
+
+        // Incremental reconcile if already loaded; initial window otherwise (never overwrites scrollback)
+        if (chatSyncStore.getThread(targetScope).initialLoaded && silent) {
+          await chatSyncStore.reconcileThread(targetScope, 'manual_silent');
+          return;
+        }
+
+        const res = await api.getChatMessages(chatId, PAGE_SIZE, 0, undefined, undefined, {
+          reconcileRecent: 40,
+        });
         if (String(activeChatIdRef.current) !== String(chatId)) return;
-        const chronological = [...(res.messages || [])].reverse();
-        setMessages(chronological);
-        setHasMore((res.messages || []).length >= PAGE_SIZE);
+        chatSyncStore.applyMessagesResponse(targetScope, res);
         if (!silent) {
           setTimeout(() => {
             bottomRef.current?.scrollIntoView({ behavior: 'auto' });
             setShowScrollBottom(false);
+            chatSyncStore.clearNewJumpCounter(targetScope);
           }, 60);
         }
       } catch (err: any) {
@@ -188,11 +236,12 @@ export const DockedTelegramChat: React.FC<DockedTelegramChatProps> = ({
         }
       } finally {
         if (!silent && String(activeChatIdRef.current) === String(chatId)) {
-          setLoading(false);
+          setFilteredLoading(false);
+          setLocalLoading(false);
         }
       }
     },
-    [serverSearchQuery, mediaFilter, chat.name]
+    [serverSearchQuery, mediaFilter, chat.name, chat.type, chat.canonical_peer_id, chat.account_id, chat.aliases]
   );
 
   const loadInfo = useCallback(async (chatId: string | number) => {
@@ -216,11 +265,25 @@ export const DockedTelegramChat: React.FC<DockedTelegramChatProps> = ({
     onChatReadRef.current = onChatRead;
   }, [onChatRead]);
   const initialUnreadRef = useRef(chat.unread_count);
-  const lastSilentRefreshRef = useRef(0);
+
+  const chatIdentityId = chat.id;
+  const chatIdentityCanon = chat.canonical_peer_id;
+  const chatIdentityAcct = chat.account_id;
+  const chatIdentityAliases = chat.aliases;
+  const chatIdentityType = chat.type;
+  const chatIdentityName = chat.name;
 
   useEffect(() => {
-    activeChatIdRef.current = chat.id;
+    activeChatIdRef.current = chatIdentityId;
     let cancelled = false;
+    const targetScope =
+      chatSyncStore.setActiveThread({
+        id: chatIdentityId,
+        canonical_peer_id: chatIdentityCanon,
+        account_id: chatIdentityAcct,
+        aliases: chatIdentityAliases,
+        type: chatIdentityType,
+      }) || scopeKey;
 
     void (async () => {
       await Promise.resolve();
@@ -232,61 +295,84 @@ export const DockedTelegramChat: React.FC<DockedTelegramChatProps> = ({
       setServerSearchQuery('');
       setSearchQuery('');
       setMediaFilter('all');
-      setLoading(true);
+      setFilteredMessages([]);
       setErrorInfo(null);
-      try {
-        const res = await api.getChatMessages(chat.id, PAGE_SIZE, 0);
-        if (cancelled) return;
-        const chronological = [...(res.messages || [])].reverse();
-        setMessages(chronological);
-        setHasMore((res.messages || []).length >= PAGE_SIZE);
-        setTimeout(() => {
-          if (!cancelled) {
-            bottomRef.current?.scrollIntoView({ behavior: 'auto' });
-            setShowScrollBottom(false);
-          }
-        }, 60);
 
-        // Background fetch peer metadata / pinned bar + clear unread counter once per chat open
-        void loadInfo(chat.id);
-        if (initialUnreadRef.current && initialUnreadRef.current > 0) {
-          const maxId = chronological.length > 0 ? chronological[chronological.length - 1].id : 0;
-          void api.markChatRead(chat.id, maxId).then(() => onChatReadRef.current?.(chat.id)).catch(() => {});
+      const existingThread = chatSyncStore.getThread(targetScope);
+      if (existingThread.initialLoaded) {
+        // Instantly show preserved thread scrollback while healing any missed forward delta / edits
+        void chatSyncStore.reconcileThread(targetScope, 'chat_switch_back');
+        setTimeout(() => {
+          if (!cancelled && !showScrollBottomRef.current) {
+            bottomRef.current?.scrollIntoView({ behavior: 'auto' });
+          }
+        }, 40);
+      } else {
+        setLocalLoading(true);
+        try {
+          const res = await api.getChatMessages(effectiveChatId, PAGE_SIZE, 0);
+          if (cancelled) return;
+          chatSyncStore.applyMessagesResponse(targetScope, res);
+          setTimeout(() => {
+            if (!cancelled) {
+              bottomRef.current?.scrollIntoView({ behavior: 'auto' });
+              setShowScrollBottom(false);
+              chatSyncStore.clearNewJumpCounter(targetScope);
+            }
+          }, 60);
+        } catch (err: any) {
+          if (!cancelled) {
+            setErrorInfo(toContextualError(err, `Chat Messages (${chatIdentityName})`, 'Unable to load Telegram messages.'));
+          }
+        } finally {
+          if (!cancelled) {
+            setLocalLoading(false);
+          }
         }
-      } catch (err: any) {
-        if (!cancelled) {
-          setErrorInfo(toContextualError(err, `Chat Messages (${chat.name})`, 'Unable to load Telegram messages.'));
-        }
-      } finally {
-        if (!cancelled) {
-          setLoading(false);
-        }
+      }
+
+      void loadInfo(effectiveChatId);
+      if (initialUnreadRef.current && initialUnreadRef.current > 0) {
+        const curMsgs = chatSyncStore.getThread(targetScope).orderedMessages;
+        const maxId = curMsgs.length > 0 ? curMsgs[curMsgs.length - 1].id : 0;
+        void api
+          .markChatRead(effectiveChatId, maxId)
+          .then(() => {
+            chatSyncStore.markDialogUnreadZero(effectiveChatId);
+            onChatReadRef.current?.(chatIdentityId);
+          })
+          .catch(() => {});
       }
     })();
+
     return () => {
       cancelled = true;
+      chatSyncStore.setActiveThread(null);
     };
-  }, [chat.id, chat.name, loadInfo]);
+  }, [
+    chatIdentityId,
+    chatIdentityCanon,
+    chatIdentityAcct,
+    chatIdentityAliases,
+    chatIdentityType,
+    chatIdentityName,
+    effectiveChatId,
+    scopeKey,
+    loadInfo,
+  ]);
 
+  // Smoothly auto-scroll ONLY when pinned near bottom (`!showScrollBottom`)
+  const latestRenderedId = messages.length > 0 ? messages[messages.length - 1].id : 0;
+  const prevRenderedTailRef = useRef<number>(0);
   useEffect(() => {
-    const unsub = socketService.onDialogUpdate((data) => {
-      if (!data || !data.chat_id) return;
-      const incoming = String(data.chat_id).trim();
-      const target = String(chat.id).trim();
-      const matches =
-        incoming === target ||
-        (normalizeId(incoming) !== '' && normalizeId(incoming) === normalizeId(target)) ||
-        (chat.type === 'saved_messages' && (incoming === 'me' || incoming === 'self'));
-
-      if (matches) {
-        const now = Date.now();
-        if (now - lastSilentRefreshRef.current < 1500) return;
-        lastSilentRefreshRef.current = now;
-        void loadMessages(chat.id, true);
+    if (latestRenderedId !== prevRenderedTailRef.current && latestRenderedId > 0) {
+      const wasInitial = prevRenderedTailRef.current === 0;
+      prevRenderedTailRef.current = latestRenderedId;
+      if (!wasInitial && !showScrollBottomRef.current) {
+        requestAnimationFrame(() => bottomRef.current?.scrollIntoView({ behavior: 'smooth' }));
       }
-    });
-    return () => unsub();
-  }, [chat.id, chat.type, loadMessages]);
+    }
+  }, [latestRenderedId]);
 
   useEffect(() => {
     if (!lightboxPhoto) return;
@@ -305,27 +391,34 @@ export const DockedTelegramChat: React.FC<DockedTelegramChatProps> = ({
 
   const loadOlderMessages = async () => {
     if (loadingOlder || messages.length === 0) return;
-    const oldestId = messages[0].id;
-    const prevScrollHeight = containerRef.current?.scrollHeight || 0;
+    const oldestId = messages.find((m) => m.id > 0)?.id ?? messages[0].id;
+    if (!oldestId || oldestId <= 0) return;
+    const el = containerRef.current;
+    const prevScrollHeight = el?.scrollHeight || 0;
+    const prevScrollTop = el?.scrollTop || 0;
     setLoadingOlder(true);
     try {
       const mfParam = mediaFilter !== 'all' ? mediaFilter : undefined;
-      const res = await api.getChatMessages(chat.id, PAGE_SIZE, oldestId, serverSearchQuery || undefined, mfParam);
+      const res = await api.getChatMessages(effectiveChatId, PAGE_SIZE, oldestId, serverSearchQuery || undefined, mfParam);
+      if (String(activeChatIdRef.current) !== String(chat.id)) return;
       const olderChronological = [...(res.messages || [])].reverse();
-      if (olderChronological.length === 0) {
-        setHasMore(false);
-        return;
+      if (isFilteredView) {
+        if (olderChronological.length === 0) {
+          setFilteredHasMore(false);
+          return;
+        }
+        setFilteredMessages((prev) => {
+          const seen = new Set(prev.map((m) => m.id));
+          return [...olderChronological.filter((m) => !seen.has(m.id)), ...prev];
+        });
+        setFilteredHasMore(olderChronological.length >= PAGE_SIZE);
+      } else {
+        chatSyncStore.applyMessagesResponse(scopeKey, res, { isOlderPrepend: true });
       }
-      setMessages((prev) => {
-        const seen = new Set(prev.map((m) => m.id));
-        const uniqueOlder = olderChronological.filter((m) => !seen.has(m.id));
-        return [...uniqueOlder, ...prev];
-      });
-      setHasMore(olderChronological.length >= PAGE_SIZE);
       requestAnimationFrame(() => {
         if (containerRef.current) {
           const newScrollHeight = containerRef.current.scrollHeight;
-          containerRef.current.scrollTop += newScrollHeight - prevScrollHeight;
+          containerRef.current.scrollTop = prevScrollTop + (newScrollHeight - prevScrollHeight);
         }
       });
     } catch (err: any) {
@@ -350,12 +443,15 @@ export const DockedTelegramChat: React.FC<DockedTelegramChatProps> = ({
     const el = containerRef.current;
     if (!el) return;
     const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
-    setShowScrollBottom(distanceFromBottom > 120);
+    const nextScrolledUp = distanceFromBottom > 120;
+    setShowScrollBottom(nextScrolledUp);
+    chatSyncStore.setScrolledUp(scopeKey, nextScrolledUp);
   };
 
   const scrollToBottom = () => {
     bottomRef.current?.scrollIntoView({ behavior: 'smooth' });
     setShowScrollBottom(false);
+    chatSyncStore.clearNewJumpCounter(scopeKey);
   };
 
   const handleSendOrEdit = async (e?: React.FormEvent) => {
@@ -367,7 +463,7 @@ export const DockedTelegramChat: React.FC<DockedTelegramChatProps> = ({
       setSending(true);
       setUploadProgress(5);
       try {
-        const res = await api.sendChatFileWithProgress(chat.id, pendingFile, {
+        const res = await api.sendChatFileWithProgress(effectiveChatId, pendingFile, {
           caption: inputText.trim() || undefined,
           replyToMsgId: replyToMsg?.id,
           asDocument: sendAsDocument,
@@ -378,10 +474,9 @@ export const DockedTelegramChat: React.FC<DockedTelegramChatProps> = ({
         setInputText('');
         setReplyToMsg(null);
         if (res.message) {
-          setMessages((prev) => (prev.some((m) => m.id === res.message!.id) ? prev : [...prev, res.message!]));
+          chatSyncStore.patchMessageObject(scopeKey, res.message);
         }
-        void loadMessages(chat.id, true);
-        setTimeout(() => bottomRef.current?.scrollIntoView({ behavior: 'smooth' }), 60);
+        setTimeout(() => scrollToBottom(), 60);
       } catch (err: any) {
         addToast({ type: 'error', title: 'Upload Failed', message: err?.message || 'Failed to upload file.' });
       } finally {
@@ -398,10 +493,8 @@ export const DockedTelegramChat: React.FC<DockedTelegramChatProps> = ({
     if (editingMsg) {
       setSending(true);
       try {
-        await api.editChatMessage(chat.id, editingMsg.id, trimmed);
-        setMessages((prev) =>
-          prev.map((m) => (m.id === editingMsg.id ? { ...m, text: trimmed, edited: true } : m))
-        );
+        await api.editChatMessage(effectiveChatId, editingMsg.id, trimmed);
+        chatSyncStore.patchMessageTextLocally(scopeKey, editingMsg.id, trimmed);
         setEditingMsg(null);
         setInputText('');
       } catch (err: any) {
@@ -412,35 +505,34 @@ export const DockedTelegramChat: React.FC<DockedTelegramChatProps> = ({
       return;
     }
 
-    // 3. Send text message (preserving standard single-arg signature when plain text)
+    // 3. Send text message with normalized optimistic reconciliation
     setSending(true);
-    try {
-      const hasOptions = Boolean(replyToMsg?.id || silentSend);
-      const res = hasOptions
-        ? await api.sendChatMessage(chat.id, trimmed, { replyToMsgId: replyToMsg?.id, silent: silentSend })
-        : await api.sendChatMessage(chat.id, trimmed);
+    const usedReply = replyToMsg;
+    const nonce = chatSyncStore.addOptimisticMessage(scopeKey, trimmed, usedReply?.id ?? null);
+    setInputText('');
+    setReplyToMsg(null);
+    setTimeout(() => scrollToBottom(), 20);
 
-      const usedReply = replyToMsg;
-      setInputText('');
-      setReplyToMsg(null);
+    try {
+      const hasOptions = Boolean(usedReply?.id || silentSend);
+      const res = hasOptions
+        ? await api.sendChatMessage(effectiveChatId, trimmed, {
+            replyToMsgId: usedReply?.id,
+            silent: silentSend,
+            clientNonce: nonce,
+          })
+        : await api.sendChatMessage(effectiveChatId, trimmed, { clientNonce: nonce });
+
       if (res.success) {
-        const optimistic: ChatMessage = {
-          id: res.message_id || Date.now(),
-          date: new Date().toISOString(),
-          text: trimmed,
-          out: true,
-          sender_name: 'You',
-          media: null,
-          reply_to_msg_id: usedReply?.id ?? null,
-          reply_preview: usedReply
-            ? { id: usedReply.id, sender_name: usedReply.sender_name, text: (usedReply.text || 'Media').slice(0, 100) }
-            : null,
-        };
-        setMessages((prev) => (prev.some((m) => m.id === optimistic.id) ? prev : [...prev, optimistic]));
-        setTimeout(() => bottomRef.current?.scrollIntoView({ behavior: 'smooth' }), 40);
-        void loadMessages(chat.id, true);
+        chatSyncStore.confirmOptimisticSend(scopeKey, nonce, {
+          message_id: res.message_id,
+          message: res.message,
+        });
+      } else {
+        chatSyncStore.markOptimisticFailed(scopeKey, nonce);
       }
     } catch (err: any) {
+      chatSyncStore.markOptimisticFailed(scopeKey, nonce);
       addToast({ type: 'error', title: 'Send Failed', message: err?.message || 'Could not send message.' });
     } finally {
       setSending(false);
@@ -449,8 +541,8 @@ export const DockedTelegramChat: React.FC<DockedTelegramChatProps> = ({
 
   const handleDeleteMessage = async (msg: ChatMessage) => {
     try {
-      await api.deleteChatMessage(chat.id, msg.id, true);
-      setMessages((prev) => prev.filter((m) => m.id !== msg.id));
+      await api.deleteChatMessage(effectiveChatId, msg.id, true);
+      chatSyncStore.removeMessageLocally(scopeKey, msg.id);
     } catch (err: any) {
       addToast({ type: 'error', title: 'Delete Failed', message: err?.message || 'Unable to delete message.' });
     }
@@ -461,8 +553,8 @@ export const DockedTelegramChat: React.FC<DockedTelegramChatProps> = ({
     const nextEmoji = existingChosen ? null : emoji;
     setReactTargetId(null);
     try {
-      await api.reactChatMessage(chat.id, msg.id, nextEmoji);
-      void loadMessages(chat.id, true);
+      await api.reactChatMessage(effectiveChatId, msg.id, nextEmoji);
+      void chatSyncStore.reconcileThread(scopeKey, 'reaction_update');
     } catch (err: any) {
       addToast({ type: 'error', title: 'Reaction Failed', message: err?.message || 'Could not react.' });
     }
@@ -470,9 +562,9 @@ export const DockedTelegramChat: React.FC<DockedTelegramChatProps> = ({
 
   const handlePinMessage = async (msgId: number, unpin = false) => {
     try {
-      await api.pinChatMessage(chat.id, msgId, unpin);
-      void loadInfo(chat.id);
-      void loadMessages(chat.id, true);
+      await api.pinChatMessage(effectiveChatId, msgId, unpin);
+      void loadInfo(effectiveChatId);
+      void chatSyncStore.reconcileThread(scopeKey, 'pin_update');
       addToast({ type: 'success', title: unpin ? 'Unpinned' : 'Pinned', message: unpin ? 'Message unpinned.' : 'Message pinned in chat.' });
     } catch (err: any) {
       addToast({ type: 'error', title: 'Pin Failed', message: err?.message || 'Could not pin/unpin message.' });
@@ -483,7 +575,7 @@ export const DockedTelegramChat: React.FC<DockedTelegramChatProps> = ({
     if (!forwardMsg || forwarding) return;
     setForwarding(true);
     try {
-      await api.forwardChatMessage(chat.id, forwardMsg.id, targetChatId);
+      await api.forwardChatMessage(effectiveChatId, forwardMsg.id, targetChatId);
       setForwardMsg(null);
       addToast({ type: 'success', title: 'Forwarded', message: `Forwarded to ${targetName}.` });
     } catch (err: any) {
@@ -495,7 +587,7 @@ export const DockedTelegramChat: React.FC<DockedTelegramChatProps> = ({
 
   const handleQuickSaveMessage = async (msg: ChatMessage) => {
     try {
-      await api.forwardChatMessage(chat.id, msg.id, 'me');
+      await api.forwardChatMessage(effectiveChatId, msg.id, 'me');
       addToast({ type: 'success', title: 'Saved', message: 'Forwarded to Saved Messages.' });
     } catch (err: any) {
       addToast({ type: 'error', title: 'Save Failed', message: err?.message || 'Unable to save message.' });
@@ -504,11 +596,11 @@ export const DockedTelegramChat: React.FC<DockedTelegramChatProps> = ({
 
   const handleVotePoll = async (msg: ChatMessage, optionId: string) => {
     try {
-      const res = await api.voteChatPoll(chat.id, msg.id, [optionId]);
+      const res = await api.voteChatPoll(effectiveChatId, msg.id, [optionId]);
       if (res.message) {
-        setMessages((prev) => prev.map((m) => (m.id === msg.id ? res.message! : m)));
+        chatSyncStore.patchMessageObject(scopeKey, res.message);
       } else {
-        void loadMessages(chat.id, true);
+        void chatSyncStore.reconcileThread(scopeKey, 'poll_vote');
       }
     } catch (err: any) {
       addToast({ type: 'error', title: 'Vote Failed', message: err?.message || 'Could not submit poll vote.' });
@@ -525,15 +617,15 @@ export const DockedTelegramChat: React.FC<DockedTelegramChatProps> = ({
       return;
     }
     try {
-      const res = await api.clickChatButton(chat.id, msg.id, row, col);
+      const res = await api.clickChatButton(effectiveChatId, msg.id, row, col);
       if (res.message) {
         addToast({ type: 'info', title: 'Bot Response', message: res.message });
       }
       if (res.updated_message) {
-        setMessages((prev) => prev.map((m) => (m.id === msg.id ? res.updated_message! : m)));
+        chatSyncStore.patchMessageObject(scopeKey, res.updated_message);
       }
       if (!socketService.isConnected) {
-        void loadMessages(chat.id, true);
+        void chatSyncStore.reconcileThread(scopeKey, 'button_click');
       }
     } catch (err: any) {
       addToast({ type: 'error', title: 'Action Failed', message: err?.message || 'Button action failed.' });
@@ -761,8 +853,22 @@ export const DockedTelegramChat: React.FC<DockedTelegramChatProps> = ({
               )}
             </div>
             <div className="min-w-0">
-              <div className="text-xs font-semibold text-foreground truncate leading-tight">
-                {chat.name}
+              <div className="text-xs font-semibold text-foreground truncate leading-tight flex items-center gap-1.5">
+                <span className="truncate">{chat.name}</span>
+                <span
+                  data-testid="sync-health-dot"
+                  data-sync-health={thread.reconciling ? 'reconciling' : syncHealth}
+                  title={`Sync status: ${thread.reconciling ? 'reconciling' : syncHealth}`}
+                  className={`inline-block w-1.5 h-1.5 rounded-full shrink-0 ${
+                    thread.reconciling
+                      ? 'bg-sky-400 animate-pulse'
+                      : syncHealth === 'live'
+                      ? 'bg-emerald-500'
+                      : syncHealth === 'degraded'
+                      ? 'bg-amber-500 animate-pulse'
+                      : 'bg-rose-500'
+                  }`}
+                />
               </div>
               <div className="text-[10px] text-muted-foreground truncate leading-tight">
                 {chatInfo?.participants_count
@@ -1213,15 +1319,21 @@ export const DockedTelegramChat: React.FC<DockedTelegramChatProps> = ({
           <div ref={bottomRef} />
         </div>
 
-        {showScrollBottom && (
+        {(showScrollBottom || thread.unreadNewWhileScrolledUp > 0) && (
           <button
             type="button"
             onClick={scrollToBottom}
-            className="absolute bottom-2 right-2 w-7 h-7 rounded-full bg-primary text-primary-foreground shadow-lg flex items-center justify-center hover:scale-105 transition-transform cursor-pointer z-10"
+            data-testid="chat-jump-to-latest"
+            className={`absolute bottom-2 right-2 h-7 ${
+              thread.unreadNewWhileScrolledUp > 0 ? 'px-2.5 gap-1' : 'w-7'
+            } rounded-full bg-primary text-primary-foreground shadow-lg flex items-center justify-center hover:scale-105 transition-transform cursor-pointer z-10 text-[10px] font-semibold`}
             title="Scroll to latest message"
             aria-label="Scroll to latest message"
           >
-            <ArrowDown className="w-3.5 h-3.5" />
+            <ArrowDown className="w-3.5 h-3.5 shrink-0" />
+            {thread.unreadNewWhileScrolledUp > 0 && (
+              <span>{thread.unreadNewWhileScrolledUp} new</span>
+            )}
           </button>
         )}
       </div>

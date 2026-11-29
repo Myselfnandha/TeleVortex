@@ -29,6 +29,10 @@ class ChatItem(BaseModel):
     has_avatar: bool = False
     last_message_date: Optional[int] = None
     is_contact: bool = False
+    canonical_peer_id: Optional[str] = None
+    aliases: Optional[List[str]] = None
+    account_id: Optional[int] = None
+    last_message: Optional[str] = None
 
 class UploadHistoryItem(BaseModel):
     id: str

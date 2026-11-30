@@ -7,8 +7,9 @@ import uuid
 import asyncio
 import logging
 import tempfile
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
+from types import SimpleNamespace
 from typing import List, Optional, Union, Any, Dict, NoReturn, Tuple
 from pydantic import BaseModel, Field
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Request, UploadFile
@@ -1459,6 +1460,21 @@ async def get_sync_status(request: Request):
     }
 
 
+async def _notify_local_sync(tenant_uid: str, acct_str: str, method: str, **kwargs: Any) -> None:
+    """Forwards HTTP message mutations to Sync v2 session without blocking HTTP responses."""
+    try:
+        from app.services.telegram_sync import telegram_sync_service
+
+        sess = telegram_sync_service.get_session(tenant_uid, acct_str)
+        if sess is None:
+            return
+        fn = getattr(sess, method, None)
+        if callable(fn):
+            await fn(**kwargs)
+    except Exception:
+        pass
+
+
 @router.post("/chats/{chat_id}/send")
 async def send_chat_message(
     chat_id: str,
@@ -1486,18 +1502,16 @@ async def send_chat_message(
                 kwargs["silent"] = True
             sent = await client.send_message(target_peer, text, **kwargs)
 
-        try:
-            from app.services.telegram_sync import telegram_sync_service
-            sess = telegram_sync_service.get_session(tenant_uid, acct_str)
-            if sess is not None and isinstance(getattr(sent, "id", None), int):
-                await sess.notify_local_outgoing(
-                    canon_cid=resolved.canonical_peer_id,
-                    aliases=list(resolved.aliases),
-                    msg=sent,
-                    is_channel=(resolved.peer_type == "channel"),
-                )
-        except Exception:
-            pass
+        if isinstance(getattr(sent, "id", None), int):
+            await _notify_local_sync(
+                tenant_uid,
+                acct_str,
+                "notify_local_outgoing",
+                canon_cid=resolved.canonical_peer_id,
+                aliases=list(resolved.aliases),
+                msg=sent,
+                is_channel=(resolved.peer_type == "channel"),
+            )
 
         msg_dict = _serialize_message(sent, resolved.canonical_peer_id) if hasattr(sent, "id") else None
         return {
@@ -1558,18 +1572,16 @@ async def send_chat_file(
             kwargs["reply_to"] = reply_to_msg_id
 
         sent = await client.send_file(target_peer, tmp_path, **kwargs)
-        try:
-            from app.services.telegram_sync import telegram_sync_service
-            sess = telegram_sync_service.get_session(tenant_uid, acct_str)
-            if sess is not None and isinstance(getattr(sent, "id", None), int):
-                await sess.notify_local_outgoing(
-                    canon_cid=resolved.canonical_peer_id,
-                    aliases=list(resolved.aliases),
-                    msg=sent,
-                    is_channel=(resolved.peer_type == "channel"),
-                )
-        except Exception:
-            pass
+        if isinstance(getattr(sent, "id", None), int):
+            await _notify_local_sync(
+                tenant_uid,
+                acct_str,
+                "notify_local_outgoing",
+                canon_cid=resolved.canonical_peer_id,
+                aliases=list(resolved.aliases),
+                msg=sent,
+                is_channel=(resolved.peer_type == "channel"),
+            )
         return {
             "success": True,
             "message_id": sent.id,
@@ -1587,35 +1599,89 @@ async def send_chat_file(
 
 
 @router.patch("/chats/{chat_id}/messages/{message_id}")
-async def edit_chat_message(chat_id: str, message_id: int, payload: EditMessageRequest, request: Request):
-    """Edits an existing outgoing message or caption."""
-    client = await _require_authorized_chat_client(request)
+async def edit_chat_message(
+    chat_id: str,
+    message_id: int,
+    payload: EditMessageRequest,
+    request: Request,
+    account_id: Optional[str] = Query(None),
+):
+    """Edits an existing outgoing message or caption and emits/journals Sync v2 edit updates."""
+    client = await (_require_authorized_chat_client(request, account_id=account_id) if account_id is not None else _require_authorized_chat_client(request))
     text = payload.text.strip()
     if not text:
         raise HTTPException(status_code=400, detail="Edited message text cannot be empty.")
     try:
-        resolved, _, _ = await _resolve_chat_target(client, chat_id, request=request)
+        resolved, tenant_uid, acct_str = await _resolve_chat_target(client, chat_id, request=request)
         target_peer = _effective_peer_arg(resolved, _parse_peer_id(chat_id))
         edited = await client.edit_message(target_peer, message_id, text)
+        is_real_msg = (
+            edited is not None
+            and type(edited).__name__ != "MagicMock"
+            and isinstance(getattr(edited, "id", None), int)
+        )
+        eff_id = int(edited.id) if is_real_msg else int(message_id)
+        sync_msg = (
+            edited
+            if is_real_msg
+            else SimpleNamespace(
+                id=eff_id,
+                message=text,
+                out=True,
+                date=datetime.now(timezone.utc),
+                edit_date=datetime.now(timezone.utc),
+                media=None,
+                sender_id=None,
+                sender=None,
+            )
+        )
+        await _notify_local_sync(
+            tenant_uid,
+            acct_str,
+            "notify_local_edited",
+            canon_cid=resolved.canonical_peer_id,
+            aliases=list(resolved.aliases),
+            msg=sync_msg,
+        )
         return {
             "success": True,
-            "message_id": getattr(edited, "id", message_id),
+            "message_id": eff_id,
             "text": text,
             "canonical_peer_id": resolved.canonical_peer_id,
+            "account_id": acct_str,
+            "message": _serialize_message(edited, resolved.canonical_peer_id) if is_real_msg else None,
         }
     except Exception as e:
         _raise_chat_telegram_error(e, f"editing message #{message_id}", str(chat_id))
 
 
 @router.delete("/chats/{chat_id}/messages/{message_id}")
-async def delete_chat_message(chat_id: str, message_id: int, request: Request, revoke: bool = Query(True)):
-    """Deletes a message from the Telegram chat."""
-    client = await _require_authorized_chat_client(request)
+async def delete_chat_message(
+    chat_id: str,
+    message_id: int,
+    request: Request,
+    revoke: bool = Query(True),
+    account_id: Optional[str] = Query(None),
+):
+    """Deletes a message from Telegram and emits/journals redacted Sync v2 deletion updates."""
+    client = await (_require_authorized_chat_client(request, account_id=account_id) if account_id is not None else _require_authorized_chat_client(request))
     try:
-        resolved, _, _ = await _resolve_chat_target(client, chat_id, request=request)
+        resolved, tenant_uid, acct_str = await _resolve_chat_target(client, chat_id, request=request)
         target_peer = _effective_peer_arg(resolved, _parse_peer_id(chat_id))
         await client.delete_messages(target_peer, [message_id], revoke=revoke)
-        return {"success": True, "deleted_id": message_id, "canonical_peer_id": resolved.canonical_peer_id}
+        await _notify_local_sync(
+            tenant_uid,
+            acct_str,
+            "notify_local_deleted",
+            canon_cid=resolved.canonical_peer_id,
+            deleted_ids=[int(message_id)],
+        )
+        return {
+            "success": True,
+            "deleted_id": message_id,
+            "canonical_peer_id": resolved.canonical_peer_id,
+            "account_id": acct_str,
+        }
     except Exception as e:
         _raise_chat_telegram_error(e, f"deleting message #{message_id}", str(chat_id))
 

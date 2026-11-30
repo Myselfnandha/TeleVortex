@@ -854,3 +854,103 @@ async def test_rc3_lossless_journal_unicode_captions_byte_budget_and_hydration_a
     )
     assert valid_rep["reconcile_required"] is False
     assert len(valid_rep["events"]) == row_sum[0]
+
+
+@pytest.mark.asyncio
+async def test_rc4_http_self_edit_delete_journal_sync_and_echo_dedup(tmp_path, monkeypatch):
+    """RC4 hotfix: Telethon does not fire incoming MessageEdited/MessageDeleted for a client's own
+    edit_message/delete_messages RPCs. Verifies PATCH edit & DELETE revoke notify Sync v2 immediately,
+    journal lossless edits & redact deletes, trigger isolated Cinema delete, and dedup delayed echoes."""
+    from datetime import datetime, timezone
+    from telethon.tl.types import PeerUser, User
+    from tests.test_sync_v2_comprehensive import _FakeTelethonClient
+
+    db_file = tmp_path / "rc4_edit_delete.db"
+    monkeypatch.setattr(cfg, "DB_PATH", db_file)
+    journal = SyncJournal(max_events_per_scope=200, ttl_seconds=3600, max_index_per_scope=200)
+    monkeypatch.setattr("app.services.sync_journal.sync_journal", journal)
+    monkeypatch.setattr("app.routes.chats.sync_journal", journal)
+    monkeypatch.setattr("app.services.telegram_sync.sync_journal", journal)
+
+    coord = TelegramSyncCoordinator()
+    monkeypatch.setattr("app.services.telegram_sync.telegram_sync_service", coord)
+
+    client = _FakeTelethonClient(7001)
+    peer_ent = User(id=8001, first_name="Peer8001")
+    client.entities_by_id[8001] = peer_ent
+    client.messages_by_peer[8001] = []
+    coord.attach_to_client(client, tenant_id="default", account_id=7001, trigger_catch_up=False)
+
+    send_ts = datetime(2026, 11, 30, 6, 30, 0, tzinfo=timezone.utc)
+    edit_ts = datetime(2026, 11, 30, 6, 30, 5, tzinfo=timezone.utc)
+    orig_text = "Original long text " + ("X" * 650)
+    edited_text = "Edited தமிழ் Unicode text " + ("Y" * 700)
+
+    sent_msg = _mk_msg(901, orig_text, out=True, peer=PeerUser(8001))
+    sent_msg.date = send_ts
+    edited_msg = _mk_msg(901, edited_text, out=True, peer=PeerUser(8001), edited=True)
+    edited_msg.date = send_ts
+    edited_msg.edit_date = edit_ts
+    edited_msg.sender_id = 7001
+    sent_msg.sender_id = 7001
+
+    client.send_message = AsyncMock(return_value=sent_msg)
+    client.edit_message = AsyncMock(return_value=edited_msg)
+    client.delete_messages = AsyncMock(return_value=[SimpleNamespace(pts=10, pts_count=1)])
+
+    emitted: List[Tuple[str, Dict[str, Any]]] = []
+
+    async def _capture_emit(event_name: str, payload: Dict[str, Any], user_id=None):
+        emitted.append((event_name, payload))
+
+    rm_cinema_mock = AsyncMock()
+    with patch("app.auth.is_authenticated", return_value=True), \
+         patch("app.routes.chats._resolve_chat_client", AsyncMock(return_value=client)), \
+         patch("app.socket_handlers.emit_scoped_event", side_effect=_capture_emit), \
+         patch("app.services.cinema_catalog.cinema_catalog.remove_deleted_video", rm_cinema_mock):
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as http:
+            r_send = await http.post("/api/chats/8001/send", json={"text": orig_text, "client_nonce": "n1"})
+            assert r_send.status_code == 200 and r_send.json()["message_id"] == 901
+
+            r_edit = await http.patch("/api/chats/8001/messages/901", json={"text": edited_text})
+            assert r_edit.status_code == 200
+            ej = r_edit.json()
+            assert ej["success"] is True and ej["message_id"] == 901
+            assert ej["canonical_peer_id"] == "8001" and ej["account_id"] == "7001"
+            assert ej["message"]["text"] == edited_text
+
+            # Simulate delayed MTProto echo with identical edit_date -> must be deduplicated
+            await client.emit(events.MessageEdited, SimpleNamespace(message=edited_msg, chat=peer_ent))
+
+            rep_before_del = await journal.replay_since(tenant_id="default", account_id="7001", since_seq=0, limit=50)
+            edit_events = [e for e in rep_before_del["events"] if e["event_name"] == "chat:message_edited"]
+            assert len(edit_events) == 1
+            assert edit_events[0]["message"]["text"] == edited_text
+            assert "text_truncated" not in edit_events[0]["message"]
+
+            r_del = await http.delete("/api/chats/8001/messages/901?revoke=true")
+            assert r_del.status_code == 200
+            dj = r_del.json()
+            assert dj["deleted_id"] == 901 and dj["canonical_peer_id"] == "8001" and dj["account_id"] == "7001"
+
+            # Simulate delayed MTProto delete echo -> must be deduplicated
+            await client.emit(events.MessageDeleted, SimpleNamespace(deleted_ids=[901], chat_id=8001, peer=PeerUser(8001)))
+            await asyncio.sleep(0.05)
+
+    sess = coord.get_session("default", "7001")
+    assert sess is not None and sess.metrics["dedup_suppressed"] >= 2
+    rm_cinema_mock.assert_awaited_once()
+
+    rep_after_del = await journal.replay_since(tenant_id="default", account_id="7001", since_seq=0, limit=50)
+    del_events = [e for e in rep_after_del["events"] if e["event_name"] == "chat:message_deleted"]
+    assert len(del_events) == 1 and del_events[0]["deleted_ids"] == [901]
+
+    for ev_name in ("chat:message_new", "chat:message_edited"):
+        rec = next(e for e in rep_after_del["events"] if e["event_name"] == ev_name)
+        assert rec["message"]["text"] == "[deleted]"
+        assert rec["message"].get("deleted") is True
+
+    emitted_names = [n for n, _ in emitted]
+    assert emitted_names.count("chat:message_edited") == 1
+    assert emitted_names.count("chat:message_deleted") == 1
+    await coord.stop()

@@ -20,6 +20,7 @@ from __future__ import annotations
 import asyncio
 from collections import OrderedDict
 from dataclasses import dataclass, field
+import hashlib
 import logging
 import time
 from typing import Any, Callable, Dict, Iterable, List, Optional, Set, Tuple, Union
@@ -929,6 +930,103 @@ class AccountSyncSession:
         self._schedule_isolated_cinema_add(self._primary_client(), msg, canon_cid)
         return enriched
 
+    @staticmethod
+    def _edit_dedup_key(canon_cid: str, msg_id: int, msg: Any) -> str:
+        edit_stamp = getattr(msg, "edit_date", None)
+        if edit_stamp is not None and hasattr(edit_stamp, "isoformat"):
+            edit_tag = edit_stamp.isoformat()
+        else:
+            raw_txt = getattr(msg, "message", None)
+            if raw_txt is None:
+                raw_txt = getattr(msg, "text", None) or ""
+            edit_tag = hashlib.blake2b(str(raw_txt).encode("utf-8"), digest_size=8).hexdigest()
+        return f"edit:{canon_cid}:{msg_id}:{edit_tag}"
+
+    async def _record_and_emit_edit(
+        self,
+        *,
+        canon_cid: str,
+        aliases: List[str],
+        msg: Any,
+    ) -> Optional[Dict[str, Any]]:
+        msg_id = getattr(msg, "id", None)
+        if not isinstance(msg_id, int) or msg_id <= 0:
+            return None
+
+        dedup_key = self._edit_dedup_key(canon_cid, msg_id, msg)
+        if self._is_duplicate(dedup_key):
+            self.metrics["dedup_suppressed"] += 1
+            return None
+
+        # Edits NEVER increment unread_count (`unread_delta=0`)
+        wm = await sync_journal.update_watermarks(
+            tenant_id=self.tenant_id,
+            account_id=self.account_id,
+            canonical_peer_id=canon_cid,
+            observed_id=msg_id,
+            unread_delta=0,
+            bump_revision=True,
+        )
+        serialized = serialize_message(msg, canon_cid)
+        return await self._dispatch_versioned_event(
+            event_name="chat:message_edited",
+            canonical_peer_id=canon_cid,
+            revision=wm["revision"],
+            event_id=f"msg_edit:{self.tenant_id}:{self.account_id}:{canon_cid}:{msg_id}:{wm['revision']}",
+            payload={
+                "chat_id": canon_cid,
+                "aliases": aliases,
+                "message": serialized,
+            },
+        )
+
+    async def notify_local_edited(
+        self,
+        *,
+        canon_cid: str,
+        aliases: List[str],
+        msg: Any,
+    ) -> Optional[Dict[str, Any]]:
+        """Records and emits an HTTP-edited message immediately while deduping live MTProto echo."""
+        return await self._record_and_emit_edit(canon_cid=canon_cid, aliases=aliases, msg=msg)
+
+    async def _record_and_emit_deleted_peer(
+        self,
+        *,
+        canon_cid: str,
+        ids_for_peer: List[int],
+    ) -> Optional[Dict[str, Any]]:
+        clean_ids = sorted({int(i) for i in ids_for_peer if isinstance(i, int) and i > 0})
+        if not clean_ids:
+            return None
+        dedup_key = f"del:{canon_cid}:{','.join(map(str, clean_ids))}"
+        if self._is_duplicate(dedup_key):
+            self.metrics["dedup_suppressed"] += 1
+            return None
+        rev = await sync_journal.next_peer_revision(self.tenant_id, self.account_id, canon_cid)
+        enriched = await self._dispatch_versioned_event(
+            event_name="chat:message_deleted",
+            canonical_peer_id=canon_cid,
+            revision=rev,
+            event_id=f"msg_del:{self.tenant_id}:{self.account_id}:{canon_cid}:{rev}:{clean_ids[0]}",
+            payload={
+                "chat_id": canon_cid,
+                "deleted_ids": clean_ids,
+                "unattributed_ids": [],
+            },
+        )
+        self._schedule_isolated_cinema_delete(canon_cid, clean_ids)
+        return enriched
+
+    async def notify_local_deleted(
+        self,
+        *,
+        canon_cid: str,
+        deleted_ids: List[int],
+    ) -> Optional[Dict[str, Any]]:
+        """Records, redacts journal, and emits HTTP-deleted IDs immediately while deduping echo."""
+        return await self._record_and_emit_deleted_peer(canon_cid=canon_cid, ids_for_peer=deleted_ids)
+
     async def handle_message_edited(self, event: Any, client: Any) -> None:
         if self._stopped:
             return
@@ -946,34 +1044,7 @@ class AccountSyncSession:
         except Exception:
             return
 
-        edit_stamp = getattr(msg, "edit_date", None)
-        edit_tag = edit_stamp.isoformat() if edit_stamp else str(hash(getattr(msg, "message", "") or ""))
-        dedup_key = f"edit:{canon_cid}:{msg_id}:{edit_tag}"
-        if self._is_duplicate(dedup_key):
-            self.metrics["dedup_suppressed"] += 1
-            return
-
-        # Edits NEVER increment unread_count (`unread_delta=0`)
-        wm = await sync_journal.update_watermarks(
-            tenant_id=self.tenant_id,
-            account_id=self.account_id,
-            canonical_peer_id=canon_cid,
-            observed_id=msg_id,
-            unread_delta=0,
-            bump_revision=True,
-        )
-        serialized = serialize_message(msg, canon_cid)
-        await self._dispatch_versioned_event(
-            event_name="chat:message_edited",
-            canonical_peer_id=canon_cid,
-            revision=wm["revision"],
-            event_id=f"msg_edit:{self.tenant_id}:{self.account_id}:{canon_cid}:{msg_id}:{wm['revision']}",
-            payload={
-                "chat_id": canon_cid,
-                "aliases": aliases,
-                "message": serialized,
-            },
-        )
+        await self._record_and_emit_edit(canon_cid=canon_cid, aliases=aliases, msg=msg)
 
     async def handle_message_deleted(self, event: Any, client: Any) -> None:
         if self._stopped:
@@ -999,23 +1070,7 @@ class AccountSyncSession:
         )
 
         for canon_cid, ids_for_peer in grouped.items():
-            dedup_key = f"del:{canon_cid}:{','.join(map(str, sorted(ids_for_peer)))}"
-            if self._is_duplicate(dedup_key):
-                self.metrics["dedup_suppressed"] += 1
-                continue
-            rev = await sync_journal.next_peer_revision(self.tenant_id, self.account_id, canon_cid)
-            await self._dispatch_versioned_event(
-                event_name="chat:message_deleted",
-                canonical_peer_id=canon_cid,
-                revision=rev,
-                event_id=f"msg_del:{self.tenant_id}:{self.account_id}:{canon_cid}:{rev}:{ids_for_peer[0]}",
-                payload={
-                    "chat_id": canon_cid,
-                    "deleted_ids": ids_for_peer,
-                    "unattributed_ids": [],
-                },
-            )
-            self._schedule_isolated_cinema_delete(canon_cid, ids_for_peer)
+            await self._record_and_emit_deleted_peer(canon_cid=canon_cid, ids_for_peer=ids_for_peer)
 
         if unattributed:
             self.metrics["deleted_unattributed"] += len(unattributed)

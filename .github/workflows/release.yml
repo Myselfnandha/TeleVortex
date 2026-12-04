@@ -23,11 +23,18 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r backend/requirements.txt
           pip install pytest pytest-asyncio httpx
+      - uses: dtolnay/rust-toolchain@stable
+      - run: sudo apt-get update && sudo apt-get install -y pkg-config libssl-dev
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust_core
+      - working-directory: rust_core
+        run: cargo build --release
       - env:
           TG_TEST_MODE: "1"
+          PYTHONPATH: backend
         run: |
-          cd backend
-          python -m pytest tests -m "not playwright" -q --tb=short
+          python -m pytest backend/tests -m "not playwright" -q --tb=short
 
   build-frontend:
     name: Build Frontend UI

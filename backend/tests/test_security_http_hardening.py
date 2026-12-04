@@ -83,12 +83,14 @@ def test_proxy_dl_empty_file_and_if_range_http_date():
          patch("app.routes.proxy_streaming.get_streamable_message", AsyncMock(return_value=fake_msg)), \
          patch("app.routes.proxy_streaming.stream_cache_service.get_cached_file", return_value=None):
         client = TestClient(app)
-        r_head = client.head("/dl/-100111/1/empty.bin")
+        from app.services.vlc_playback import playback_grants as vlc_grants
+        tok_empty = vlc_grants.issue("-100111", 1)
+        r_head = client.head(f"/dl/-100111/1/empty.bin?playback_token={tok_empty}")
         assert r_head.status_code == 200
         assert r_head.headers["Content-Length"] == "0"
         assert r_head.headers["Cache-Control"] == "private, no-store"
 
-        r_get = client.get("/dl/-100111/1/empty.bin")
+        r_get = client.get(f"/dl/-100111/1/empty.bin?playback_token={tok_empty}")
         assert r_get.status_code == 200
         assert r_get.headers["Content-Length"] == "0"
         assert r_get.content == b""
@@ -109,10 +111,21 @@ def test_proxy_dl_empty_file_and_if_range_http_date():
          patch("app.routes.proxy_streaming.get_streamable_message", AsyncMock(return_value=fake_msg_nonempty)), \
          patch("app.routes.proxy_streaming.stream_cache_service.get_cached_file", return_value=None):
         client = TestClient(app)
-        r_match = client.head("/dl/-100111/2/clip.mp4", headers={"Range": "bytes=0-99", "If-Range": last_mod})
+        tok_clip = vlc_grants.issue("-100111", 2)
+        r_match = client.head(f"/dl/-100111/2/clip.mp4?playback_token={tok_clip}", headers={"Range": "bytes=0-99", "If-Range": last_mod})
         assert r_match.status_code == 206
         assert r_match.headers["Content-Range"] == "bytes 0-99/1000"
 
-        r_stale = client.head("/dl/-100111/2/clip.mp4", headers={"Range": "bytes=0-99", "If-Range": "Mon, 01 Jan 2024 00:00:00 GMT"})
+        r_stale = client.head(f"/dl/-100111/2/clip.mp4?playback_token={tok_clip}", headers={"Range": "bytes=0-99", "If-Range": "Mon, 01 Jan 2024 00:00:00 GMT"})
         assert r_stale.status_code == 200
         assert r_stale.headers["Content-Length"] == "1000"
+
+
+def test_strict_auth_rejects_unauthenticated_dl_when_loopback_disabled(monkeypatch):
+    monkeypatch.setenv("ENABLE_LEGACY_LOOPBACK", "false")
+    monkeypatch.setenv("MULTI_TENANT_STREAMING_ENABLED", "false")
+    monkeypatch.setattr("app.config.ENABLE_LEGACY_LOOPBACK", False)
+    monkeypatch.setattr("app.config.MULTI_TENANT_STREAMING_ENABLED", False)
+    client = TestClient(app)
+    r = client.get("/dl/-100111/1/empty.bin")
+    assert r.status_code in (401, 403)

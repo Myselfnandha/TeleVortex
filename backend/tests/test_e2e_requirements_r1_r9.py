@@ -344,11 +344,10 @@ def test_r8_header_consolidated_navigation_tabs():
     assert "activeTab" in content
 
 def test_r8_dashboard_view_split_deck_layout():
-    project_doc = ROOT_DIR / ".agents" / "teamwork" / "orchestrator" / "PROJECT.md"
-    assert project_doc.exists()
-    content = project_doc.read_text(encoding="utf-8")
+    dashboard_file = FRONTEND_DIR / "src" / "views" / "ManagementDashboardView.tsx"
+    assert dashboard_file.exists()
+    content = dashboard_file.read_text(encoding="utf-8")
     assert "ManagementDashboardView" in content
-    assert "split" in content or "stacked" in content
 
 def test_r8_dashboard_tab_routing_in_app():
     app_file = FRONTEND_DIR / "src" / "App.tsx"

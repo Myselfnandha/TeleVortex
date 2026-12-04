@@ -71,19 +71,32 @@ async def test_media_cache_status_and_limits():
 @pytest.mark.asyncio
 async def test_cinema_videos_functional_schema():
     """Verify cinema videos endpoint returns correctly formatted video entities."""
-    async with make_client(timeout=10.0) as client:
-        res = await client.get("/api/media/videos/me?limit=5")
-        assert res.status_code == 200
-        data = res.json()
-        assert "chat_id" in data
-        assert "count" in data
-        assert "videos" in data
-        assert isinstance(data["videos"], list)
-        if len(data["videos"]) > 0:
-            vid = data["videos"][0]
-            assert "message_id" in vid
-            assert "filename" in vid
-            assert "file_size" in vid
+    from unittest.mock import AsyncMock, MagicMock
+
+    async def _empty_iter(*_args, **_kwargs):
+        if False:
+            yield None
+
+    fake_client = MagicMock()
+    fake_client.is_user_authorized = AsyncMock(return_value=True)
+    fake_client.get_me = AsyncMock(return_value=MagicMock(id=6161427514))
+    fake_client.get_messages = AsyncMock(return_value=[])
+    fake_client.iter_messages = _empty_iter
+
+    with patch.object(TelegramClientManager, "get_client", new=AsyncMock(return_value=fake_client)):
+        async with make_client(timeout=10.0) as client:
+            res = await client.get("/api/media/videos/me?limit=5")
+            assert res.status_code == 200
+            data = res.json()
+            assert "chat_id" in data
+            assert "count" in data
+            assert "videos" in data
+            assert isinstance(data["videos"], list)
+            if len(data["videos"]) > 0:
+                vid = data["videos"][0]
+                assert "message_id" in vid
+                assert "filename" in vid
+                assert "file_size" in vid
 
 @pytest.mark.asyncio
 async def test_path_traversal_probes():

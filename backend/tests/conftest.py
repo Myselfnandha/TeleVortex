@@ -5,12 +5,17 @@ from pathlib import Path
 import shutil
 import pytest
 
+# Ensure synthetic Telegram API credentials exist before any test imports app.config / app.telegram_client
+os.environ.setdefault("TG_API_ID", "123456")
+os.environ.setdefault("TG_API_HASH", "0123456789abcdef0123456789abcdef")
+
 
 @pytest.fixture(scope="session", autouse=True)
 def _isolate_test_settings_store(tmp_path_factory: pytest.TempPathFactory):
     """Redirect app.config DB_PATH, DATA_DIR and ENV_FILE into a temporary pytest directory."""
     import app.config as cfg
     import app.auth as auth_mod
+    import app.telegram_client as tg_client_mod
 
     orig_db = getattr(cfg, "DB_PATH", None)
     orig_env = getattr(cfg, "ENV_FILE", None)
@@ -24,11 +29,17 @@ def _isolate_test_settings_store(tmp_path_factory: pytest.TempPathFactory):
     cfg.DB_PATH = test_db
     cfg.ENV_FILE = test_env
     cfg.DATA_DIR = tmp_dir
+    cfg.API_ID = 123456
+    cfg.API_HASH = "0123456789abcdef0123456789abcdef"
+    tg_client_mod.API_ID = 123456
+    tg_client_mod.API_HASH = "0123456789abcdef0123456789abcdef"
     cfg.ENABLE_LEGACY_LOOPBACK = True
     cfg.MULTI_TENANT_STREAMING_ENABLED = False
     auth_mod.API_AUTH_TOKEN = ""
     auth_mod.ENABLE_API_AUTH = False
     # Reset module-level env mutations from collection-time test files (e.g. test_milestone_3_suite.py)
+    os.environ["TG_API_ID"] = "123456"
+    os.environ["TG_API_HASH"] = "0123456789abcdef0123456789abcdef"
     os.environ["MULTI_TENANT_STREAMING_ENABLED"] = "false"
     os.environ["ENABLE_LEGACY_LOOPBACK"] = "true"
     os.environ.pop("API_AUTH_TOKEN", None)
@@ -48,6 +59,7 @@ def _restore_runtime_config_defaults():
     """Restore runtime boolean feature flags and env vars mutated inside individual tests."""
     import app.config as cfg
     import app.auth as auth_mod
+    import app.telegram_client as tg_client_mod
 
     prev_turbo = cfg.ENABLE_MULTI_ACCOUNT_TURBO
     prev_adaptive = cfg.ADAPTIVE_MULTI_TURBO_ENABLED

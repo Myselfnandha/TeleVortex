@@ -40,8 +40,12 @@ def _restore_runtime_config_defaults():
 
     prev_turbo = cfg.ENABLE_MULTI_ACCOUNT_TURBO
     prev_adaptive = cfg.ADAPTIVE_MULTI_TURBO_ENABLED
+    prev_mt = cfg.MULTI_TENANT_STREAMING_ENABLED
+    prev_loopback = cfg.ENABLE_LEGACY_LOOPBACK
     try:
         yield
     finally:
         cfg.ENABLE_MULTI_ACCOUNT_TURBO = prev_turbo
         cfg.ADAPTIVE_MULTI_TURBO_ENABLED = prev_adaptive
+        cfg.MULTI_TENANT_STREAMING_ENABLED = prev_mt
+        cfg.ENABLE_LEGACY_LOOPBACK = prev_loopback

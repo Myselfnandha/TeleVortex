@@ -369,11 +369,16 @@ class StreamCacheManager:
                             shutil.copyfile(slice_path, block_path)
                         except Exception:
                             pass
-            self._schedule_background_disk_guard()
             now_ttl = time.time()
-            if (now_ttl - getattr(self, "_last_ttl_evict_ts", 0.0)) >= 60.0:
+            last_ttl = getattr(self, "_last_ttl_evict_ts", None)
+            if last_ttl is None:
+                self._last_ttl_evict_ts = now_ttl
+                self._schedule_background_disk_guard()
+            elif (now_ttl - last_ttl) >= 60.0:
                 self._last_ttl_evict_ts = now_ttl
                 self.evict_if_needed()
+            else:
+                self._schedule_background_disk_guard()
             return True
         except Exception as e:
             logger.debug(f"Could not put slice {offset}: {e}")

@@ -177,9 +177,9 @@ def test_check2_byte_range_semantics_and_edge_cases():
     s, e, status, err = parse_http_range("", 5000)
     assert status == 200 and s == 0 and e == 4999 and err is None
 
-    # 2. Empty file (file_size = 0) with NO Range header -> 200 OK, 0 length
+    # 2. Empty file (file_size = 0) with NO Range header -> 200 OK, 0 length (end=-1 so end-start+1==0)
     s, e, status, err = parse_http_range("", 0)
-    assert status == 200 and s == 0 and e == 0 and err is None
+    assert status == 200 and s == 0 and e == -1 and err is None
 
     # 3. Empty file (file_size = 0) with Range header -> 416 Range Not Satisfiable (RFC 9110 Section 14.1.2)
     for empty_range in ["bytes=0-", "bytes=0-0", "bytes=-100", "bytes=10-20"]:

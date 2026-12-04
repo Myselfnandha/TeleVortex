@@ -45,19 +45,11 @@ API_AUTH_TOKEN = _get_or_create_local_app_token()
 ENABLE_API_AUTH = os.getenv("ENABLE_API_AUTH", "false").lower() in ("1", "true", "yes")
 
 
-def is_loopback_request(request: Request) -> bool:
+def is_direct_loopback_client(request: Request) -> bool:
     """
-    Checks if the request is strictly from local loopback (127.0.0.1 / ::1 / localhost)
-    and did NOT arrive through an external proxy, tunnel, or forwarded header.
-    Test client hosts are accepted only during test execution.
-    When ENABLE_LEGACY_LOOPBACK is False or MULTI_TENANT_STREAMING_ENABLED is True,
-    loopback bypass is disabled to enforce strict tenant authentication.
+    Returns True only if the TCP peer is local loopback (127.0.0.1 / ::1 / localhost)
+    and no proxy/tunnel forwarding headers are present.
     """
-    from app.config import ENABLE_LEGACY_LOOPBACK, MULTI_TENANT_STREAMING_ENABLED
-    if not ENABLE_LEGACY_LOOPBACK or MULTI_TENANT_STREAMING_ENABLED:
-        return False
-
-    # Any forwarding proxy headers indicate external routing (e.g. Cloudflare Tunnel, ngrok, reverse proxy)
     for header in (
         "cf-connecting-ip",
         "x-forwarded-for",
@@ -75,6 +67,20 @@ def is_loopback_request(request: Request) -> bool:
     is_test_env = bool(os.getenv("PYTEST_CURRENT_TEST")) or os.getenv("TG_TEST_MODE", "").lower() in ("1", "true", "yes")
     allowed_hosts = ("127.0.0.1", "::1", "localhost", "testserver", "testclient") if is_test_env else ("127.0.0.1", "::1", "localhost")
     return client_host in allowed_hosts
+
+
+def is_loopback_request(request: Request) -> bool:
+    """
+    Checks if the request is strictly from local loopback (127.0.0.1 / ::1 / localhost)
+    and did NOT arrive through an external proxy, tunnel, or forwarded header.
+    Test client hosts are accepted only during test execution.
+    When ENABLE_LEGACY_LOOPBACK is False or MULTI_TENANT_STREAMING_ENABLED is True,
+    loopback bypass is disabled to enforce strict tenant authentication.
+    """
+    from app.config import ENABLE_LEGACY_LOOPBACK, MULTI_TENANT_STREAMING_ENABLED
+    if not ENABLE_LEGACY_LOOPBACK or MULTI_TENANT_STREAMING_ENABLED:
+        return False
+    return is_direct_loopback_client(request)
 
 
 def is_authenticated(request: Request) -> bool:

@@ -64,8 +64,9 @@ async def get_device_auth_status(request: Request, response: Response):
     Checks whether local/LAN authorization is required and automatically issues an
     HttpOnly installation-scoped cookie for direct loopback requests (zero-config local auth).
     """
-    from app.auth import API_AUTH_TOKEN, ENABLE_API_AUTH, is_authenticated, is_loopback_request
-    is_loopback = is_loopback_request(request)
+    from app.auth import API_AUTH_TOKEN, ENABLE_API_AUTH, is_authenticated, is_direct_loopback_client
+    from app.config import MULTI_TENANT_STREAMING_ENABLED
+    is_loopback = is_direct_loopback_client(request) and not MULTI_TENANT_STREAMING_ENABLED
     must_auth = bool(API_AUTH_TOKEN) or ENABLE_API_AUTH or not is_loopback
     is_authed = is_authenticated(request)
     auto_authenticated = False
@@ -87,8 +88,8 @@ async def get_device_auth_status(request: Request, response: Response):
 @router.post("/lan/pair-code")
 async def create_lan_pair_code(request: Request, _auth: bool = Depends(verify_admin_auth)):
     """Generates a short-lived 6-digit one-time pairing code for LAN devices."""
-    from app.auth import is_loopback_request
-    if not is_loopback_request(request):
+    from app.auth import is_direct_loopback_client
+    if not is_direct_loopback_client(request):
         raise HTTPException(status_code=403, detail="LAN pairing codes can only be generated from the local host.")
     now = time.time()
     expired = [c for c, exp in _lan_pair_codes.items() if exp <= now]

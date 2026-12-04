@@ -35,8 +35,14 @@ impl UploadEngine {
                 "INVALID_PART_SIZE: part size {bytes_len} must be within 1..=524288 bytes"
             ));
         }
-        if self.pacer.is_account_cooling_scoped(tenant_id, account_idx).await {
-            return Err(format!("FLOOD_WAIT_COOLDOWN: Account {account_idx} is cooling down"));
+        if self
+            .pacer
+            .is_account_cooling_scoped(tenant_id, account_idx)
+            .await
+        {
+            return Err(format!(
+                "FLOOD_WAIT_COOLDOWN: Account {account_idx} is cooling down"
+            ));
         }
 
         // Wait on tenant/account pacer BEFORE acquiring global upload concurrency permits

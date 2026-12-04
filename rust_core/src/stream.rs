@@ -2,6 +2,7 @@ use bytes::Bytes;
 use grammers_client::Client;
 use grammers_tl_types as tl;
 use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tokio::sync::{RwLock, Semaphore};
 
@@ -68,7 +69,7 @@ impl ChunkRingCache {
         }
         let page_sz = CACHE_PAGE_SIZE;
         let first_page = key.offset - (key.offset % page_sz);
-        let end_offset = key.offset + key.limit as i64;
+        let end_offset = key.offset.checked_add(key.limit as i64)?;
         let mut assembled = bytes::BytesMut::with_capacity(key.limit as usize);
         let mut cur_page = first_page;
         while cur_page < end_offset {
@@ -113,7 +114,7 @@ impl ChunkRingCache {
         if key.offset % CACHE_PAGE_SIZE == 0
             && data.len() == key.limit as usize
             && data.len() >= page_sz
-            && data.len() % page_sz == 0
+            && data.len().is_multiple_of(page_sz)
         {
             let pages = data.len() / page_sz;
             for p_idx in 0..pages {
@@ -138,25 +139,43 @@ type AuthedDcKey = (String, usize, i32, bool);
 type AccountSemaphoreMap = HashMap<(String, usize), Arc<Semaphore>>;
 type AuthLockMap = HashMap<AuthedDcKey, Arc<tokio::sync::Mutex<()>>>;
 type InFlightKey = (ChunkKey, Option<usize>);
-type InFlightMap = HashMap<InFlightKey, tokio::sync::broadcast::Sender<Result<Bytes, String>>>;
+#[derive(Clone)]
+struct InFlightEntry {
+    tx: tokio::sync::broadcast::Sender<Result<Bytes, String>>,
+    active: Arc<AtomicBool>,
+}
+type InFlightMap = HashMap<InFlightKey, InFlightEntry>;
 
 struct InFlightGuard {
     in_flight: Arc<tokio::sync::Mutex<InFlightMap>>,
     key: InFlightKey,
     tx: tokio::sync::broadcast::Sender<Result<Bytes, String>>,
+    active: Arc<AtomicBool>,
     completed: bool,
 }
 
 impl Drop for InFlightGuard {
     fn drop(&mut self) {
         if !self.completed {
+            // Mark inactive synchronously before broadcasting so waking waiters never re-subscribe to this entry
+            self.active.store(false, Ordering::Release);
+            let active_ptr = Arc::clone(&self.active);
             if let Ok(mut map) = self.in_flight.try_lock() {
-                map.remove(&self.key);
+                if let Some(cur) = map.get(&self.key) {
+                    if Arc::ptr_eq(&cur.active, &active_ptr) {
+                        map.remove(&self.key);
+                    }
+                }
             } else {
                 let in_flight = Arc::clone(&self.in_flight);
                 let key = self.key.clone();
                 tokio::spawn(async move {
-                    in_flight.lock().await.remove(&key);
+                    let mut map = in_flight.lock().await;
+                    if let Some(cur) = map.get(&key) {
+                        if Arc::ptr_eq(&cur.active, &active_ptr) {
+                            map.remove(&key);
+                        }
+                    }
                 });
             }
             let _ = self.tx.send(Err("INFLIGHT_CANCELLED".to_string()));
@@ -210,12 +229,28 @@ impl StreamEngine {
         }
         let mut map = self.auth_locks.write().await;
         if map.len() > 256 {
-            map.clear();
+            map.retain(|_, v| Arc::strong_count(v) > 1 || v.try_lock().is_err());
         }
         Arc::clone(
             map.entry(key.clone())
                 .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
         )
+    }
+
+    pub async fn cleanup_account_semaphores(&self, tenant_id: &str, account_idx: Option<usize>) {
+        let mut bulk = self.account_semaphores.write().await;
+        let mut exp = self.express_semaphores.write().await;
+        match account_idx {
+            Some(idx) => {
+                let k = (tenant_id.to_string(), idx);
+                bulk.remove(&k);
+                exp.remove(&k);
+            }
+            None => {
+                bulk.retain(|(t, _), _| t != tenant_id);
+                exp.retain(|(t, _), _| t != tenant_id);
+            }
+        }
     }
 
     async fn get_lane_semaphore(
@@ -293,7 +328,9 @@ impl StreamEngine {
                                     .take_while(|c| c.is_ascii_digit())
                                     .collect::<String>();
                                 if let Ok(secs) = num_str.parse::<u64>() {
-                                    self.pacer.report_flood_wait_scoped(tenant_id, account_idx, secs).await;
+                                    self.pacer
+                                        .report_flood_wait_scoped(tenant_id, account_idx, secs)
+                                        .await;
                                 }
                             }
                         }
@@ -365,8 +402,14 @@ impl StreamEngine {
         priority: StreamPriority,
         account_idx: usize,
     ) -> Result<Bytes, String> {
-        if offset < 0 || limit <= 0 || limit > MAX_CHUNK_SIZE_BYTES {
-            return Err(format!("INVALID_CHUNK_BOUNDS: offset={offset}, limit={limit}"));
+        if offset < 0
+            || limit <= 0
+            || limit > MAX_CHUNK_SIZE_BYTES
+            || offset.checked_add(limit as i64).is_none()
+        {
+            return Err(format!(
+                "INVALID_CHUNK_BOUNDS: offset={offset}, limit={limit}"
+            ));
         }
 
         let is_express = priority == StreamPriority::High;
@@ -412,7 +455,8 @@ impl StreamEngine {
             let lock = self.get_auth_lock(&dc_key).await;
             let _guard = lock.lock().await;
             if !self.authed_dcs.read().await.contains(&dc_key) {
-                self.copy_auth_to_dc(client, dc_id, tenant_id, account_idx).await?;
+                self.copy_auth_to_dc(client, dc_id, tenant_id, account_idx)
+                    .await?;
                 self.authed_dcs.write().await.insert(dc_key.clone());
             }
         }
@@ -431,7 +475,8 @@ impl StreamEngine {
                 if err_str.contains("AUTH_KEY_UNREGISTERED") {
                     let lock = self.get_auth_lock(&dc_key).await;
                     let _guard = lock.lock().await;
-                    self.copy_auth_to_dc(client, dc_id, tenant_id, account_idx).await?;
+                    self.copy_auth_to_dc(client, dc_id, tenant_id, account_idx)
+                        .await?;
                     self.authed_dcs.write().await.insert(dc_key);
                     drop(_guard);
                     tokio::time::timeout(
@@ -454,7 +499,9 @@ impl StreamEngine {
                             wait_secs = secs;
                         }
                     }
-                    self.pacer.report_flood_wait_scoped(tenant_id, account_idx, wait_secs).await;
+                    self.pacer
+                        .report_flood_wait_scoped(tenant_id, account_idx, wait_secs)
+                        .await;
                     return Err(format!("FLOOD_WAIT_{wait_secs}: {err_str}"));
                 } else {
                     return Err(format!("MTProto GetFile error: {e:?}"));
@@ -484,8 +531,14 @@ impl StreamEngine {
         priority: StreamPriority,
         account_idx: usize,
     ) -> Result<Bytes, String> {
-        if offset < 0 || limit <= 0 || limit > MAX_CHUNK_SIZE_BYTES {
-            return Err(format!("INVALID_CHUNK_BOUNDS: offset={offset}, limit={limit}"));
+        if offset < 0
+            || limit <= 0
+            || limit > MAX_CHUNK_SIZE_BYTES
+            || offset.checked_add(limit as i64).is_none()
+        {
+            return Err(format!(
+                "INVALID_CHUNK_BOUNDS: offset={offset}, limit={limit}"
+            ));
         }
 
         let key = ChunkKey {
@@ -516,15 +569,26 @@ impl StreamEngine {
             }
             let maybe_rx = {
                 let mut map = self.in_flight.lock().await;
-                if let Some(existing_tx) = map.get(&sf_key) {
-                    Some(existing_tx.subscribe())
+                if let Some(existing) = map
+                    .get(&sf_key)
+                    .filter(|e| e.active.load(Ordering::Acquire))
+                {
+                    Some(existing.tx.subscribe())
                 } else {
                     let (tx, _) = tokio::sync::broadcast::channel(1);
-                    map.insert(sf_key.clone(), tx.clone());
+                    let active = Arc::new(AtomicBool::new(true));
+                    map.insert(
+                        sf_key.clone(),
+                        InFlightEntry {
+                            tx: tx.clone(),
+                            active: Arc::clone(&active),
+                        },
+                    );
                     leader_guard = Some(InFlightGuard {
                         in_flight: Arc::clone(&self.in_flight),
                         key: sf_key.clone(),
                         tx,
+                        active,
                         completed: false,
                     });
                     None
@@ -620,8 +684,13 @@ impl StreamEngine {
 
         {
             let mut map = self.in_flight.lock().await;
-            map.remove(&sf_key);
+            if let Some(cur) = map.get(&sf_key) {
+                if Arc::ptr_eq(&cur.active, &guard.active) {
+                    map.remove(&sf_key);
+                }
+            }
         }
+        guard.active.store(false, Ordering::Release);
         guard.completed = true;
         let _ = guard.tx.send(fetch_res.clone());
         fetch_res
@@ -729,7 +798,10 @@ mod tests {
         };
         cache.insert(full_key.clone(), Bytes::from(payload)).await;
 
-        let reassembled = cache.get(&full_key).await.expect("1MB should reassemble from two 512KB pages");
+        let reassembled = cache
+            .get(&full_key)
+            .await
+            .expect("1MB should reassemble from two 512KB pages");
         assert_eq!(reassembled.len(), one_mb);
         assert_eq!(reassembled[0], 1);
         assert_eq!(reassembled[half_mb], 2);
@@ -741,7 +813,10 @@ mod tests {
             offset: half_mb as i64 + 4096,
             limit: 65536,
         };
-        let sub = cache.get(&sub_key).await.expect("64KB probe inside page 1 must hit cache");
+        let sub = cache
+            .get(&sub_key)
+            .await
+            .expect("64KB probe inside page 1 must hit cache");
         assert_eq!(sub.len(), 65536);
         assert!(sub.iter().all(|&b| b == 2));
     }

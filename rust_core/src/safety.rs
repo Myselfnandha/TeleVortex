@@ -120,23 +120,31 @@ impl AntiBanPacer {
             }
         }
         let mut map = self.scoped_buckets.write().await;
-        if map.len() > 256 {
-            map.clear();
+        if map.len() > 256 && !map.contains_key(&key) {
+            map.retain(|k, v| k.0 == "default" || Arc::strong_count(v) > 1);
+            if map.len() > 512 {
+                if let Some(evict_k) = map.keys().find(|k| k.0 != "default").cloned() {
+                    map.remove(&evict_k);
+                }
+            }
         }
-        Arc::clone(
-            map.entry(key)
-                .or_insert_with(|| {
-                    Arc::new(TokenBucket::new(
-                        self.initial_rate_mbs,
-                        4.0,
-                        self.max_rate_mbs,
-                        self.capacity_mb,
-                    ))
-                }),
-        )
+        Arc::clone(map.entry(key).or_insert_with(|| {
+            Arc::new(TokenBucket::new(
+                self.initial_rate_mbs,
+                4.0,
+                self.max_rate_mbs,
+                self.capacity_mb,
+            ))
+        }))
     }
 
-    pub async fn wait_for_slot_scoped(&self, tenant_id: &str, account_idx: usize, chunk_size: usize, is_unlimited: bool) {
+    pub async fn wait_for_slot_scoped(
+        &self,
+        tenant_id: &str,
+        account_idx: usize,
+        chunk_size: usize,
+        is_unlimited: bool,
+    ) {
         let key = (tenant_id.to_string(), account_idx);
         let cooldown = {
             let map = self.account_cooldowns.read().await;
@@ -157,7 +165,8 @@ impl AntiBanPacer {
 
     #[allow(dead_code)]
     pub async fn wait_for_slot(&self, account_idx: usize, chunk_size: usize, is_unlimited: bool) {
-        self.wait_for_slot_scoped("default", account_idx, chunk_size, is_unlimited).await;
+        self.wait_for_slot_scoped("default", account_idx, chunk_size, is_unlimited)
+            .await;
     }
 
     pub async fn report_success_scoped(&self, tenant_id: &str, account_idx: usize, bytes: usize) {
@@ -165,8 +174,10 @@ impl AntiBanPacer {
         let bucket = self.get_bucket(tenant_id, account_idx).await;
         let should_increase = {
             let mut map = self.scoped_success_bytes.write().await;
-            if map.len() > 256 {
-                map.clear();
+            if map.len() > 256 && !map.contains_key(&key) {
+                if let Some(evict_k) = map.keys().find(|k| k.0 != "default").cloned() {
+                    map.remove(&evict_k);
+                }
             }
             let entry = map.entry(key).or_insert(0);
             *entry = entry.saturating_add(bytes as u64);
@@ -195,7 +206,12 @@ impl AntiBanPacer {
         }
     }
 
-    pub async fn report_flood_wait_scoped(&self, tenant_id: &str, account_idx: usize, seconds: u64) {
+    pub async fn report_flood_wait_scoped(
+        &self,
+        tenant_id: &str,
+        account_idx: usize,
+        seconds: u64,
+    ) {
         let clamped_secs = seconds.min(86_400).saturating_add(1);
         let now = Instant::now();
         let until = now
@@ -229,7 +245,8 @@ impl AntiBanPacer {
 
     #[allow(dead_code)]
     pub async fn report_flood_wait(&self, account_idx: usize, seconds: u64) {
-        self.report_flood_wait_scoped("default", account_idx, seconds).await;
+        self.report_flood_wait_scoped("default", account_idx, seconds)
+            .await;
     }
 
     pub async fn is_account_cooling_scoped(&self, tenant_id: &str, account_idx: usize) -> bool {
@@ -298,7 +315,9 @@ mod tests {
     #[tokio::test]
     async fn test_flood_wait_u64_max_no_overflow_or_panic() {
         let pacer = AntiBanPacer::new(10.0, 20.0);
-        pacer.report_flood_wait_scoped("tenant_max", 0, u64::MAX).await;
+        pacer
+            .report_flood_wait_scoped("tenant_max", 0, u64::MAX)
+            .await;
         assert!(pacer.is_account_cooling_scoped("tenant_max", 0).await);
     }
 
@@ -316,7 +335,9 @@ mod tests {
     #[tokio::test]
     async fn test_per_tenant_aimd_isolation() {
         let pacer = AntiBanPacer::new(10.0, 20.0);
-        pacer.report_success_scoped("tenant_a", 0, 5 * 1024 * 1024).await;
+        pacer
+            .report_success_scoped("tenant_a", 0, 5 * 1024 * 1024)
+            .await;
         let rate_a_before = pacer.get_bucket("tenant_a", 0).await.get_current_rate_mbs();
         let rate_b_before = pacer.get_bucket("tenant_b", 0).await.get_current_rate_mbs();
         assert!(rate_a_before > rate_b_before);

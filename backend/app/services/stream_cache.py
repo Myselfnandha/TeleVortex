@@ -402,7 +402,15 @@ class StreamCacheManager:
         key = self._get_cache_key(chat_id, message_id, user_id=user_id)
         with self._locks_lock:
             if len(self._merge_locks) > 512:
-                self._merge_locks.clear()
+                for k_evict in list(self._merge_locks.keys()):
+                    if k_evict == key:
+                        continue
+                    candidate_lock = self._merge_locks[k_evict]
+                    if candidate_lock.acquire(blocking=False):
+                        try:
+                            self._merge_locks.pop(k_evict, None)
+                        finally:
+                            candidate_lock.release()
             if key not in self._merge_locks:
                 self._merge_locks[key] = threading.Lock()
             lock = self._merge_locks[key]

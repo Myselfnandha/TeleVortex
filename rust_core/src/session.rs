@@ -70,7 +70,10 @@ pub fn decode_telethon_string_session(raw: &str) -> Result<TelethonSessionInfo, 
             auth_key,
         })
     } else {
-        Err(format!("Unexpected session byte length: {} (expected 263 or 275)", bytes.len()))
+        Err(format!(
+            "Unexpected session byte length: {} (expected 263 or 275)",
+            bytes.len()
+        ))
     }
 }
 
@@ -96,7 +99,13 @@ pub fn sanitize_tenant_component(raw: &str) -> String {
     }
     let prefix: String = trimmed
         .chars()
-        .map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' })
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
         .take(32)
         .collect();
     let digest = fnv1a_32(trimmed);
@@ -154,7 +163,9 @@ async fn open_seeded_scoped_session(
     if let Err(e) = std::fs::create_dir_all(&db_dir) {
         let is_test = cfg!(test) || std::env::var("TG_TEST_MODE").is_ok();
         if !is_test {
-            return Err(format!("Failed to create Rust session directory {db_dir:?}: {e}"));
+            return Err(format!(
+                "Failed to create Rust session directory {db_dir:?}: {e}"
+            ));
         }
     }
     let db_path = if db_dir.exists() {
@@ -162,7 +173,9 @@ async fn open_seeded_scoped_session(
     } else if cfg!(test) || std::env::var("TG_TEST_MODE").is_ok() {
         std::env::temp_dir().join(&db_filename)
     } else {
-        return Err(format!("Rust session directory {db_dir:?} is unavailable; set TG_DATA_DIR"));
+        return Err(format!(
+            "Rust session directory {db_dir:?} is unavailable; set TG_DATA_DIR"
+        ));
     };
     let session = Arc::new(
         SqliteSession::open(&db_path)
@@ -348,11 +361,7 @@ impl MultiAccountSessionPool {
         map.keys().filter(|(k, _)| k == &t).count()
     }
 
-    pub async fn remove_scoped_client(
-        &self,
-        tenant_id: &str,
-        account_idx: Option<usize>,
-    ) -> usize {
+    pub async fn remove_scoped_client(&self, tenant_id: &str, account_idx: Option<usize>) -> usize {
         let mut map = self.clients.write().await;
         let t = sanitize_tenant_component(tenant_id);
         let removed_keys: Vec<(String, usize)> = map

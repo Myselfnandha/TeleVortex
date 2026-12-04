@@ -203,17 +203,31 @@ async fn register_session_handler(
             format!("Invalid api_id: {}", payload.api_id),
         ));
     }
-    let info = session::decode_telethon_string_session(&payload.session_string)
-        .map_err(|e| {
-            tracing::error!("register_session_handler: failed to decode session string: {e}");
-            (StatusCode::BAD_REQUEST, e)
-        })?;
+    let info = session::decode_telethon_string_session(&payload.session_string).map_err(|e| {
+        tracing::error!("register_session_handler: failed to decode session string: {e}");
+        (StatusCode::BAD_REQUEST, e)
+    })?;
     let home_dc = info.dc_id;
     if !(1..=5).contains(&home_dc) {
         return Err((
             StatusCode::BAD_REQUEST,
             format!("Invalid Telegram DC ID: {home_dc}"),
         ));
+    }
+
+    struct AbortOnDrop(
+        Option<tokio::task::AbortHandle>,
+        Option<tokio::task::AbortHandle>,
+    );
+    impl Drop for AbortOnDrop {
+        fn drop(&mut self) {
+            if let Some(h) = self.0.take() {
+                h.abort();
+            }
+            if let Some(h) = self.1.take() {
+                h.abort();
+            }
+        }
     }
 
     let (bulk_client, bulk_abort, express_client, express_abort) =
@@ -229,6 +243,7 @@ async fn register_session_handler(
             (StatusCode::BAD_REQUEST, e)
         })?;
 
+    let mut runner_guard = AbortOnDrop(Some(bulk_abort.clone()), Some(express_abort.clone()));
     let total = state
         .pool
         .set_scoped_dual_clients_with_runner(
@@ -240,8 +255,16 @@ async fn register_session_handler(
             express_abort,
         )
         .await;
-    state.stream_engine.clear_authed_dcs(Some(&tenant_id), Some(acc_idx)).await;
-    state.stream_engine.mark_dc_authed(&tenant_id, acc_idx, home_dc).await;
+    runner_guard.0 = None;
+    runner_guard.1 = None;
+    state
+        .stream_engine
+        .clear_authed_dcs(Some(&tenant_id), Some(acc_idx))
+        .await;
+    state
+        .stream_engine
+        .mark_dc_authed(&tenant_id, acc_idx, home_dc)
+        .await;
     tracing::info!("register_session_handler: successfully registered tenant={tenant_id} account={acc_idx} (home DC {home_dc})");
     Ok(Json(RegisterSessionResponse {
         success: true,
@@ -263,6 +286,10 @@ async fn unregister_session_handler(
         .stream_engine
         .clear_authed_dcs(Some(&tenant_id), payload.account_idx)
         .await;
+    state
+        .stream_engine
+        .cleanup_account_semaphores(&tenant_id, payload.account_idx)
+        .await;
     let remaining = state.pool.scoped_count(&tenant_id).await;
     Json(serde_json::json!({
         "success": true,
@@ -275,7 +302,11 @@ async fn fetch_chunk_handler(
     State(state): State<Arc<AppState>>,
     Json(payload): Json<FetchChunkRequest>,
 ) -> Result<Response, (StatusCode, String)> {
-    if payload.offset < 0 || payload.limit <= 0 || payload.limit > MAX_CHUNK_SIZE_BYTES {
+    if payload.offset < 0
+        || payload.limit <= 0
+        || payload.limit > MAX_CHUNK_SIZE_BYTES
+        || payload.offset.checked_add(payload.limit as i64).is_none()
+    {
         return Err((
             StatusCode::BAD_REQUEST,
             format!(
@@ -309,7 +340,12 @@ async fn fetch_chunk_handler(
     } else {
         let req_idx = state.request_counter.fetch_add(1, Ordering::Relaxed);
         let mut chosen = indices[req_idx % indices.len()];
-        if state.pacer.is_account_cooling_scoped(&tenant_id, chosen).await && indices.len() > 1 {
+        if state
+            .pacer
+            .is_account_cooling_scoped(&tenant_id, chosen)
+            .await
+            && indices.len() > 1
+        {
             for step in 1..indices.len() {
                 let alt = indices[(req_idx + step) % indices.len()];
                 if !state.pacer.is_account_cooling_scoped(&tenant_id, alt).await {
@@ -321,7 +357,11 @@ async fn fetch_chunk_handler(
         chosen
     };
 
-    if state.pacer.is_account_cooling_scoped(&tenant_id, selected_idx).await {
+    if state
+        .pacer
+        .is_account_cooling_scoped(&tenant_id, selected_idx)
+        .await
+    {
         return Err((
             StatusCode::TOO_MANY_REQUESTS,
             format!("Account {selected_idx} is cooling down"),
@@ -349,7 +389,11 @@ async fn fetch_chunk_handler(
 
     let client = state
         .pool
-        .get_scoped_lane_client(&tenant_id, selected_idx, effective_prio == StreamPriority::High)
+        .get_scoped_lane_client(
+            &tenant_id,
+            selected_idx,
+            effective_prio == StreamPriority::High,
+        )
         .await
         .ok_or((
             StatusCode::BAD_REQUEST,
@@ -451,11 +495,19 @@ async fn prewarm_handler(
         indices[0]
     };
 
-    if state.pacer.is_account_cooling_scoped(&tenant_id, selected_idx).await {
+    if state
+        .pacer
+        .is_account_cooling_scoped(&tenant_id, selected_idx)
+        .await
+    {
         return StatusCode::TOO_MANY_REQUESTS;
     }
 
-    if let Some(client) = state.pool.get_scoped_lane_client(&tenant_id, selected_idx, true).await {
+    if let Some(client) = state
+        .pool
+        .get_scoped_lane_client(&tenant_id, selected_idx, true)
+        .await
+    {
         state
             .stream_engine
             .prewarm_header_and_tail(
@@ -487,7 +539,10 @@ async fn upload_part_handler(
     if raw_bytes.is_empty() || raw_bytes.len() > 512 * 1024 {
         return Err((
             StatusCode::BAD_REQUEST,
-            format!("INVALID_PART_SIZE: payload {} bytes exceeds 512 KB cap", raw_bytes.len()),
+            format!(
+                "INVALID_PART_SIZE: payload {} bytes exceeds 512 KB cap",
+                raw_bytes.len()
+            ),
         ));
     }
 
@@ -513,7 +568,9 @@ async fn upload_part_handler(
         if !indices.contains(&idx) {
             return Err((
                 StatusCode::BAD_REQUEST,
-                format!("Requested upload account index {idx} is not registered for tenant {tenant_id}"),
+                format!(
+                    "Requested upload account index {idx} is not registered for tenant {tenant_id}"
+                ),
             ));
         }
         idx
@@ -521,17 +578,25 @@ async fn upload_part_handler(
         indices[0]
     };
 
-    if state.pacer.is_account_cooling_scoped(&tenant_id, selected_idx).await {
+    if state
+        .pacer
+        .is_account_cooling_scoped(&tenant_id, selected_idx)
+        .await
+    {
         return Err((
             StatusCode::TOO_MANY_REQUESTS,
             format!("Account {selected_idx} is cooling down"),
         ));
     }
 
-    let client = state.pool.get_scoped_client(&tenant_id, selected_idx).await.ok_or((
-        StatusCode::BAD_REQUEST,
-        format!("Client unavailable for account index {selected_idx}"),
-    ))?;
+    let client = state
+        .pool
+        .get_scoped_client(&tenant_id, selected_idx)
+        .await
+        .ok_or((
+            StatusCode::BAD_REQUEST,
+            format!("Client unavailable for account index {selected_idx}"),
+        ))?;
 
     state
         .upload_engine
@@ -547,7 +612,10 @@ async fn upload_part_handler(
         )
         .await
         .map_err(|e| {
-            let status = if e.contains("FLOOD_WAIT") || e.contains("FLOOD_PREMIUM_WAIT") || e.contains("code: 420") {
+            let status = if e.contains("FLOOD_WAIT")
+                || e.contains("FLOOD_PREMIUM_WAIT")
+                || e.contains("code: 420")
+            {
                 StatusCode::TOO_MANY_REQUESTS
             } else if e.contains("INVALID_PART_SIZE") {
                 StatusCode::BAD_REQUEST
@@ -683,7 +751,31 @@ async fn main() {
         .await
         .expect("Failed to bind tg-rust-core listener");
     println!("tg-rust-core running on http://{addr}");
-    axum::serve(listener, app).await.expect("Server failure");
+    axum::serve(listener, app)
+        .with_graceful_shutdown(shutdown_signal())
+        .await
+        .expect("Server failure");
+}
+
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+    #[cfg(unix)]
+    let terminate = async {
+        if let Ok(mut sig) =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        {
+            sig.recv().await;
+        }
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+    tokio::select! {
+        _ = ctrl_c => {}
+        _ = terminate => {}
+    }
+    tracing::info!("tg-rust-core shutting down gracefully");
 }
 
 #[cfg(test)]
@@ -694,8 +786,14 @@ mod tests {
     #[tokio::test]
     async fn test_constant_time_token_auth_and_routes() {
         let state = build_app_state("secret_test_token".to_string());
-        assert!(constant_time_eq(b"Bearer secret_test_token", b"Bearer secret_test_token"));
-        assert!(!constant_time_eq(b"Bearer secret_test_token", b"Bearer wrong_token_12345"));
+        assert!(constant_time_eq(
+            b"Bearer secret_test_token",
+            b"Bearer secret_test_token"
+        ));
+        assert!(!constant_time_eq(
+            b"Bearer secret_test_token",
+            b"Bearer wrong_token_12345"
+        ));
 
         // Direct handler validation tests (zero network sockets required)
         let bad_chunk = fetch_chunk_handler(

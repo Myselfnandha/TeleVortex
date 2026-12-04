@@ -709,8 +709,8 @@ class StreamEngine:
                     if file_size > 0 and target_offset >= (file_size - 4 * 1024 * 1024):
                         stream_buffer.push_tail(norm_cid, message_id, target_offset, chunk_bytes, tenant_id=t_uid)
 
-                rust_timeout = 12.0 if is_head_chunk else (22.0 if is_media_player else 30.0)
-                rust_total_budget = 14.0 if is_head_chunk else (24.0 if is_media_player else 35.0)
+                rust_timeout = 8.0 if is_head_chunk else (15.0 if is_media_player else 28.0)
+                rust_total_budget = 10.0 if is_head_chunk else (18.0 if is_media_player else 32.0)
                 rust_budget_deadline = time.monotonic() + rust_total_budget
                 worker_pos = active_clients.index(worker_client) if worker_client in active_clients else 0
                 rust_candidates = [worker_client]
@@ -1124,7 +1124,7 @@ class StreamEngine:
                 if c_idx == 0:
                     res = await asyncio.shield(wire_fut)
                 else:
-                    res = await asyncio.wait_for(asyncio.shield(wire_fut) if is_lead else wire_fut, timeout=45.0)
+                    res = await asyncio.wait_for(asyncio.shield(wire_fut) if is_lead else wire_fut, timeout=25.0)
                 if isinstance(res, tuple) and len(res) == 2:
                     data, metrics = res
                 else:
@@ -1279,13 +1279,9 @@ class StreamEngine:
                         if not healthy_now:
                             healthy_now = active_clients
                         healthy_cnt = max(1, len(healthy_now))
-                        dyn_max_in_flight = min(16 if is_media_player else 24, max(4 if is_media_player else 8, (4 if is_media_player else 6) * healthy_cnt))
+                        dyn_max_in_flight = min(24, max(max_in_flight if not is_media_player else 6, 6 * healthy_cnt))
 
                         if is_media_player:
-                            # Adaptive buffer target: ~12s of measured playback bitrate, bounded to [6, 32] chunks (3-16 MB at 512KB)
-                            est_bitrate_mb_s = max(0.25, shared_stream_stats["player_mb_s"])
-                            target_buf_chunks = max(6, min(32, int(round((est_bitrate_mb_s * 12.0 * 1024 * 1024) / max(1, chunk_size)))))
-                            dyn_lookahead = max(10, min(max_lookahead, target_buf_chunks + 4))
                             ewma_vals = [
                                 self._worker_latency_ewma[id(c)] / 1000.0
                                 for c in healthy_now
@@ -1294,7 +1290,7 @@ class StreamEngine:
                             avg_lat = (
                                 (sum(ewma_vals) / len(ewma_vals))
                                 if ewma_vals
-                                else ((sum(client_latencies.values()) / len(client_latencies)) if client_latencies else 1.2)
+                                else ((sum(client_latencies.values()) / len(client_latencies)) if client_latencies else 0.35)
                             )
                             if next_to_deliver == 0:
                                 # Keep 1 in-flight for single account (preserves bandwidth for chunk 0);
@@ -1302,19 +1298,14 @@ class StreamEngine:
                                 allowed_in_flight = 1 if healthy_cnt == 1 else min(2, healthy_cnt)
                             elif next_to_deliver <= 2:
                                 allowed_in_flight = min(dyn_max_in_flight, max(2, 2 * healthy_cnt))
-                            elif runway >= dyn_lookahead:
-                                allowed_in_flight = 0
-                                await asyncio.sleep(0.05)
-                            elif runway >= target_buf_chunks:
-                                allowed_in_flight = 1
-                                await asyncio.sleep(0.02)
+                            elif runway >= 16:
+                                allowed_in_flight = 2
+                                if runway >= 20:
+                                    await asyncio.sleep(0.02)
                             else:
-                                # Scale concurrency by bitrate deficit vs per-socket throughput, capped to avoid saturating DC sockets
-                                per_socket_mb_s = max(0.25, wire_speed_mb_s / max(1, min(healthy_cnt * 2, len(in_flight) or 1)))
-                                needed_streams = int(round((est_bitrate_mb_s * 1.8) / per_socket_mb_s))
-                                rtt_scale = max(1.0, min(1.75, avg_lat / 1.0))
-                                target_depth = max(needed_streams, int(round(healthy_cnt * (2.5 if is_premium_rate else 2.0) * rtt_scale)))
-                                allowed_in_flight = max(2, min(dyn_max_in_flight, target_depth))
+                                rtt_scale = max(1.0, min(2.0, avg_lat / 0.30))
+                                target_depth = int(round(healthy_cnt * (3.5 if is_premium_rate else 3.0) * rtt_scale))
+                                allowed_in_flight = max(3, min(dyn_max_in_flight, target_depth))
                         else:
                             if next_to_deliver == 0:
                                 allowed_in_flight = 1 if healthy_cnt == 1 else min(2, healthy_cnt)
@@ -1379,11 +1370,7 @@ class StreamEngine:
                                 and 0 not in buffered
                                 and any(idx == 0 for idx in in_flight.values())
                             ):
-                                primary_ewma_ms = self._worker_latency_ewma.get(head_primary_cid) if head_primary_cid else None
-                                if primary_ewma_ms and primary_ewma_ms > 0:
-                                    hedge_wait_s = max(0.75, min(3.5, (primary_ewma_ms / 1000.0) * 1.5))
-                                else:
-                                    hedge_wait_s = 0.40
+                                hedge_wait_s = 0.35
                             else:
                                 hedge_wait_s = None
                             done, _ = await asyncio.wait(

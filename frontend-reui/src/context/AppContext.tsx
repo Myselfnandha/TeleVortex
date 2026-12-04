@@ -283,30 +283,13 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     setAuthError(null);
     try {
       const devStatus = await api.getDeviceAuthStatus();
-      const storedToken = api.getStoredToken();
-      const shouldProbeV3 = Boolean(devStatus.has_v3_session) || storedToken.length === 64;
-
-      if (shouldProbeV3) {
-        try {
-          const me = await api.v3GetMe();
-          setV3User(me);
-          setIsLocalNoAuth(false);
-          if (wasUnauthedRef.current) {
-            wasUnauthedRef.current = false;
-            socketService.refreshConnection();
-          }
-          await refreshAuth();
-          return;
-        } catch (v3Err) {
-          console.debug('V3 session probe unavailable:', v3Err);
-          setV3User(null);
-        }
-      } else {
-        setV3User(null);
-      }
-
-      if (devStatus.is_loopback && !devStatus.auth_required && devStatus.authenticated) {
+      setV3User(null);
+      if (devStatus.authenticated) {
         setIsLocalNoAuth(true);
+        if (wasUnauthedRef.current) {
+          wasUnauthedRef.current = false;
+          socketService.refreshConnection();
+        }
         await refreshAuth();
       } else {
         wasUnauthedRef.current = true;
@@ -314,27 +297,18 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         setAuthStatus({ authenticated: false });
       }
     } catch (outerErr) {
-      // Fallback to direct v3 check if device status endpoint is temporarily unreachable
-      try {
-        const me = await api.v3GetMe();
-        setV3User(me);
-        setIsLocalNoAuth(false);
-        await refreshAuth();
-      } catch (fallbackErr) {
-        setV3User(null);
-        setIsLocalNoAuth(false);
-        setAuthStatus({ authenticated: false });
-        const errObj = fallbackErr || outerErr;
-        const isExpectedAuthMiss = errObj instanceof ApiRequestError && (errObj.status === 401 || errObj.status === 403);
-        if (!isExpectedAuthMiss) {
-          setAuthError(
-            toContextualError(
-              outerErr ?? fallbackErr,
-              'Session Boot Check',
-              'Unable to reach TG Power Suite backend during initialization.'
-            )
-          );
-        }
+      setV3User(null);
+      setIsLocalNoAuth(false);
+      setAuthStatus({ authenticated: false });
+      const isExpectedAuthMiss = outerErr instanceof ApiRequestError && (outerErr.status === 401 || outerErr.status === 403);
+      if (!isExpectedAuthMiss) {
+        setAuthError(
+          toContextualError(
+            outerErr,
+            'Session Boot Check',
+            'Unable to reach TeleVortex backend during initialization.'
+          )
+        );
       }
     } finally {
       setIsAuthLoading(false);

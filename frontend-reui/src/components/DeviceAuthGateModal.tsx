@@ -1,8 +1,7 @@
 import React, { useState } from 'react';
-import { Shield, KeyRound, Eye, EyeOff, Lock, AlertCircle, ArrowRight } from 'lucide-react';
+import { Shield, KeyRound, Lock, AlertCircle, ArrowRight } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
-import { Checkbox } from '@/components/ui/checkbox';
 import {
   Dialog,
   DialogContent,
@@ -23,19 +22,17 @@ export const DeviceAuthGateModal: React.FC<DeviceAuthGateModalProps> = ({
   isOpen,
   onSuccess,
 }) => {
-  const { addToast, refreshAuth } = useApp();
-  const [tokenInput, setTokenInput] = useState(() => api.getStoredToken());
-  const [showToken, setShowToken] = useState(false);
+  const { addToast, refreshV3User } = useApp();
+  const [codeInput, setCodeInput] = useState('');
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [rememberDevice, setRememberDevice] = useState(true);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (loading) return;
-    const token = tokenInput.trim();
-    if (!token) {
-      setError('Please enter your API Security Key');
+    const code = codeInput.trim();
+    if (!code) {
+      setError('Please enter the 6-digit pairing code from your host device.');
       return;
     }
 
@@ -43,30 +40,21 @@ export const DeviceAuthGateModal: React.FC<DeviceAuthGateModalProps> = ({
     setError(null);
 
     try {
-      const res = await api.deviceLogin(token);
+      const res = await api.pairLanDevice(code);
       if (res.success) {
-        if (rememberDevice) {
-          api.setStoredToken(token);
-        } else {
-          api.setStoredToken('');
-        }
-
-        // Reconnect WebSocket with the verified token
-        socketService.reconnectWithToken(token);
-
+        socketService.refreshConnection();
         addToast({
           type: 'success',
-          title: 'Device Authorized',
-          message: 'Secure cloud session established.',
+          title: 'Device Paired',
+          message: 'Connected securely to your TeleVortex host.',
         });
-
-        await refreshAuth();
+        await refreshV3User();
         onSuccess();
       } else {
-        setError(res.message || 'Authorization failed');
+        setError(res.message || 'Pairing failed');
       }
     } catch (err: any) {
-      setError(err.message || 'Invalid API Security Key. Check your server settings.');
+      setError(err.message || 'Invalid or expired pairing code.');
     } finally {
       setLoading(false);
     }
@@ -83,10 +71,10 @@ export const DeviceAuthGateModal: React.FC<DeviceAuthGateModalProps> = ({
             <Shield className="w-6 h-6 animate-pulse" />
           </div>
           <DialogTitle className="text-lg font-bold tracking-tight">
-            Private Device Gate
+            LAN Device Pairing
           </DialogTitle>
           <DialogDescription className="text-xs text-muted-foreground max-w-[320px] leading-relaxed">
-            This server is private. Enter the <code className="text-primary font-mono font-semibold">API_AUTH_TOKEN</code> configured in your server environment or Secret File to authorize this device.
+            Enter the 6-digit pairing code generated in <span className="font-semibold text-foreground">Settings</span> on your host TeleVortex computer to authorize this device.
           </DialogDescription>
         </DialogHeader>
 
@@ -104,66 +92,46 @@ export const DeviceAuthGateModal: React.FC<DeviceAuthGateModalProps> = ({
               className="text-[11px] font-semibold uppercase tracking-wider text-muted-foreground flex items-center gap-1.5"
             >
               <KeyRound className="w-3.5 h-3.5 text-primary" />
-              <span>Security Token</span>
+              <span>6-Digit Pairing Code</span>
             </label>
-            <div className="relative">
-              <Input
-                id="device-gate-token"
-                type={showToken ? 'text' : 'password'}
-                placeholder="Paste API_AUTH_TOKEN here..."
-                value={tokenInput}
-                onChange={(e: React.ChangeEvent<HTMLInputElement>) => {
-                  setTokenInput(e.target.value);
-                  setError(null);
-                }}
-                disabled={loading}
-                autoFocus
-                className="pr-10 font-mono text-xs bg-background/50 border-input h-10"
-              />
-              <button
-                type="button"
-                onClick={() => setShowToken(!showToken)}
-                aria-label={showToken ? 'Hide security token' : 'Show security token'}
-                className="absolute right-2.5 top-1/2 -translate-y-1/2 text-muted-foreground hover:text-foreground transition-colors cursor-pointer p-1 rounded focus-visible:ring-2 focus-visible:ring-primary focus-visible:outline-none"
-              >
-                {showToken ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
-              </button>
-            </div>
-          </div>
-
-          <div className="flex items-center justify-between text-xs text-muted-foreground py-0.5">
-            <label htmlFor="device-gate-remember" className="flex items-center gap-2 cursor-pointer select-none">
-              <Checkbox
-                id="device-gate-remember"
-                checked={rememberDevice}
-                onCheckedChange={(checked) => setRememberDevice(checked === true)}
-              />
-              <span>Remember this device</span>
-            </label>
-            <span className="text-[10px] text-muted-foreground/70">1 year session</span>
+            <Input
+              id="device-gate-token"
+              type="text"
+              inputMode="numeric"
+              maxLength={6}
+              placeholder="000000"
+              value={codeInput}
+              onChange={(e: React.ChangeEvent<HTMLInputElement>) => {
+                setCodeInput(e.target.value.replace(/\D/g, '').slice(0, 6));
+                setError(null);
+              }}
+              disabled={loading}
+              autoFocus
+              className="font-mono text-center text-lg tracking-[0.4em] bg-background/50 border-input h-11"
+            />
           </div>
 
           <Button
             type="submit"
             className="w-full gap-2 cursor-pointer h-10 shadow-lg shadow-primary/20"
-            disabled={loading || !tokenInput.trim()}
+            disabled={loading || codeInput.trim().length < 6}
           >
             {loading ? (
               <>
                 <div className="w-3.5 h-3.5 border-2 border-primary-foreground border-t-transparent rounded-full animate-spin" />
-                <span>Verifying Key...</span>
+                <span>Pairing Device...</span>
               </>
             ) : (
               <>
                 <Lock className="w-4 h-4" />
-                <span>Authorize Device</span>
+                <span>Pair This Device</span>
                 <ArrowRight className="w-3.5 h-3.5 ml-auto opacity-70" />
               </>
             )}
           </Button>
 
           <p className="text-[10px] text-center text-muted-foreground/70 leading-relaxed pt-1">
-            Security keys are stored only in session storage and verified via HttpOnly device cookies.
+            Pairing issues an HttpOnly local session cookie valid for this LAN device.
           </p>
         </form>
       </DialogContent>

@@ -5,13 +5,11 @@ import { NetworkWatchdogBanner } from '@/components/NetworkWatchdogBanner';
 import { FloodWaitBanner } from '@/components/FloodWaitBanner';
 import { AuthModal } from '@/components/AuthModal';
 import { DeviceAuthGateModal } from '@/components/DeviceAuthGateModal';
-import { MultiTenantAuthModal } from '@/components/v3/MultiTenantAuthModal';
 import { ToastContainer } from '@/components/ToastContainer';
 import { ErrorBoundary } from '@/components/ErrorBoundary';
 import { ErrorStateBanner } from '@/components/ErrorStateBanner';
-import { Loader2, ShieldCheck, User } from 'lucide-react';
+import { Loader2, ShieldCheck } from 'lucide-react';
 import { api } from '@/services/api';
-import { socketService } from '@/services/socket';
 
 const ManagementDashboardView = React.lazy(() =>
   import('@/views/ManagementDashboardView').then((m) => ({ default: m.ManagementDashboardView }))
@@ -44,17 +42,24 @@ const MainLayout: React.FC = () => {
   const {
     activeTab,
     theme,
-    v3User,
     isLocalNoAuth,
-    isMultiTenantModalOpen,
-    setMultiTenantModalOpen,
+    authStatus,
+    setAuthModalOpen,
     refreshV3User,
     isAuthLoading,
     authError,
   } = useApp();
   const [isDeviceGateOpen, setIsDeviceGateOpen] = useState(false);
   const [bootProgress, setBootProgress] = useState(18);
-  const hasWorkspaceAccess = Boolean(v3User) || isLocalNoAuth;
+  const firstLaunchPromptedRef = React.useRef(false);
+  const hasWorkspaceAccess = isLocalNoAuth;
+
+  useEffect(() => {
+    if (hasWorkspaceAccess && authStatus && !authStatus.authenticated && !firstLaunchPromptedRef.current) {
+      firstLaunchPromptedRef.current = true;
+      setAuthModalOpen(true);
+    }
+  }, [hasWorkspaceAccess, authStatus, setAuthModalOpen]);
 
   useEffect(() => {
     if (!isAuthLoading) return;
@@ -69,30 +74,16 @@ const MainLayout: React.FC = () => {
   }, [isAuthLoading]);
 
   useEffect(() => {
-    if (v3User || isLocalNoAuth) {
+    if (isLocalNoAuth) {
+      setIsDeviceGateOpen(false);
       return;
     }
 
     let cancelled = false;
     const checkDeviceAuth = async () => {
       try {
-        const storedToken = api.getStoredToken();
-        // Never send 64-char v3 session tokens to legacy deviceLogin
-        if (storedToken && storedToken.length !== 64) {
-          try {
-            const loginRes = await api.deviceLogin(storedToken);
-            if (!cancelled && loginRes.success) {
-              socketService.reconnectWithToken(storedToken);
-              setIsDeviceGateOpen(false);
-              return;
-            }
-          } catch {
-            api.setStoredToken('');
-          }
-        }
-
         const status = await api.getDeviceAuthStatus();
-        if (!cancelled && status.auth_required && !status.authenticated && !status.has_v3_session) {
+        if (!cancelled && status.auth_required && !status.authenticated) {
           setIsDeviceGateOpen(true);
         }
       } catch {
@@ -102,7 +93,7 @@ const MainLayout: React.FC = () => {
     checkDeviceAuth();
 
     const unsubAuth = api.onAuthRequired(() => {
-      if (!v3User && !isLocalNoAuth && !isMultiTenantModalOpen) {
+      if (!isLocalNoAuth) {
         setIsDeviceGateOpen(true);
       }
     });
@@ -111,7 +102,7 @@ const MainLayout: React.FC = () => {
       cancelled = true;
       unsubAuth();
     };
-  }, [v3User, isLocalNoAuth, isMultiTenantModalOpen]);
+  }, [isLocalNoAuth]);
 
   if (isAuthLoading) {
     const bootStage =
@@ -196,15 +187,6 @@ const MainLayout: React.FC = () => {
                     error={authError}
                     onRetry={() => void refreshV3User()}
                     retryLabel="Retry Connection"
-                    actions={
-                      <button
-                        type="button"
-                        onClick={() => setMultiTenantModalOpen(true)}
-                        className="h-7 px-2.5 text-xs rounded-md border border-border/70 bg-background hover:bg-muted text-foreground cursor-pointer"
-                      >
-                        Sign In
-                      </button>
-                    }
                   />
                 </div>
               </div>
@@ -214,17 +196,17 @@ const MainLayout: React.FC = () => {
                   <ShieldCheck className="w-7 h-7" />
                 </div>
                 <div className="space-y-1.5 max-w-sm">
-                  <h2 className="text-xl font-bold tracking-tight">Identity Authentication Required</h2>
+                  <h2 className="text-xl font-bold tracking-tight">LAN Device Pairing Required</h2>
                   <p className="text-xs text-muted-foreground leading-relaxed">
-                    Sign in or register an account to access private Telegram channels, encrypted turbo cloud media, and device controls.
+                    Generate a 6-digit pairing code in Settings on your host TeleVortex device to connect from this browser.
                   </p>
                 </div>
                 <button
-                  onClick={() => setMultiTenantModalOpen(true)}
+                  onClick={() => setIsDeviceGateOpen(true)}
                   className="mt-2 inline-flex items-center gap-2 px-5 py-2.5 rounded-xl bg-primary text-primary-foreground text-xs font-semibold shadow-md hover:opacity-95 transition-all cursor-pointer"
                 >
-                  <User className="w-4 h-4" />
-                  <span>Sign In / Register</span>
+                  <ShieldCheck className="w-4 h-4" />
+                  <span>Enter Pairing Code</span>
                 </button>
               </div>
             )
@@ -263,17 +245,9 @@ const MainLayout: React.FC = () => {
         </main>
       </div>
 
-      <MultiTenantAuthModal
-        isOpen={(!hasWorkspaceAccess && !authError) || isMultiTenantModalOpen}
-        canClose={hasWorkspaceAccess}
-        onClose={() => setMultiTenantModalOpen(false)}
-        onSuccess={async () => {
-          await refreshV3User();
-        }}
-      />
       <AuthModal />
       <DeviceAuthGateModal
-        isOpen={isDeviceGateOpen && !v3User && !isLocalNoAuth && !isMultiTenantModalOpen}
+        isOpen={isDeviceGateOpen && !isLocalNoAuth}
         onSuccess={() => setIsDeviceGateOpen(false)}
       />
       <ToastContainer />

@@ -1,0 +1,315 @@
+name: Android APK Build & Release
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main ]
+    tags:
+      - 'v*'
+    paths:
+      - 'android/**'
+      - '.github/workflows/android-apk.yml'
+  pull_request:
+    branches: [ main ]
+    paths:
+      - 'android/**'
+      - '.github/workflows/android-apk.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: android-apk-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+jobs:
+  rust-android-core:
+    name: Rust Core (arm64-v8a NDK 28.2)
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Set up Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Set up Android SDK & NDK 28.2
+        uses: android-actions/setup-android@v3
+        with:
+          packages: 'platform-tools ndk;28.2.13676358'
+
+      - name: Configure Android NDK Environment
+        run: |
+          set -euo pipefail
+          NDK_DIR="${ANDROID_SDK_ROOT:-${ANDROID_HOME}}/ndk/28.2.13676358"
+          if [ ! -d "${NDK_DIR}" ]; then
+            echo "Expected Android NDK 28.2.13676358 at ${NDK_DIR}" >&2
+            exit 1
+          fi
+          echo "ANDROID_NDK_HOME=${NDK_DIR}" >> "${GITHUB_ENV}"
+          echo "ANDROID_NDK_ROOT=${NDK_DIR}" >> "${GITHUB_ENV}"
+
+      - name: Install Rust Toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+          targets: aarch64-linux-android
+
+      - name: Cache Cargo Dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: android/tg_core_rust
+
+      - name: Install cargo-ndk
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-ndk
+
+      - name: Check Formatting
+        working-directory: android/tg_core_rust
+        run: cargo fmt --check
+
+      - name: Lint with Clippy
+        working-directory: android/tg_core_rust
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Run Rust Unit Tests
+        working-directory: android/tg_core_rust
+        run: cargo test
+
+      - name: Build Android Shared Library (arm64-v8a)
+        working-directory: android/tg_core_rust
+        run: cargo ndk -t arm64-v8a -P 26 -o ../app/src/main/jniLibs build --release
+
+      - name: Verify Native Library & Report Size
+        run: |
+          set -euo pipefail
+          SO_PATH="android/app/src/main/jniLibs/arm64-v8a/libtg_core.so"
+          if [ ! -s "${SO_PATH}" ]; then
+            echo "Missing or empty ${SO_PATH}" >&2
+            exit 1
+          fi
+
+          LLVM_NM="${ANDROID_NDK_HOME}/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-nm"
+          SYMBOLS="$("${LLVM_NM}" -D "${SO_PATH}")"
+          for fn in \
+            Java_com_tgpowersuite_app_core_RustCoreBridge_nativeStartServer \
+            Java_com_tgpowersuite_app_core_RustCoreBridge_nativeStopServer \
+            Java_com_tgpowersuite_app_core_RustCoreBridge_nativeSetCacheMaxMb \
+            Java_com_tgpowersuite_app_core_RustCoreBridge_nativeClearCache \
+            Java_com_tgpowersuite_app_core_RustCoreBridge_nativeGetLastError
+          do
+            if ! grep -qE "[[:space:]]T[[:space:]]+${fn}$" <<< "${SYMBOLS}"; then
+              echo "Missing exported JNI symbol: ${fn}" >&2
+              exit 1
+            fi
+          done
+
+          SO_BYTES="$(stat -c%s "${SO_PATH}")"
+          SO_MIB="$(awk "BEGIN { printf \"%.2f\", ${SO_BYTES} / 1048576 }")"
+          ls -lh "${SO_PATH}"
+          file "${SO_PATH}"
+
+          {
+            echo "### Rust Core Native Library (\`arm64-v8a\`)"
+            echo ""
+            echo "| Metric | Value |"
+            echo "| --- | --- |"
+            echo "| Output Path | \`${SO_PATH}\` |"
+            echo "| Target / NDK | \`aarch64-linux-android\` / \`28.2.13676358\` (API 26) |"
+            echo "| Size | ${SO_MIB} MiB (${SO_BYTES} bytes) |"
+            echo "| JNI Exports | All 5 \`RustCoreBridge\` symbols verified |"
+          } >> "${GITHUB_STEP_SUMMARY}"
+
+      - name: Upload Native Core Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: libtg-core-arm64-v8a
+          path: android/app/src/main/jniLibs/arm64-v8a/libtg_core.so
+          if-no-files-found: error
+
+  build-android-apk:
+    name: Build & Verify Android APK (arm64-v8a)
+    runs-on: ubuntu-latest
+    needs: [rust-android-core]
+
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Set up Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Set up Android SDK (API 35)
+        uses: android-actions/setup-android@v3
+        with:
+          packages: 'platform-tools platforms;android-35 build-tools;35.0.0'
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Prepare Native Library Directory
+        run: |
+          set -euo pipefail
+          rm -rf android/app/src/main/jniLibs/arm64-v8a
+          mkdir -p android/app/src/main/jniLibs/arm64-v8a
+
+      - name: Download Native Core Artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: libtg-core-arm64-v8a
+          path: android/app/src/main/jniLibs/arm64-v8a
+
+      - name: Verify Native Core & Gradle Wrapper
+        run: |
+          set -euo pipefail
+          test -s android/app/src/main/jniLibs/arm64-v8a/libtg_core.so
+          chmod +x android/gradlew
+
+      - name: Run Android Unit Tests
+        working-directory: android
+        run: ./gradlew :app:testDebugUnitTest --no-daemon
+
+      - name: Configure Release Signing
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          KEYSTORE_OUT="${RUNNER_TEMP}/release.keystore"
+          rm -f "${KEYSTORE_OUT}"
+
+          if [ -n "${ANDROID_KEYSTORE_BASE64:-}" ] || [ -n "${ANDROID_KEYSTORE_PASSWORD:-}" ] || [ -n "${ANDROID_KEY_ALIAS:-}" ] || [ -n "${ANDROID_KEY_PASSWORD:-}" ]; then
+            if [ -z "${ANDROID_KEYSTORE_BASE64:-}" ] || [ -z "${ANDROID_KEYSTORE_PASSWORD:-}" ] || [ -z "${ANDROID_KEY_ALIAS:-}" ] || [ -z "${ANDROID_KEY_PASSWORD:-}" ]; then
+              echo "Error: Partial signing secrets configured. Set all of ANDROID_KEYSTORE_BASE64, ANDROID_KEYSTORE_PASSWORD, ANDROID_KEY_ALIAS, and ANDROID_KEY_PASSWORD, or leave all unset for an ephemeral CI keystore." >&2
+              exit 1
+            fi
+            printf '%s' "${ANDROID_KEYSTORE_BASE64}" | tr -d '\r\n ' | base64 --decode > "${KEYSTORE_OUT}"
+            echo "ANDROID_KEYSTORE_PATH=${KEYSTORE_OUT}" >> "${GITHUB_ENV}"
+            echo "ANDROID_KEYSTORE_PASSWORD=${ANDROID_KEYSTORE_PASSWORD}" >> "${GITHUB_ENV}"
+            echo "ANDROID_KEY_ALIAS=${ANDROID_KEY_ALIAS}" >> "${GITHUB_ENV}"
+            echo "ANDROID_KEY_PASSWORD=${ANDROID_KEY_PASSWORD}" >> "${GITHUB_ENV}"
+            echo "APK_SIGNING_MODE=release-secret" >> "${GITHUB_ENV}"
+          else
+            EPHEMERAL_PASS="$(openssl rand -hex 24)"
+            echo "::add-mask::${EPHEMERAL_PASS}"
+            keytool -genkeypair \
+              -keystore "${KEYSTORE_OUT}" \
+              -storetype PKCS12 \
+              -keyalg RSA \
+              -keysize 2048 \
+              -validity 365 \
+              -alias "tgpowersuite-ci" \
+              -storepass "${EPHEMERAL_PASS}" \
+              -keypass "${EPHEMERAL_PASS}" \
+              -dname "CN=TG Power Suite CI, OU=Android, O=TG Power Suite, C=US"
+            echo "ANDROID_KEYSTORE_PATH=${KEYSTORE_OUT}" >> "${GITHUB_ENV}"
+            echo "ANDROID_KEYSTORE_PASSWORD=${EPHEMERAL_PASS}" >> "${GITHUB_ENV}"
+            echo "ANDROID_KEY_ALIAS=tgpowersuite-ci" >> "${GITHUB_ENV}"
+            echo "ANDROID_KEY_PASSWORD=${EPHEMERAL_PASS}" >> "${GITHUB_ENV}"
+            echo "APK_SIGNING_MODE=ephemeral-ci" >> "${GITHUB_ENV}"
+          fi
+
+      - name: Build Release APK (arm64-v8a)
+        working-directory: android
+        run: ./gradlew :app:assembleRelease --no-daemon
+
+      - name: Verify, Package & Summarize Release APK
+        run: |
+          set -euo pipefail
+          APK_PATH="android/app/build/outputs/apk/release/app-release.apk"
+          if [ ! -s "${APK_PATH}" ]; then
+            echo "Missing or empty APK at ${APK_PATH}" >&2
+            exit 1
+          fi
+
+          APKSIGNER="${ANDROID_SDK_ROOT:-${ANDROID_HOME}}/build-tools/35.0.0/apksigner"
+          "${APKSIGNER}" verify --print-certs "${APK_PATH}"
+          rm -f "${RUNNER_TEMP}/release.keystore"
+
+          python3 -c '
+          import sys, zipfile
+          apk_path = sys.argv[1]
+          with zipfile.ZipFile(apk_path, "r") as zf:
+              libs = [n for n in zf.namelist() if n.startswith("lib/")]
+              abis = sorted({n.split("/")[1] for n in libs if len(n.split("/")) >= 3})
+              assert abis == ["arm64-v8a"], f"Unexpected ABIs inside APK: {abis}"
+              assert "lib/arm64-v8a/libtg_core.so" in libs, "Missing lib/arm64-v8a/libtg_core.so inside APK"
+              info = zf.getinfo("lib/arm64-v8a/libtg_core.so")
+              print(f"Verified APK native libs: {libs} (uncompressed={info.file_size} bytes, compressed={info.compress_size} bytes)")
+          ' "${APK_PATH}"
+
+          if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
+            VERSION_LABEL="${GITHUB_REF_NAME}"
+          else
+            VERSION_LABEL="ci-${GITHUB_SHA::7}"
+          fi
+
+          mkdir -p dist
+          PACKAGED_APK="dist/tg-power-suite-${VERSION_LABEL}-arm64-v8a.apk"
+          cp "${APK_PATH}" "${PACKAGED_APK}"
+          sha256sum "${PACKAGED_APK}" > "${PACKAGED_APK}.sha256"
+
+          APK_BYTES="$(stat -c%s "${APK_PATH}")"
+          APK_MIB="$(awk "BEGIN { printf \"%.2f\", ${APK_BYTES} / 1048576 }")"
+          SO_BYTES="$(stat -c%s android/app/src/main/jniLibs/arm64-v8a/libtg_core.so)"
+          SO_MIB="$(awk "BEGIN { printf \"%.2f\", ${SO_BYTES} / 1048576 }")"
+          APK_SHA256="$(awk '{print $1}' "${PACKAGED_APK}.sha256")"
+
+          {
+            echo "### Android Release APK (\`arm64-v8a\`)"
+            echo ""
+            echo "| Metric | Value |"
+            echo "| --- | --- |"
+            echo "| Gradle Output Path | \`${APK_PATH}\` |"
+            echo "| Packaged Artifact | \`${PACKAGED_APK}\` |"
+            echo "| APK Size | ${APK_MIB} MiB (${APK_BYTES} bytes) |"
+            echo "| Native Core (\`libtg_core.so\`) | ${SO_MIB} MiB (${SO_BYTES} bytes) |"
+            echo "| Verified ABIs | \`arm64-v8a\` |"
+            echo "| Signing Mode | \`${APK_SIGNING_MODE:-unknown}\` |"
+            echo "| SHA-256 | \`${APK_SHA256}\` |"
+          } >> "${GITHUB_STEP_SUMMARY}"
+
+      - name: Upload Release APK Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: tg-power-suite-android-arm64-v8a
+          path: dist/
+          if-no-files-found: error
+
+  release-apk:
+    name: Publish APK to GitHub Release
+    runs-on: ubuntu-latest
+    needs: [build-android-apk]
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    permissions:
+      contents: write
+
+    steps:
+      - name: Download Release APK Artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: tg-power-suite-android-arm64-v8a
+          path: dist/
+
+      - name: Attach APK to GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          name: "TG Power Suite ${{ github.ref_name }}"
+          tag_name: ${{ github.ref_name }}
+          draft: false
+          prerelease: false
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          files: |
+            dist/tg-power-suite-*.apk
+            dist/tg-power-suite-*.apk.sha256

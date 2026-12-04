@@ -516,6 +516,7 @@ class GlobalAuthEnforcementMiddleware:
         "/api/auth/device/status",
         "/api/auth/device/login",
         "/api/auth/device/logout",
+        "/api/auth/lan/pair",
         "/api/v3/auth/login",
         "/api/v3/auth/register",
         "/api/v3/auth/passkey/login-options",

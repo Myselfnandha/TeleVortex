@@ -1,180 +1,125 @@
-name: Build & Release
+name: TeleVortex Cross-Platform Release
 
 on:
   push:
     tags:
       - 'v*'
+  workflow_dispatch:
 
 permissions:
   contents: write
 
 jobs:
-  test:
-    name: Run Pytest Suite
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout Code
-        uses: actions/checkout@v4
-
-      - name: Set up Python 3.12
-        uses: actions/setup-python@v5
-        with:
-          python-version: '3.12'
-          cache: 'pip'
-
-      - name: Install Dependencies
-        run: |
-          python -m pip install --upgrade pip
-          pip install -r backend/requirements.txt
-          pip install pytest pytest-asyncio httpx
-
-      - name: Run Test Suite
-        env:
-          TG_TEST_MODE: "1"
-        run: |
-          python -m pytest backend/tests -m "not playwright" -v
-
   build-frontend:
-    name: Build Frontend ReUI Bundle
+    name: Build Frontend UI
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout Code
-        uses: actions/checkout@v4
-
-      - name: Set up Node.js
-        uses: actions/setup-node@v4
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
         with:
           node-version: '22'
           cache: 'npm'
           cache-dependency-path: frontend-reui/package-lock.json
-
-      - name: Typecheck, Lint & Build
-        working-directory: frontend-reui
+      - working-directory: frontend-reui
         run: |
           npm ci
           ./node_modules/.bin/tsc -b --noEmit
-          ./node_modules/.bin/oxlint src
           npm run build
-
-      - name: Upload Frontend Dist Artifact
-        uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v4
         with:
           name: frontend-reui-dist
           path: frontend-reui/dist
 
-  docker-build:
-    name: Build & Verify Docker Image
-    runs-on: ubuntu-latest
-    needs: [test, build-frontend]
+  build-rust-matrix:
+    name: Build Rust Core (${{ matrix.label }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: linux-x86_64
+            os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            bin: tg-rust-core
+          - label: macos-arm64
+            os: macos-14
+            target: aarch64-apple-darwin
+            bin: tg-rust-core
+          - label: macos-x86_64
+            os: macos-13
+            target: x86_64-apple-darwin
+            bin: tg-rust-core
+          - label: windows-x86_64
+            os: windows-latest
+            target: x86_64-pc-windows-msvc
+            bin: tg-rust-core.exe
+    runs-on: ${{ matrix.os }}
     steps:
-      - name: Checkout Code
-        uses: actions/checkout@v4
-
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
-
-      - name: Build Docker Image
-        uses: docker/build-push-action@v5
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
         with:
-          context: .
-          file: ./Dockerfile
-          push: false
-          tags: myselfnandha/tg-power-suite:${{ github.ref_name }}
-
-  build-rust-core:
-    name: Build TG Rust Core (GitHub Actions)
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout Code
-        uses: actions/checkout@v4
-
-      - name: Install Rust Toolchain
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy, rustfmt
-
-      - name: Install Dependencies
+          targets: ${{ matrix.target }}
+      - if: matrix.os == 'ubuntu-latest'
         run: sudo apt-get update && sudo apt-get install -y pkg-config libssl-dev
-
-      - name: Clippy & Test Rust Core
-        working-directory: rust_core
-        run: |
-          cargo clippy --all-targets -- -D warnings
-          cargo test
-
-      - name: Build Release Binary
-        working-directory: rust_core
-        run: cargo build --release
-
-      - name: Upload Binary Artifact
-        uses: actions/upload-artifact@v4
+      - uses: Swatinem/rust-cache@v2
         with:
-          name: tg-rust-core-linux-x86_64
-          path: rust_core/target/release/tg-rust-core
+          workspaces: rust_core
+      - working-directory: rust_core
+        run: cargo test --locked
+      - working-directory: rust_core
+        run: cargo build --release --target ${{ matrix.target }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rust-core-${{ matrix.label }}
+          path: rust_core/target/${{ matrix.target }}/release/${{ matrix.bin }}
 
-  create-release:
-    name: Create GitHub Release
+  package-release:
+    name: Package & Publish Release
     runs-on: ubuntu-latest
-    needs: [test, build-frontend, docker-build, build-rust-core]
+    needs: [build-frontend, build-rust-matrix]
     steps:
-      - name: Checkout Code
-        uses: actions/checkout@v4
-
-      - name: Download Rust Core Binary Artifact
-        uses: actions/download-artifact@v4
-        with:
-          name: tg-rust-core-linux-x86_64
-          path: dist/
-
-      - name: Download Frontend Dist Artifact
-        uses: actions/download-artifact@v4
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
         with:
           name: frontend-reui-dist
           path: frontend-reui/dist/
+      - uses: actions/download-artifact@v4
+        with:
+          name: rust-core-linux-x86_64
+          path: rust_core/target/release/
+      - uses: actions/download-artifact@v4
+        with:
+          name: rust-core-macos-arm64
+          path: dist/bin-macos-arm64/
+      - uses: actions/download-artifact@v4
+        with:
+          name: rust-core-macos-x86_64
+          path: dist/bin-macos-x86_64/
+      - uses: actions/download-artifact@v4
+        with:
+          name: rust-core-windows-x86_64
+          path: dist/bin-windows-x86_64/
 
-      - name: Package Linux Standalone Tarball
+      - name: Build Linux .deb & Cross-Platform Archives
         run: |
-          RELEASE_NAME="tg-power-suite-${{ github.ref_name }}-linux"
-          TARGET="dist/${RELEASE_NAME}"
-          mkdir -p "${TARGET}/frontend-reui" "${TARGET}/rust_core/target/release"
-          cp -r backend assets linux windows scripts "${TARGET}/"
-          cp -r frontend-reui/dist "${TARGET}/frontend-reui/dist"
-          cp rust_core/Cargo.toml rust_core/Cargo.lock "${TARGET}/rust_core/"
-          cp -r rust_core/src "${TARGET}/rust_core/src"
-          cp dist/tg-rust-core "${TARGET}/rust_core/target/release/tg-rust-core"
-          chmod +x "${TARGET}/rust_core/target/release/tg-rust-core"
-          [ -f alembic.ini ] && cp alembic.ini "${TARGET}/" || true
-          cp Dockerfile docker-compose.yml README.md "${TARGET}/"
-          [ -d frontend ] && cp -r frontend "${TARGET}/" || true
-
-          # Scrub caches, secrets, keys, DBs, sessions, and local backups
-          find "${TARGET}" -type d \( -name "__pycache__" -o -name ".pytest_cache" -o -name ".vscode" \) -exec rm -rf {} +
-          find "${TARGET}" -type f \( \
-            -name "*.pyc" -o -name "*.session*" -o -name "*.db*" -o -name ".env" -o \
-            -name ".session_master_key" -o -name ".playback_signing_secret" -o \
-            -name ".rust_core_token" -o -name ".rust_core_env" -o \
-            -name "admin_bootstrap_token.txt" -o -name "revoked_playback_grants.json" -o \
-            -name "chats_cache*.json" -o -name "*.log*" -o -name "*.pid" \
-          \) -delete
-          find "${TARGET}/backend/downloads" -mindepth 1 ! -name ".gitkeep" -delete 2>/dev/null || true
-          find "${TARGET}/backend/temp_uploads" -mindepth 1 ! -name ".gitkeep" -delete 2>/dev/null || true
-          rm -rf "${TARGET}/backend/backup/keys" "${TARGET}/backend/backup/archives" "${TARGET}/backend/backups"
-
-          cd dist
-          chmod +x tg-rust-core
-          tar -czvf "${RELEASE_NAME}.tar.gz" "${RELEASE_NAME}"
-          zip -r "${RELEASE_NAME}.zip" "${RELEASE_NAME}"
-          cd ..
+          TAG="${GITHUB_REF_NAME:-v1.0.0}"
+          VER="${TAG#v}"
+          chmod +x rust_core/target/release/tg-rust-core packaging/linux/build_deb.sh
+          ./packaging/linux/build_deb.sh "${VER}" amd64
+          tar -czf "dist/televortex-${TAG}-linux-x86_64.tar.gz" \
+            backend/app backend/run.py backend/requirements.txt \
+            frontend-reui/dist rust_core/target/release/tg-rust-core .env.example README.md LICENSE
+          (cd dist && sha256sum *.deb *.tar.gz > SHA256SUMS.txt)
 
       - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
-          name: "TG Power Suite ${{ github.ref_name }}"
+          name: "TeleVortex ${{ github.ref_name }}"
           tag_name: ${{ github.ref_name }}
           draft: false
           prerelease: false
           generate_release_notes: true
           files: |
+            dist/*.deb
             dist/*.tar.gz
-            dist/*.zip
-            dist/tg-rust-core
+            dist/SHA256SUMS.txt

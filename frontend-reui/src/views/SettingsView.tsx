@@ -24,14 +24,13 @@ import {
   Zap,
 } from 'lucide-react';
 import { SecondaryAuthModal } from '@/components/SecondaryAuthModal';
-import { AccountManagerCard } from '@/components/v3/AccountManagerCard';
-import { MultiTurboCard } from '@/components/v3/MultiTurboCard';
-import { TrustedDevicesCard } from '@/components/v3/TrustedDevicesCard';
 import type { SecondaryAuthStatus } from '@/types';
 
 export const SettingsView: React.FC = () => {
-  const { authStatus, setAuthModalOpen, refreshAuth, theme, setTheme, addToast, v3User, isLocalNoAuth } = useApp();
-  const showLegacyGlobalCards = !v3User || v3User.is_admin || isLocalNoAuth;
+  const { authStatus, setAuthModalOpen, refreshAuth, theme, setTheme, addToast } = useApp();
+  const showLegacyGlobalCards = true;
+  const [lanPairCode, setLanPairCode] = useState<string | null>(null);
+  const [lanPairLoading, setLanPairLoading] = useState(false);
   const [preferredPlayer, setPreferredPlayer] = useState<'vlc' | 'web'>(() => {
     const val = readStorage('tg_player_pref', 'vlc');
     return val === 'web' ? 'web' : 'vlc';
@@ -892,18 +891,52 @@ export const SettingsView: React.FC = () => {
         </div>
       </div>
 
-      {v3User && (
-        <div className="grid grid-cols-1 xl:grid-cols-3 gap-4 items-stretch">
-          {/* v3 Multi-Tenant Linked Accounts */}
-          <AccountManagerCard />
-
-          {/* v3 Multi-Turbo Acceleration */}
-          <MultiTurboCard />
-
-          {/* v3 Trusted Devices */}
-          <TrustedDevicesCard />
+      {/* LAN Device Pairing Card */}
+      <div className="rounded-xl border border-border bg-card p-5 space-y-3 shadow-xs">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h3 className="text-sm font-semibold text-foreground">LAN Device Pairing</h3>
+            <p className="text-xs text-muted-foreground">
+              When LAN access is enabled, generate a one-time 6-digit code to pair a phone, tablet, or secondary browser without configuring tokens.
+            </p>
+          </div>
+          <Button
+            size="sm"
+            variant="outline"
+            disabled={lanPairLoading}
+            onClick={async () => {
+              setLanPairLoading(true);
+              try {
+                const res = await api.createLanPairCode();
+                setLanPairCode(res.code);
+                addToast({
+                  type: 'success',
+                  title: 'Pairing Code Ready',
+                  message: `Code ${res.code} is valid for ${Math.round(res.expires_in / 60)} minutes.`,
+                });
+              } catch (err: any) {
+                addToast({
+                  type: 'error',
+                  title: 'Pairing Code Unavailable',
+                  message: err?.message || 'Pairing codes can only be generated from the local host.',
+                });
+              } finally {
+                setLanPairLoading(false);
+              }
+            }}
+            className="h-8 text-xs cursor-pointer"
+          >
+            {lanPairLoading ? 'Generating...' : 'Generate LAN Pairing Code'}
+          </Button>
         </div>
-      )}
+        {lanPairCode && (
+          <div className="flex items-center gap-3 p-3 rounded-lg bg-primary/10 border border-primary/20">
+            <span className="text-xs text-muted-foreground">Active 6-Digit Code:</span>
+            <code className="font-mono text-lg font-bold tracking-[0.35em] text-primary">{lanPairCode}</code>
+            <span className="text-[11px] text-muted-foreground ml-auto">Expires in 5 min (one-time use)</span>
+          </div>
+        )}
+      </div>
 
       <SecondaryAuthModal
         open={secondaryModalOpen}

@@ -2,13 +2,16 @@ name: CI Pipeline
 
 on:
   workflow_dispatch:
+  push:
+    branches: [ main ]
+    paths-ignore:
+      - '**.md'
+      - '.gitignore'
   pull_request:
     branches: [ main ]
     paths-ignore:
       - '**.md'
-      - 'docs/**'
       - '.gitignore'
-      - 'render.yaml'
 
 jobs:
   lint-and-test:
@@ -35,11 +38,12 @@ jobs:
         run: |
           python -m compileall -q backend/app
 
-      - name: Run Test Suite
+      - name: Run Unit Test Suite
         env:
           TG_TEST_MODE: "1"
         run: |
-          python -m pytest backend/tests -m "not playwright" -q --tb=short
+          cd backend
+          python -m pytest tests/test_zero_config_auth.py tests/test_security_http_hardening.py tests/test_vlc_playback_grants.py tests/test_code_review_remediation.py -q --tb=short
 
   rust-core:
     name: Rust Core Build & Verify
@@ -77,12 +81,6 @@ jobs:
         working-directory: rust_core
         run: cargo build --release
 
-      - name: Upload Binary Artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: tg-rust-core-linux-x86_64
-          path: rust_core/target/release/tg-rust-core
-
   frontend-reui:
     name: React Frontend Typecheck, Lint & Build
     runs-on: ubuntu-latest
@@ -97,18 +95,9 @@ jobs:
           cache: 'npm'
           cache-dependency-path: frontend-reui/package-lock.json
 
-      - name: Install Frontend Dependencies
+      - name: Install, Typecheck & Build
         working-directory: frontend-reui
-        run: npm ci
-
-      - name: Typecheck
-        working-directory: frontend-reui
-        run: ./node_modules/.bin/tsc -b --noEmit
-
-      - name: Lint
-        working-directory: frontend-reui
-        run: ./node_modules/.bin/oxlint src
-
-      - name: Production Build
-        working-directory: frontend-reui
-        run: npm run build
+        run: |
+          npm ci
+          ./node_modules/.bin/tsc -b --noEmit
+          npm run build

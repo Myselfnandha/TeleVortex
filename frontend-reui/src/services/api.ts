@@ -236,6 +236,18 @@ class ApiService {
     return this.request('/api/auth/device/logout', { method: 'POST' });
   }
 
+  async createLanPairCode(): Promise<{ code: string; expires_in: number }> {
+    return this.request('/api/auth/lan/pair-code', { method: 'POST' });
+  }
+
+  async pairLanDevice(code: string): Promise<{ success: boolean; message: string }> {
+    return this.request('/api/auth/lan/pair', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ code: code.trim() }),
+    });
+  }
+
   // Auth endpoints
   async getAuthStatus(): Promise<AuthStatus> {
     return this.request<AuthStatus>('/api/auth/status');

@@ -208,6 +208,8 @@ export interface DeviceAuthStatus {
   authenticated: boolean;
   is_loopback: boolean;
   has_token_configured: boolean;
+  auto_authenticated?: boolean;
+  lan_access_enabled?: boolean;
   has_v3_session?: boolean;
 }
 

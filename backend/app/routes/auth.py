@@ -2,10 +2,12 @@ import asyncio
 import hmac
 import logging
 import os
+import secrets
 import time
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from pydantic import BaseModel
 from app.auth import verify_admin_auth
+from app.config import HOST
 from app.security_utils import extract_client_ip
 from app.models import AuthStatus
 from app.telegram_client import (
@@ -24,6 +26,10 @@ _failed_attempts: dict[str, list[float]] = {}
 MAX_FAILED_ATTEMPTS = 5
 LOCKOUT_WINDOW_SECS = 60.0
 
+# Short-lived one-time pairing codes for explicit LAN client pairing
+_lan_pair_codes: dict[str, float] = {}
+LAN_PAIR_TTL_SECS = 300.0
+
 
 _get_client_ip = extract_client_ip
 
@@ -32,20 +38,104 @@ class DeviceLoginRequest(BaseModel):
     token: str
 
 
+class LanPairRequest(BaseModel):
+    code: str
+
+
+def _set_app_auth_cookie(response: Response, request: Request, token_value: str) -> None:
+    is_https = (
+        request.url.scheme == "https"
+        or request.headers.get("x-forwarded-proto", "").lower() == "https"
+    )
+    response.set_cookie(
+        key="tg_api_token",
+        value=token_value,
+        max_age=31536000,
+        path="/",
+        httponly=True,
+        samesite="lax",
+        secure=is_https,
+    )
+
+
 @router.get("/device/status")
-async def get_device_auth_status(request: Request):
-    """Checks whether server-level API_AUTH_TOKEN is required and if the current client is authenticated."""
+async def get_device_auth_status(request: Request, response: Response):
+    """
+    Checks whether local/LAN authorization is required and automatically issues an
+    HttpOnly installation-scoped cookie for direct loopback requests (zero-config local auth).
+    """
     from app.auth import API_AUTH_TOKEN, ENABLE_API_AUTH, is_authenticated, is_loopback_request
     is_loopback = is_loopback_request(request)
     must_auth = bool(API_AUTH_TOKEN) or ENABLE_API_AUTH or not is_loopback
     is_authed = is_authenticated(request)
+    auto_authenticated = False
+    if is_loopback and API_AUTH_TOKEN and not is_authed:
+        _set_app_auth_cookie(response, request, API_AUTH_TOKEN)
+        is_authed = True
+        auto_authenticated = True
     return {
         "auth_required": must_auth,
         "authenticated": is_authed if must_auth else True,
         "is_loopback": is_loopback,
         "has_token_configured": bool(API_AUTH_TOKEN),
-        "has_v3_session": bool(request.cookies.get("tg_session")),
+        "auto_authenticated": auto_authenticated,
+        "lan_access_enabled": HOST == "0.0.0.0",
+        "has_v3_session": False,
     }
+
+
+@router.post("/lan/pair-code")
+async def create_lan_pair_code(request: Request, _auth: bool = Depends(verify_admin_auth)):
+    """Generates a short-lived 6-digit one-time pairing code for LAN devices."""
+    from app.auth import is_loopback_request
+    if not is_loopback_request(request):
+        raise HTTPException(status_code=403, detail="LAN pairing codes can only be generated from the local host.")
+    now = time.time()
+    expired = [c for c, exp in _lan_pair_codes.items() if exp <= now]
+    for c in expired:
+        _lan_pair_codes.pop(c, None)
+    code = f"{secrets.randbelow(1_000_000):06d}"
+    _lan_pair_codes[code] = now + LAN_PAIR_TTL_SECS
+    return {"code": code, "expires_in": int(LAN_PAIR_TTL_SECS)}
+
+
+@router.post("/lan/pair")
+async def pair_lan_device(body: LanPairRequest, request: Request, response: Response):
+    """Exchanges a one-time 6-digit LAN pairing code for an HttpOnly session cookie."""
+    from app.auth import API_AUTH_TOKEN
+    client_ip = _get_client_ip(request)
+    now = time.time()
+
+    attempts = [t for t in _failed_attempts.get(client_ip, []) if now - t < LOCKOUT_WINDOW_SECS]
+    _failed_attempts[client_ip] = attempts
+    if len(attempts) >= MAX_FAILED_ATTEMPTS:
+        retry_after = int(LOCKOUT_WINDOW_SECS - (now - attempts[0])) + 1
+        raise HTTPException(
+            status_code=429,
+            detail=f"Too many failed pairing attempts. Access locked for {max(1, retry_after)} seconds."
+        )
+
+    expired = [c for c, exp in _lan_pair_codes.items() if exp <= now]
+    for c in expired:
+        _lan_pair_codes.pop(c, None)
+
+    submitted = (body.code or "").strip()
+    matched_code = None
+    for candidate in list(_lan_pair_codes.keys()):
+        if hmac.compare_digest(submitted, candidate):
+            matched_code = candidate
+            break
+
+    if not matched_code or not API_AUTH_TOKEN:
+        _failed_attempts[client_ip].append(now)
+        await asyncio.sleep(0.25)
+        raise HTTPException(status_code=401, detail="Invalid or expired LAN pairing code.")
+
+    _lan_pair_codes.pop(matched_code, None)
+    _failed_attempts.pop(client_ip, None)
+    await asyncio.sleep(0.25)
+    _set_app_auth_cookie(response, request, API_AUTH_TOKEN)
+    return {"success": True, "message": "LAN device paired successfully."}
 
 
 @router.post("/device/login")

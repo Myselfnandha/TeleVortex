@@ -1,14 +1,47 @@
 import os
 import hmac
+import secrets
 from fastapi import Request, HTTPException
 from typing import Optional
 
 from app.config import (
+    DATA_DIR,
     MULTI_TENANT_STREAMING_ENABLED,
     ENABLE_LEGACY_LOOPBACK,
 )
 
-API_AUTH_TOKEN = os.getenv("API_AUTH_TOKEN", "").strip()
+
+def _get_or_create_local_app_token() -> str:
+    """
+    Returns explicit API_AUTH_TOKEN if configured; otherwise generates and persists
+    an installation-scoped secret in DATA_DIR/.app_auth_token for zero-config security.
+    During automated pytest runs without an explicit token, returns '' so unit tests
+    control auth state deterministically via env/monkeypatch.
+    """
+    env_token = os.getenv("API_AUTH_TOKEN", "").strip()
+    if env_token:
+        return env_token
+    if os.getenv("PYTEST_CURRENT_TEST") or os.getenv("TG_TEST_MODE", "").lower() in ("1", "true", "yes"):
+        return ""
+    token_file = DATA_DIR / ".app_auth_token"
+    try:
+        if token_file.exists():
+            content = token_file.read_text(encoding="utf-8").strip()
+            if content:
+                return content
+    except Exception:
+        pass
+    new_token = secrets.token_hex(32)
+    try:
+        token_file.parent.mkdir(parents=True, exist_ok=True)
+        token_file.write_text(new_token, encoding="utf-8")
+        os.chmod(token_file, 0o600)
+    except Exception:
+        pass
+    return new_token
+
+
+API_AUTH_TOKEN = _get_or_create_local_app_token()
 ENABLE_API_AUTH = os.getenv("ENABLE_API_AUTH", "false").lower() in ("1", "true", "yes")
 
 

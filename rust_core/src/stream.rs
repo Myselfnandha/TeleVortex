@@ -942,12 +942,10 @@ mod tests {
                 .is_session_generation_obsolete("default", "sess_a", 1)
                 .await
         );
-        assert!(
-            engine
-                .register_session_generation("default", "sess_a", 1)
-                .await
-                .is_none()
-        );
+        assert!(engine
+            .register_session_generation("default", "sess_a", 1)
+            .await
+            .is_none());
 
         // Explicit cancel_session_before(3) must mark gen 2 obsolete
         engine.cancel_session_before("default", "sess_a", 3).await;

@@ -418,24 +418,25 @@ async fn fetch_chunk_handler(
             format!("Client unavailable for account index {selected_idx}"),
         ))?;
 
-    let cancel_notify = if let (Some(ref sess_id), Some(req_gen)) = (&payload.session_id, payload.generation) {
-        match state
-            .stream_engine
-            .register_session_generation(&tenant_id, sess_id, req_gen)
-            .await
-        {
-            Some(notify) => Some((sess_id.clone(), req_gen, notify)),
-            None => {
-                state.chunks_cancelled.fetch_add(1, Ordering::Relaxed);
-                return Err((
-                    StatusCode::CONFLICT,
-                    format!("Stream request superseded (session={sess_id}, gen={req_gen})"),
-                ));
+    let cancel_notify =
+        if let (Some(ref sess_id), Some(req_gen)) = (&payload.session_id, payload.generation) {
+            match state
+                .stream_engine
+                .register_session_generation(&tenant_id, sess_id, req_gen)
+                .await
+            {
+                Some(notify) => Some((sess_id.clone(), req_gen, notify)),
+                None => {
+                    state.chunks_cancelled.fetch_add(1, Ordering::Relaxed);
+                    return Err((
+                        StatusCode::CONFLICT,
+                        format!("Stream request superseded (session={sess_id}, gen={req_gen})"),
+                    ));
+                }
             }
-        }
-    } else {
-        None
-    };
+        } else {
+            None
+        };
 
     state.chunks_requested.fetch_add(1, Ordering::Relaxed);
     state.chunks_in_flight.fetch_add(1, Ordering::Relaxed);

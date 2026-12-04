@@ -1,0 +1,41 @@
+services:
+  - type: web
+    name: tg-power-suite
+    runtime: docker
+    dockerfilePath: ./Dockerfile
+    plan: free
+    region: oregon
+    healthCheckPath: /api/system/health
+    envVars:
+      - key: PORT
+        value: 8088
+      - key: HOST
+        value: 0.0.0.0
+      - key: ENABLE_API_AUTH
+        value: "true"
+      - key: API_AUTH_TOKEN
+        generateValue: true
+      - key: DEPLOYMENT_PROFILE
+        value: "render_free"
+      - key: MULTI_TENANT_ENABLED
+        value: "true"
+      - key: SESSION_VAULT_ENABLED
+        value: "true"
+      - key: MULTI_TENANT_STREAMING_ENABLED
+        value: "true"
+      - key: ADAPTIVE_MULTI_TURBO_ENABLED
+        value: "true"
+      - key: RUST_MULTI_TENANT_ENABLED
+        value: "true"
+      - key: DATABASE_URL
+        sync: false
+      - key: SESSION_VAULT_MASTER_KEY
+        sync: false
+      - key: PLAYBACK_SIGNING_SECRET
+        generateValue: true
+      - key: ADMIN_BOOTSTRAP_TOKEN
+        generateValue: true
+      - key: TG_API_ID
+        sync: false
+      - key: TG_API_HASH
+        sync: false

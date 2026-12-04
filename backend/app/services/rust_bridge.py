@@ -186,7 +186,8 @@ class RustBridge:
             return False
         if now < getattr(self, "_circuit_broken_until", 0.0):
             return False
-        if (now - getattr(self, "_last_health_time", 0.0)) < 2.0:
+        ttl = 10.0 if getattr(self, "_cached_healthy", False) else 2.0
+        if (now - getattr(self, "_last_health_time", 0.0)) < ttl:
             return getattr(self, "_cached_healthy", False)
         try:
             client = self._get_client()
@@ -377,6 +378,13 @@ class RustBridge:
             clean_tid = str(tenant_id).strip() if tenant_id and str(tenant_id).strip() not in ("", "default", "None") else None
             if clean_tid:
                 payload["tenant_id"] = clean_tid
+            try:
+                from app.services.rate_governor import rate_governor
+                tier_cap = float(getattr(rate_governor, "current_rate_limit_mbs", 0.0) or 0.0)
+                if tier_cap >= 4.0:
+                    payload["max_rate_mbs"] = tier_cap
+            except Exception:
+                pass
             resp = await client.post(
                 "/api/session/register",
                 json=payload,

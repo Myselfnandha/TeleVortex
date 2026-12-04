@@ -370,6 +370,10 @@ class StreamCacheManager:
                         except Exception:
                             pass
             self._schedule_background_disk_guard()
+            now_ttl = time.time()
+            if (now_ttl - getattr(self, "_last_ttl_evict_ts", 0.0)) >= 60.0:
+                self._last_ttl_evict_ts = now_ttl
+                self.evict_if_needed()
             return True
         except Exception as e:
             logger.debug(f"Could not put slice {offset}: {e}")
@@ -687,7 +691,7 @@ class StreamCacheManager:
                                 if not p.is_file():
                                     continue
                                 st = p.stat()
-                                files.append((p, st.st_size, st.st_mtime))
+                                files.append((p, st.st_size, max(st.st_atime, st.st_mtime)))
                             except OSError:
                                 continue
                     except OSError:
@@ -697,19 +701,23 @@ class StreamCacheManager:
 
             if free_bytes < MIN_FREE_DISK_BYTES or total_cache > MAX_CACHE_SIZE_BYTES:
                 files.sort(key=lambda item: item[2])
+                evicted_any = False
                 for p, size, _ in files:
                     if free_bytes >= MIN_FREE_DISK_BYTES and total_cache <= int(MAX_CACHE_SIZE_BYTES * 0.7):
                         break
                     try:
                         p.unlink(missing_ok=True)
+                        evicted_any = True
                         total_cache -= size
                         free_bytes += size
                         stale_keys = [k for k, v in list(self._file_info.items()) if v.get("path") == p]
                         for k in stale_keys:
                             self._file_info.pop(k, None)
                         logger.debug(f"Evicted stream cache file: {p.name}")
-                    except Exception:
-                        pass
+                    except OSError:
+                        continue
+                if evicted_any:
+                    self._invalidate_slice_index()
                 return True
 
             return False

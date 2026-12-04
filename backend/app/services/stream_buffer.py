@@ -206,19 +206,29 @@ class StreamSlidingBuffer:
             self._tails.pop(k, None)
             self._last_access.pop(k, None)
 
-        while len(self._buffers) > self.MAX_ENTRIES:
-            candidate_buf_keys = [k for k in list(self._buffers.keys()) if k != current_key]
-            if not candidate_buf_keys:
+        # Prune expired chunk retention entries
+        for rk in list(self._retained_until.keys()):
+            rmap = self._retained_until[rk]
+            for off in [o for o, exp_ts in list(rmap.items()) if exp_ts <= now]:
+                rmap.pop(off, None)
+            if not rmap:
+                self._retained_until.pop(rk, None)
+
+        all_active_keys = set(self._buffers.keys()) | set(self._headers.keys()) | set(self._tails.keys())
+        while len(all_active_keys) > self.MAX_ENTRIES:
+            candidate_keys = [k for k in all_active_keys if k != current_key]
+            if not candidate_keys:
                 break
             oldest_key = min(
-                candidate_buf_keys,
-                key=lambda k: self._buffers[k].get("last_active", 0) if isinstance(self._buffers.get(k), dict) else 0
+                candidate_keys,
+                key=lambda k: self._get_key_last_active(k)
             )
             self._buffers.pop(oldest_key, None)
             self._segments.pop(oldest_key, None)
             self._headers.pop(oldest_key, None)
             self._tails.pop(oldest_key, None)
             self._last_access.pop(oldest_key, None)
+            all_active_keys.discard(oldest_key)
 
         self._enforce_global_budget(current_key)
 

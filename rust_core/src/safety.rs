@@ -206,6 +206,27 @@ impl AntiBanPacer {
         }
     }
 
+    pub async fn set_account_cap_scoped(
+        &self,
+        tenant_id: &str,
+        account_idx: usize,
+        max_rate_mbs: f64,
+    ) {
+        let clamped_max = max_rate_mbs.clamp(4.0, self.max_rate_mbs);
+        let clamped_init = self.initial_rate_mbs.min(clamped_max);
+        let key = (tenant_id.to_string(), account_idx);
+        let mut map = self.scoped_buckets.write().await;
+        map.insert(
+            key,
+            Arc::new(TokenBucket::new(
+                clamped_init,
+                4.0,
+                clamped_max,
+                self.capacity_mb,
+            )),
+        );
+    }
+
     pub async fn report_flood_wait_scoped(
         &self,
         tenant_id: &str,

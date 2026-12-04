@@ -74,6 +74,7 @@ struct RegisterSessionRequest {
     api_id: i32,
     account_idx: Option<usize>,
     tenant_id: Option<String>,
+    max_rate_mbs: Option<f64>,
 }
 
 #[derive(Deserialize)]
@@ -265,6 +266,12 @@ async fn register_session_handler(
         .stream_engine
         .mark_dc_authed(&tenant_id, acc_idx, home_dc)
         .await;
+    if let Some(cap) = payload.max_rate_mbs {
+        state
+            .pacer
+            .set_account_cap_scoped(&tenant_id, acc_idx, cap)
+            .await;
+    }
     tracing::info!("register_session_handler: successfully registered tenant={tenant_id} account={acc_idx} (home DC {home_dc})");
     Ok(Json(RegisterSessionResponse {
         success: true,
@@ -503,9 +510,25 @@ async fn prewarm_handler(
         return StatusCode::TOO_MANY_REQUESTS;
     }
 
+    let mut healthy_accounts = 0usize;
+    for &idx in &indices {
+        if !state.pacer.is_account_cooling_scoped(&tenant_id, idx).await {
+            healthy_accounts += 1;
+        }
+    }
+    let prewarm_prio = if healthy_accounts <= 1 {
+        StreamPriority::Bulk
+    } else {
+        StreamPriority::High
+    };
+
     if let Some(client) = state
         .pool
-        .get_scoped_lane_client(&tenant_id, selected_idx, true)
+        .get_scoped_lane_client(
+            &tenant_id,
+            selected_idx,
+            prewarm_prio == StreamPriority::High,
+        )
         .await
     {
         state
@@ -519,6 +542,7 @@ async fn prewarm_handler(
                 file_ref,
                 payload.file_size,
                 selected_idx,
+                prewarm_prio,
             )
             .await;
         StatusCode::ACCEPTED

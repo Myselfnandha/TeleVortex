@@ -373,8 +373,8 @@ class RateGovernor:
                     raw_delay = self._target_time - now
                     delay = max(0.05, min(raw_delay, 0.5))
             elif is_emergency:
-                # Emergency recovery chunk: bounded priority
-                self._tokens -= tokens_needed
+                # Emergency recovery chunk: bounded overdraft so debt stays finite
+                self._tokens = max(-self._capacity, self._tokens - tokens_needed)
                 delay = 0.0
             elif self._tokens >= tokens_needed:
                 self._tokens -= tokens_needed
@@ -384,8 +384,7 @@ class RateGovernor:
                 self._target_time = max(now, self._target_time) + chunk_interval
                 raw_delay = self._target_time - now
                 if raw_delay > 1.0:
-                    self._target_time = now + 0.8 + random.uniform(0.02, 0.08)
-                    delay = self._target_time - now
+                    delay = 0.8 + random.uniform(0.02, 0.15)
                 else:
                     delay = max(0.0, raw_delay)
 

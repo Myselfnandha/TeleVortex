@@ -220,6 +220,17 @@ impl StreamEngine {
         }
     }
 
+    pub(crate) fn parse_flood_wait_secs(err_str: &str) -> Option<u64> {
+        let pos = err_str.find("FLOOD")?;
+        let sub = &err_str[pos..];
+        let v_pos = sub.find("Some(")?;
+        let num_str: String = sub[v_pos + 5..]
+            .chars()
+            .take_while(|c| c.is_ascii_digit())
+            .collect();
+        num_str.parse::<u64>().ok()
+    }
+
     async fn get_auth_lock(&self, key: &AuthedDcKey) -> Arc<tokio::sync::Mutex<()>> {
         {
             let map = self.auth_locks.read().await;
@@ -358,6 +369,12 @@ impl StreamEngine {
                             if err_str.contains("DC_ID_INVALID") {
                                 return Ok(());
                             }
+                            if let Some(secs) = Self::parse_flood_wait_secs(&err_str) {
+                                self.pacer
+                                    .report_flood_wait_scoped(tenant_id, account_idx, secs)
+                                    .await;
+                                return Err(format!("FLOOD_WAIT_{secs}: {err_str}"));
+                            }
                             if err_str.contains("AUTH_BYTES_INVALID") && attempt == 0 {
                                 tokio::time::sleep(std::time::Duration::from_millis(75)).await;
                                 continue;
@@ -489,16 +506,7 @@ impl StreamEngine {
                     })?
                     .map_err(|e2| format!("MTProto GetFile retry error: {e2:?}"))?
                 } else if err_str.contains("FLOOD_WAIT") || err_str.contains("FLOOD_PREMIUM_WAIT") {
-                    let mut wait_secs = 2u64;
-                    if let Some(pos) = err_str.find("Some(") {
-                        let num_str = err_str[pos + 5..]
-                            .chars()
-                            .take_while(|c| c.is_ascii_digit())
-                            .collect::<String>();
-                        if let Ok(secs) = num_str.parse::<u64>() {
-                            wait_secs = secs;
-                        }
-                    }
+                    let wait_secs = Self::parse_flood_wait_secs(&err_str).unwrap_or(2);
                     self.pacer
                         .report_flood_wait_scoped(tenant_id, account_idx, wait_secs)
                         .await;
@@ -707,6 +715,7 @@ impl StreamEngine {
         file_reference: Vec<u8>,
         file_size: i64,
         account_idx: usize,
+        priority: StreamPriority,
     ) {
         if file_size <= 0 {
             return;
@@ -728,7 +737,7 @@ impl StreamEngine {
                     ref1,
                     0,
                     chunk_size,
-                    StreamPriority::High,
+                    priority,
                     account_idx,
                 )
                 .await;
@@ -753,7 +762,7 @@ impl StreamEngine {
                         ref2,
                         tail_offset,
                         chunk_size,
-                        StreamPriority::High,
+                        priority,
                         account_idx,
                     )
                     .await;

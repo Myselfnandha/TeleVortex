@@ -755,12 +755,19 @@ async def handle_proxy_download(
                     logger.debug(f"Rust direct probe fallback: {r_probe_err}")
 
             try:
+                if rate_governor.is_client_cooling_down(client):
+                    await rate_governor.wait_if_cooling_down(client=client)
+                await rate_governor.acquire_chunk_slot(chunk_size, is_seek=True, client=client)
                 req = GetFileRequest(file_loc, offset=aligned_offset, limit=chunk_size)
                 res = None
                 try:
                     async with sender_pool.borrow(client, dc_id, priority=is_media_player) as s:
                         res = await asyncio.wait_for(client._call(s, req, flood_sleep_threshold=0), timeout=8.0)
-                except Exception:
+                except Exception as p_err:
+                    if type(p_err).__name__ == "FloodWaitError" or "FloodWait" in str(p_err):
+                        secs = int(getattr(p_err, "seconds", 5) or 5)
+                        rate_governor.report_flood_wait(secs, f"Probe DC {dc_id}", client=client)
+                        raise
                     res = await asyncio.wait_for(client(req, flood_sleep_threshold=0), timeout=8.0)
 
                 data = getattr(res, "bytes", None) or (bytes(res) if isinstance(res, (bytes, bytearray)) else b"")

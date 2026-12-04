@@ -88,6 +88,7 @@ class AdaptiveConnectionRecoveryManager:
         self._in_flight_tasks: Dict[str, asyncio.Task] = {}
         self._attempt_counters: Dict[str, int] = {}
         self._last_state_change: Dict[str, float] = {}
+        self._degraded_until: Dict[str, float] = {}
         self._quarantined_sessions: Set[str] = set()
         self._lock = asyncio.Lock()
 
@@ -156,9 +157,11 @@ class AdaptiveConnectionRecoveryManager:
         except Exception:
             pass
 
+        if time.monotonic() < self._degraded_until.get(k, 0.0):
+            return ConnectionState.DEGRADED
+
         # 3. Single-Flight Dispatch: Check if a recovery task is already running for this scope
         task_to_await = None
-        is_owner = False
         async with self._lock:
             existing_task = self._in_flight_tasks.get(k)
             if existing_task and not existing_task.done():
@@ -179,16 +182,10 @@ class AdaptiveConnectionRecoveryManager:
                     )
                 )
                 self._in_flight_tasks[k] = recovery_task
+                recovery_task.add_done_callback(lambda t, key=k: self._in_flight_tasks.pop(key, None) if self._in_flight_tasks.get(key) is t else None)
                 task_to_await = recovery_task
-                is_owner = True
 
-        try:
-            return await asyncio.shield(task_to_await)
-        finally:
-            if is_owner:
-                async with self._lock:
-                    if self._in_flight_tasks.get(k) == task_to_await:
-                        self._in_flight_tasks.pop(k, None)
+        return await asyncio.shield(task_to_await)
 
     async def _execute_single_flight_recovery(
         self,
@@ -269,6 +266,16 @@ class AdaptiveConnectionRecoveryManager:
                     if "AUTH_KEY_UNREGISTERED" in err_s or "SESSION_REVOKED" in err_s:
                         self.quarantine_session(scope, reason=err_s)
                         return ConnectionState.AUTH_REQUIRED
+                    if type(rec_err).__name__ == "FloodWaitError" or "FLOOD_WAIT" in err_s or "wait of" in err_s:
+                        wait_s = int(getattr(rec_err, "seconds", 10) or 10)
+                        try:
+                            from app.services.rate_governor import rate_governor
+                            rate_governor.report_flood_wait(wait_s, f"ACRM DC {scope.dc_id}", client=client)
+                        except Exception:
+                            pass
+                        self.set_state(scope, ConnectionState.COOLDOWN)
+                        self._degraded_until[k] = time.monotonic() + float(wait_s)
+                        return ConnectionState.COOLDOWN
                     logger.debug(f"ACRM [{k}] Reconnect step failed: {rec_err}")
 
                 # Step B: Verification
@@ -296,8 +303,9 @@ class AdaptiveConnectionRecoveryManager:
                     await asyncio.sleep(backoff_delay)
 
             # All attempts exhausted
+            self._degraded_until[k] = time.monotonic() + 30.0
             self.set_state(scope, ConnectionState.DEGRADED)
-            logger.warning(f"ACRM [{k}] Recovery budget exhausted ({max_attempts} attempts). State marked DEGRADED.")
+            logger.warning(f"ACRM [{k}] Recovery budget exhausted ({max_attempts} attempts). State marked DEGRADED (30s cooldown).")
             return ConnectionState.DEGRADED
 
     async def notify_network_changed(self, online: bool, reason: str = ""):
@@ -318,6 +326,7 @@ class AdaptiveConnectionRecoveryManager:
                 pass
 
             # Resume recovering eligible scopes immediately without waiting for backoff timers
+            self._degraded_until.clear()
             for k in list(self._states.keys()):
                 if self._states[k] in (ConnectionState.DEGRADED, ConnectionState.BACKOFF, ConnectionState.COOLDOWN):
                     if not self.is_quarantined_by_key(k):

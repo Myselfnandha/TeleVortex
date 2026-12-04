@@ -55,14 +55,18 @@ if (Test-Path $PortableZip) { Remove-Item $PortableZip -Force }
 Compress-Archive -Path $BundleDir -DestinationPath $PortableZip
 
 # Inno Setup Installer
-$Iscc = Get-Command "ISCC.exe" -ErrorAction SilentlyContinue
-if (-not $Iscc -and (Test-Path "C:\Program Files (x86)\Inno Setup 6\ISCC.exe")) {
-  $Iscc = Get-Item "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+$IsccPath = $null
+$IsccCmd = Get-Command "ISCC.exe" -ErrorAction SilentlyContinue
+if ($IsccCmd -and $IsccCmd.Source) {
+  $IsccPath = $IsccCmd.Source
 }
-if (-not $Iscc -and (Test-Path "C:\Program Files\Inno Setup 6\ISCC.exe")) {
-  $Iscc = Get-Item "C:\Program Files\Inno Setup 6\ISCC.exe"
+if (-not $IsccPath -and (Test-Path "C:\Program Files (x86)\Inno Setup 6\ISCC.exe")) {
+  $IsccPath = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
 }
-if ($Iscc) {
+if (-not $IsccPath -and (Test-Path "C:\Program Files\Inno Setup 6\ISCC.exe")) {
+  $IsccPath = "C:\Program Files\Inno Setup 6\ISCC.exe"
+}
+if ($IsccPath) {
   $IssPath = Join-Path $OutDir "TeleVortex.iss"
   $ArchMode = if ($Arch -eq "arm64") { "arm64" } else { "x64compatible" }
   $SetupIconLine = if (Test-Path $IconPath) { "SetupIconFile=$IconPath" } else { "" }
@@ -90,7 +94,10 @@ Name: "{autodesktop}\TeleVortex"; Filename: "{app}\TeleVortex.exe"
 [Run]
 Filename: "{app}\TeleVortex.exe"; Description: "Launch TeleVortex"; Flags: nowait postinstall skipifsilent
 "@ | Set-Content -Encoding UTF8 $IssPath
-  & $Iscc.FullName $IssPath
+  & $IsccPath $IssPath
+  if ($LASTEXITCODE -ne 0) {
+    throw "Inno Setup (ISCC.exe) exited with code $LASTEXITCODE"
+  }
 } elseif ($RequireInstaller) {
   throw "Inno Setup (ISCC.exe) is required to build the Windows installer."
 }

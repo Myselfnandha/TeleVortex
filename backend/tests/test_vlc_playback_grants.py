@@ -196,6 +196,9 @@ async def test_launch_desktop_vlc_flags(monkeypatch):
         assert "--http-continuous" not in spawned_args
         assert "--no-spdif" in spawned_args
         assert "--network-caching=1000" in spawned_args
+        assert "--extraintf=http" in spawned_args
+        assert "--http-host=127.0.0.1" in spawned_args
+        assert any(a.startswith("--http-port=") for a in spawned_args)
         assert "env" in spawned_kwargs
         assert "DISPLAY" in spawned_kwargs["env"]
 
@@ -310,5 +313,39 @@ def test_loopback_rejects_invalid_and_revoked_tokens(monkeypatch):
     with pytest.raises(HTTPException) as exc_info2:
         asyncio.run(auth.verify_auth(loopback_req_valid))
     assert exc_info2.value.status_code == 403
+
+
+@pytest.mark.asyncio
+async def test_launch_vlc_batch_nonblocking_flags():
+    """Verifies launch_vlc_batch passes non-blocking prefetch/caching flags and queues all items."""
+    from app.routes.proxy_vlc import launch_vlc_batch
+
+    spawned_args = []
+
+    class MockPopen:
+        def __init__(self, args, **kwargs):
+            nonlocal spawned_args
+            spawned_args = args
+            self.pid = 88888
+
+    req = _request("/api/media/vlc/launch_batch", method="POST", peer="127.0.0.1")
+    payload = {
+        "title": "Show - Season 1",
+        "items": [
+            {"chat_id": "-100123", "message_id": 10, "filename": "Show.S01E01.mkv"},
+            {"chat_id": "-100123", "message_id": 11, "filename": "Show.S01E02.mkv"},
+        ],
+    }
+
+    with patch("shutil.which", return_value="/usr/bin/vlc"), \
+         patch("subprocess.Popen", side_effect=MockPopen):
+        res = await launch_vlc_batch(payload, req)
+        assert res["success"] is True
+        assert res["queued_items"] == 2
+        assert "--no-spdif" in spawned_args
+        assert "--network-caching=1000" in spawned_args
+        assert "--extraintf=http" in spawned_args
+        assert sum(1 for a in spawned_args if a.startswith("http://127.0.0.1")) == 2
+
 
 

@@ -1,6 +1,7 @@
 import React from 'react';
 import type { ChatMessage } from '@/types';
 import { cleanFileName, formatBytes, formatDuration } from '@/lib/formatters';
+import { classifyTelegramTarget, normalizeHref } from '@/lib/linkUtils';
 import { Badge } from '@/components/ui/badge';
 import {
   BarChart2,
@@ -286,25 +287,42 @@ export const ChatRichMedia: React.FC<ChatRichMediaProps> = ({
       )}
 
       {/* Webpage Link Preview */}
-      {media?.type === 'webpage' && (
-        <a
-          href={media.url || '#'}
-          target="_blank"
-          rel="noopener noreferrer"
-          className="block pl-2 border-l-2 border-sky-500/70 bg-muted/30 rounded-r-md p-1.5 space-y-0.5 hover:bg-muted/50 transition-colors"
-        >
-          {media.site_name && (
-            <div className="text-[9px] font-semibold text-sky-500 flex items-center gap-1 truncate">
-              <Globe className="w-2.5 h-2.5 shrink-0" />
-              <span className="truncate">{media.site_name}</span>
-            </div>
-          )}
-          {media.title && <div className="text-[10px] font-semibold truncate">{media.title}</div>}
-          {media.description && (
-            <div className="text-[9px] text-muted-foreground line-clamp-2">{media.description}</div>
-          )}
-        </a>
-      )}
+      {media?.type === 'webpage' && (() => {
+        const safeWebUrl = normalizeHref(media.url, { allowBareDomain: true });
+        const content = (
+          <>
+            {media.site_name && (
+              <div className="text-[9px] font-semibold text-sky-600 dark:text-sky-400 flex items-center gap-1 truncate">
+                <Globe className="w-2.5 h-2.5 shrink-0" />
+                <span className="truncate">{media.site_name}</span>
+              </div>
+            )}
+            {media.title ? (
+              <div className="text-[10px] font-semibold truncate">{media.title}</div>
+            ) : safeWebUrl ? (
+              <div className="text-[10px] font-medium text-sky-600 dark:text-sky-400 truncate">{safeWebUrl}</div>
+            ) : null}
+            {media.description && (
+              <div className="text-[9px] text-muted-foreground line-clamp-2">{media.description}</div>
+            )}
+          </>
+        );
+        return safeWebUrl ? (
+          <a
+            href={safeWebUrl}
+            target="_blank"
+            rel="noopener noreferrer"
+            onClick={(e) => e.stopPropagation()}
+            className="block pl-2 border-l-2 border-sky-500/70 bg-muted/30 rounded-r-md p-1.5 space-y-0.5 hover:bg-muted/50 transition-colors cursor-pointer"
+          >
+            {content}
+          </a>
+        ) : (
+          <div className="block pl-2 border-l-2 border-sky-500/70 bg-muted/30 rounded-r-md p-1.5 space-y-0.5">
+            {content}
+          </div>
+        );
+      })()}
 
       {/* Document Attachment */}
       {media?.type === 'document' && (
@@ -347,21 +365,56 @@ export const ChatRichMedia: React.FC<ChatRichMediaProps> = ({
         <div className="space-y-1 pt-0.5">
           {msg.buttons.map((row, rIdx) => (
             <div key={rIdx} className="flex items-center gap-1 flex-wrap">
-              {row.map((btn) => (
-                <button
-                  key={`${btn.row}_${btn.col}`}
-                  type="button"
-                  onClick={() => onClickInlineButton(msg, btn.row, btn.col, btn.url)}
-                  className="flex-1 min-w-[60px] px-2 py-1 rounded-md bg-background/80 hover:bg-primary/15 border border-border/60 text-[10px] font-medium text-foreground flex items-center justify-center gap-1 cursor-pointer transition-colors"
-                >
-                  <span className="truncate">{btn.text}</span>
-                  {btn.url ? (
-                    <ExternalLink className="w-2.5 h-2.5 text-muted-foreground shrink-0" />
-                  ) : btn.has_callback ? (
-                    <Sparkles className="w-2.5 h-2.5 text-primary/70 shrink-0" />
-                  ) : null}
-                </button>
-              ))}
+              {row.map((btn) => {
+                const safeBtnUrl = btn.url ? normalizeHref(btn.url, { allowBareDomain: false }) : null;
+                if (safeBtnUrl) {
+                  const tgTarget = classifyTelegramTarget(safeBtnUrl);
+                  return (
+                    <a
+                      key={`${btn.row}_${btn.col}`}
+                      href={tgTarget.kind === 'chat' ? tgTarget.externalHref : safeBtnUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      title={safeBtnUrl}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        if (
+                          tgTarget.kind === 'chat' &&
+                          !e.metaKey &&
+                          !e.ctrlKey &&
+                          !e.shiftKey &&
+                          !e.altKey &&
+                          e.button === 0
+                        ) {
+                          e.preventDefault();
+                          onClickInlineButton(msg, btn.row, btn.col, safeBtnUrl);
+                        }
+                      }}
+                      className="flex-1 min-w-[60px] px-2 py-1 rounded-md bg-background/80 hover:bg-primary/15 border border-border/60 text-[10px] font-medium text-foreground flex items-center justify-center gap-1 cursor-pointer transition-colors no-underline"
+                    >
+                      <span className="truncate">{btn.text}</span>
+                      <ExternalLink className="w-2.5 h-2.5 text-muted-foreground shrink-0" />
+                    </a>
+                  );
+                }
+
+                return (
+                  <button
+                    key={`${btn.row}_${btn.col}`}
+                    type="button"
+                    disabled={Boolean(btn.url)}
+                    onClick={() => onClickInlineButton(msg, btn.row, btn.col, btn.url)}
+                    className="flex-1 min-w-[60px] px-2 py-1 rounded-md bg-background/80 hover:bg-primary/15 border border-border/60 text-[10px] font-medium text-foreground flex items-center justify-center gap-1 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed transition-colors"
+                  >
+                    <span className="truncate">{btn.text}</span>
+                    {btn.url ? (
+                      <ExternalLink className="w-2.5 h-2.5 text-muted-foreground shrink-0" />
+                    ) : btn.has_callback ? (
+                      <Sparkles className="w-2.5 h-2.5 text-primary/70 shrink-0" />
+                    ) : null}
+                  </button>
+                );
+              })}
             </div>
           ))}
         </div>

@@ -544,6 +544,7 @@ class ChatSyncStore {
       ? {
           ...prev,
           ...incoming,
+          entities: incoming.text !== undefined ? incoming.entities : (incoming.entities ?? prev.entities),
           delivery_state: 'confirmed',
         }
       : { ...incoming, delivery_state: 'confirmed' };

@@ -179,11 +179,76 @@ function choosePreferredSeriesTitle(variants: string[]): string {
   return unique[0];
 }
 
+const TRAILER_OR_PROMO_RE = /\b(?:trailer|teaser|glimpse|promo|first[\s._-]*look|sneak[\s._-]*peek)\b/i;
+
+function parseQualityScore(video: CinemaVideo): [number, number, number] {
+  const text = `${video.resolution || ''} ${video.filename || ''} ${video.title || ''}`.toLowerCase();
+  let res = Number(video.height || 0);
+  if (/(?:^|[^a-z0-9])(?:2160p|4k|uhd|ds4k)(?:[^a-z0-9]|$)/.test(text)) res = Math.max(res, 2160);
+  else if (/(?:^|[^a-z0-9])(?:1080p|fhd)(?:[^a-z0-9]|$)/.test(text)) res = Math.max(res, 1080);
+  else if (/(?:^|[^a-z0-9])(?:720p|hd)(?:[^a-z0-9]|$)/.test(text)) res = Math.max(res, 720);
+  else if (/(?:^|[^a-z0-9])(?:480p|sd)(?:[^a-z0-9]|$)/.test(text)) res = Math.max(res, 480);
+  else if (/(?:^|[^a-z0-9])360p(?:[^a-z0-9]|$)/.test(text)) res = Math.max(res, 360);
+  const size = Number(video.size || video.file_size || 0);
+  const msgId = Number(video.message_id || 0);
+  return [res, size, msgId];
+}
+
+/**
+ * Deduplicate quality variants for playback/binge/playlist actions while keeping
+ * one highest-quality release per (seasonNumber, episodeNumber). If activeVideo
+ * matches an episode, keep activeVideo as the representative for that episode slot
+ * so sequential Next/Previous navigation resolves its index cleanly.
+ */
+export function pickBestEpisodesPerNumber(
+  episodes: WebSeriesEpisode[],
+  activeVideo?: { chat_id: string | number; message_id: number } | null,
+): WebSeriesEpisode[] {
+  const bestByKey = new Map<string, WebSeriesEpisode>();
+  const orderedKeys: string[] = [];
+
+  for (const ep of episodes) {
+    const key = `${ep.seasonNumber}:${ep.episodeNumber}`;
+    const existing = bestByKey.get(key);
+    if (!existing) {
+      bestByKey.set(key, ep);
+      orderedKeys.push(key);
+      continue;
+    }
+    const isActive =
+      activeVideo &&
+      String(ep.video.chat_id) === String(activeVideo.chat_id) &&
+      ep.video.message_id === activeVideo.message_id;
+    const existingIsActive =
+      activeVideo &&
+      String(existing.video.chat_id) === String(activeVideo.chat_id) &&
+      existing.video.message_id === activeVideo.message_id;
+
+    if (isActive) {
+      bestByKey.set(key, ep);
+      continue;
+    }
+    if (existingIsActive) {
+      continue;
+    }
+    const [rNew, sNew, mNew] = parseQualityScore(ep.video);
+    const [rOld, sOld, mOld] = parseQualityScore(existing.video);
+    if (rNew > rOld || (rNew === rOld && (sNew > sOld || (sNew === sOld && mNew > mOld)))) {
+      bestByKey.set(key, ep);
+    }
+  }
+
+  return orderedKeys.map((k) => bestByKey.get(k)!);
+}
+
 /**
  * Determines whether a cinema item represents a serialized show / episode
  * using filename patterns, explicit backend metadata, or source chat heuristics.
  */
 export function isSeriesVideo(v: CinemaVideo, chatTitle?: string): boolean {
+  if (TRAILER_OR_PROMO_RE.test(v.filename || '')) {
+    return false;
+  }
   const meta = extractSeriesMetadata(v.filename, chatTitle);
   if (meta.isSeries) return true;
   const fn = (v.filename || '').toLowerCase();
@@ -210,7 +275,20 @@ export function extractSeriesMetadata(filename: string, channelName?: string): {
   cleanTitle: string;
 } {
   const baseName = filename.replace(/\.[a-zA-Z0-9]{2,4}$/, '');
+  if (TRAILER_OR_PROMO_RE.test(baseName)) {
+    return {
+      isSeries: false,
+      canonicalTitle: cleanFileName(filename) || baseName,
+      seasonNumber: 1,
+      seasonLabel: 'Season 1',
+      episodeNumber: 1,
+      episodeLabel: 'EP01',
+      cleanTitle: cleanFileName(filename) || baseName,
+    };
+  }
   const normalizedBase = baseName
+    .replace(/\((?:[^)]*?\b(s\d{1,2})[\s._-]*(ep?\d{1,3}(?:[\s-]+\d{1,3})?)\b[^)]*?)\)/gi, ' $1 $2 ')
+    .replace(/s(\d{1,2})[\s._-]*e\((\d{1,3})\)/gi, 'S$1 E$2')
     .replace(/\b(v\d{1,2})(s\d{1,2})/gi, '$1 $2')
     .replace(/\b(s\d{1,2})(ep?\d{1,3})/gi, '$1 $2')
     .replace(/([a-zA-Z])(\b(?:19|20)\d{2}\b)/g, '$1 $2')
@@ -320,7 +398,8 @@ export function draftWebSeriesBySeason(
       !meta.isSeries &&
       /\b(?:part\s*0*\d+|\d+\s+x2|single\s*part)\b/i.test(video.filename) &&
       !/\b(?:s\d{1,2}|season\s*\d{1,2}|ep\s*\d{1,3}|episode\s*\d{1,3}|\d{1,2}x\d{2,3})\b/i.test(video.filename);
-    const isSeries = meta.isSeries || (!looksLikeSplitOrPartMovie && Boolean(video.is_series || video.series_name || video.season || video.episode));
+    const isTrailerOrPromo = TRAILER_OR_PROMO_RE.test(video.filename || '');
+    const isSeries = !isTrailerOrPromo && (meta.isSeries || (!looksLikeSplitOrPartMovie && Boolean(video.is_series || video.series_name || video.season || video.episode)));
 
     if (isSeries) {
       const canonicalTitle = meta.isSeries

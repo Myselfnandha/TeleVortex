@@ -356,7 +356,7 @@ def compute_dynamic_align_unit(file_size: int, start: int, length: int, user_age
         return 512 * 1024
 
     if is_download_manager and length > 16 * 1024 * 1024:
-        return 1024 * 1024  # 1 MB for maximum bulk download throughput
+        return 512 * 1024  # Capped at 512 KB to avoid 1 MiB MessageContainer panic
 
     return 512 * 1024
 

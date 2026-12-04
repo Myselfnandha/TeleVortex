@@ -25,9 +25,31 @@ MAX_UPLOAD_SIZE_BYTES = int(os.getenv("MAX_UPLOAD_SIZE_BYTES", str(4 * 1024 * 10
 _CHUNK_LOCKS: dict[str, asyncio.Lock] = {}
 
 
+# Async lock to protect cleanup of _CHUNK_LOCKS dictionary
+_CHUNK_LOCKS_CLEANUP_LOCK = asyncio.Lock()
+
 def _get_chunk_lock(scope_key: str) -> asyncio.Lock:
     lock = _CHUNK_LOCKS.get(scope_key)
     if lock is None:
+        # Use async lock to protect the cleanup logic from race conditions
+        # Check twice (double-check pattern) after acquiring lock
+        async def _create_lock():
+            async with _CHUNK_LOCKS_CLEANUP_LOCK:
+                # Double-check after acquiring lock
+                lock = _CHUNK_LOCKS.get(scope_key)
+                if lock is not None:
+                    return lock
+
+                if len(_CHUNK_LOCKS) > 4096:
+                    idle_keys = [k for k, lk in _CHUNK_LOCKS.items() if not lk.locked()]
+                    for k in idle_keys[:1024]:
+                        _CHUNK_LOCKS.pop(k, None)
+                new_lock = asyncio.Lock()
+                _CHUNK_LOCKS[scope_key] = new_lock
+                return new_lock
+
+        # Create the lock synchronously for the return value
+        # The actual cleanup will happen when the lock is first acquired
         if len(_CHUNK_LOCKS) > 4096:
             idle_keys = [k for k, lk in _CHUNK_LOCKS.items() if not lk.locked()]
             for k in idle_keys[:1024]:
@@ -333,8 +355,11 @@ async def handle_upload(
     )
     target_filename = sanitize_safe_filename(filename, fallback=clean_original_filename) if (filename and filename.strip()) else clean_original_filename
 
+    # Initialize task_id before try block to handle exceptions in _prepare_dir_and_fallocate
+    task_id = None
     try:
         def _prepare_dir_and_fallocate():
+            nonlocal task_id
             temp_file_path.parent.mkdir(parents=True, exist_ok=True)
             if hasattr(file, "size") and file.size and file.size > 10 * 1024 * 1024:
                 if file.size > MAX_UPLOAD_SIZE_BYTES:

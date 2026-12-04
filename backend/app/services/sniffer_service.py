@@ -514,6 +514,39 @@ class SnifferService:
             except Exception as e:
                 logger.debug(f"Error emitting sniffer feed: {e}")
 
+    def publish_external_media(
+        self,
+        chat_id: Union[int, str],
+        message_id: int,
+        filename: str,
+        size_bytes: int,
+        download_url: str,
+        quality: str = "",
+        chat_title: str = "",
+        manager: str = "Series Watcher",
+        status: str = "ready",
+    ) -> None:
+        """Insert or update a matched item in `recent_feed` and broadcast over `sniffer_feed`."""
+        size_mb = max(0, int(size_bytes or 0)) / (1024 * 1024)
+        item_id = f"sniff_{chat_id}_{message_id}"
+        self.recent_feed = [x for x in self.recent_feed if x.get("id") != item_id]
+        feed_item = {
+            "id": item_id,
+            "chat_id": str(chat_id),
+            "chat_title": chat_title or str(chat_id),
+            "message_id": int(message_id),
+            "filename": filename,
+            "size": int(size_bytes or 0),
+            "size_bytes": int(size_bytes or 0),
+            "size_formatted": f"{size_mb:.1f} MB",
+            "quality": quality,
+            "download_url": download_url,
+            "manager": manager,
+            "status": status,
+            "timestamp": time.time(),
+        }
+        self._emit_feed_update(feed_item)
+
     def _ensure_dispatch_worker(self):
         if self._dispatch_worker_task is None or self._dispatch_worker_task.done():
             from app.task_utils import spawn_background_task

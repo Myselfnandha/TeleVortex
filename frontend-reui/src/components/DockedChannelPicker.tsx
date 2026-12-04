@@ -1,6 +1,8 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import type { ChatItem, CinemaVideo } from '@/types';
 import { api } from '@/services/api';
+import { useApp } from '@/context/AppContext';
+import type { TelegramTargetInfo } from '@/lib/linkUtils';
 import { chatSyncStore, useSyncedDialogs } from '@/services/chatSyncStore';
 import { useMediaQuery } from '@/lib/useMediaQuery';
 import { readStorage, writeStorage } from '@/lib/clipboard';
@@ -60,6 +62,7 @@ export const DockedChannelPicker: React.FC<DockedChannelPickerProps> = ({
   onPlayVideo,
   onPlayVlc,
 }) => {
+  const { addToast } = useApp();
   const { dialogs: syncedDialogs } = useSyncedDialogs();
   const [localChatsFallback, setLocalChatsFallback] = useState<ChatItem[]>([]);
   const chats = syncedDialogs.length > 0 ? syncedDialogs : localChatsFallback;
@@ -84,6 +87,11 @@ export const DockedChannelPicker: React.FC<DockedChannelPickerProps> = ({
   const [resolvingTarget, setResolvingTarget] = useState(false);
   const [resolveError, setResolveError] = useState<string | null>(null);
   const [activeConversation, setActiveConversation] = useState<ChatItem | null>(null);
+  const [pendingJumpTarget, setPendingJumpTarget] = useState<{
+    chatId: string | number;
+    messageId: number;
+    nonce: number;
+  } | null>(null);
   const [isExpanded, setIsExpanded] = useState(false);
   const [customWidth, setCustomWidth] = useState<number | null>(readStoredDockWidth);
   const [isResizing, setIsResizing] = useState(false);
@@ -311,34 +319,54 @@ export const DockedChannelPicker: React.FC<DockedChannelPickerProps> = ({
     return true;
   });
 
-  const looksLikeTelegramHandle = /^(?:@|https?:\/\/(?:t\.me|telegram\.me)\/|t\.me\/)/i.test(search.trim());
+  const looksLikeTelegramHandle =
+    /^(?:@|(?:https?:\/\/)?(?:www\.)?(?:t\.me|telegram\.me|telegram\.dog)\/|tg:\/\/)/i.test(search.trim());
 
   const handleOpenChat = (chat: ChatItem) => {
+    setPendingJumpTarget(null);
     onSelect(chat);
     setActiveConversation(chat);
   };
 
-  const handleResolveAndOpen = useCallback(async (query: string, join = false) => {
-    const clean = query.trim();
-    if (!clean) return;
-    setResolvingTarget(true);
-    setResolveError(null);
-    try {
-      const res = await api.resolveChat(clean, join);
-      if (res?.chat) {
-        setChats((prev) => {
-          if (prev.some((c) => String(c.id) === String(res.chat.id))) return prev;
-          return [res.chat, ...prev];
-        });
-        setActiveConversation(res.chat);
-        onSelect(res.chat);
+  const handleResolveAndOpen = useCallback(
+    async (query: string, join = false, targetMeta?: TelegramTargetInfo): Promise<boolean> => {
+      const clean = query.trim();
+      if (!clean) return false;
+      setResolvingTarget(true);
+      setResolveError(null);
+      try {
+        const res = await api.resolveChat(clean, join);
+        if (res?.chat) {
+          setChats((prev) => {
+            if (prev.some((c) => String(c.id) === String(res.chat.id))) return prev;
+            return [res.chat, ...prev];
+          });
+          const targetMsgId = res.message_id ?? targetMeta?.messageId;
+          if (targetMsgId && targetMsgId > 0) {
+            setPendingJumpTarget({
+              chatId: res.chat.id,
+              messageId: targetMsgId,
+              nonce: Date.now(),
+            });
+          } else {
+            setPendingJumpTarget(null);
+          }
+          setActiveConversation(res.chat);
+          onSelect(res.chat);
+          return true;
+        }
+        return false;
+      } catch (err: any) {
+        const errMsg = err?.message || `Could not open ${clean}`;
+        setResolveError(errMsg);
+        addToast({ type: 'error', title: 'Could Not Open Link', message: errMsg });
+        return false;
+      } finally {
+        setResolvingTarget(false);
       }
-    } catch (err: any) {
-      setResolveError(err?.message || `Could not open ${clean}`);
-    } finally {
-      setResolvingTarget(false);
-    }
-  }, [onSelect, setChats]);
+    },
+    [addToast, onSelect, setChats]
+  );
 
   const handleChatRead = useCallback((chatId: string | number) => {
     chatSyncStore.markDialogUnreadZero(chatId);
@@ -416,12 +444,17 @@ export const DockedChannelPicker: React.FC<DockedChannelPickerProps> = ({
                 key={String(activeConversation.id)}
                 chat={activeConversation}
                 allChats={chats}
-                onBackToChats={() => setActiveConversation(null)}
+                onBackToChats={() => {
+                  setPendingJumpTarget(null);
+                  setActiveConversation(null);
+                }}
                 onClose={isMobileOverlay ? onClose : undefined}
                 onPlayVideo={onPlayVideo}
                 onPlayVlc={onPlayVlc}
                 onChatRead={handleChatRead}
-                onOpenTargetChat={(target) => void handleResolveAndOpen(target, false)}
+                onOpenTargetChat={(target, meta) => handleResolveAndOpen(target, false, meta)}
+                jumpToTarget={pendingJumpTarget}
+                isOpeningTarget={resolvingTarget}
                 isExpanded={isExpanded}
                 onToggleExpand={() => {
                   setIsExpanded((v) => !v);

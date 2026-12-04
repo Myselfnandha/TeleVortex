@@ -86,12 +86,15 @@ async def device_login(body: DeviceLoginRequest, request: Request, response: Res
     # Constant-time comparison defeats character-by-character timing leak attacks
     if not hmac.compare_digest(client_token, API_AUTH_TOKEN):
         _failed_attempts[client_ip].append(now)
-        # 250ms anti-brute-force throttling sleep
+        # 250ms anti-brute-force throttling sleep - MUST happen before the branch
         await asyncio.sleep(0.25)
         raise HTTPException(status_code=401, detail="Invalid API authentication token.")
 
     # Successful login: reset failed attempts for this IP
     _failed_attempts.pop(client_ip, None)
+
+    # FIX: Always sleep to prevent timing attack - successful logins must also sleep
+    await asyncio.sleep(0.25)
 
     # Determine HTTPS context
     is_https = (

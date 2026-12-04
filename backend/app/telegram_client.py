@@ -30,6 +30,7 @@ from app.config import (
     SESSION_STRING_2,
     ENABLE_MULTI_ACCOUNT_TURBO,
     update_secondary_session_string_in_env,
+    open_resilient_sqlite_session,
     _sqlite_session_has_auth_key,
 )
 from app.services.app_settings_store import (
@@ -821,7 +822,7 @@ class TelegramClientManager:
                     if live_primary_str and not _sqlite_session_has_auth_key(SESSION_FILE_PATH):
                         save_session_string_to_sqlite(live_primary_str, SESSION_FILE_PATH)
                     # Always use persistent SQLite session file in SESSION_DIR (protected 0700/0600 POSIX permissions)
-                    session_target = str(SESSION_FILE_PATH)
+                    session_target = open_resilient_sqlite_session(SESSION_FILE_PATH)
                     cls._client = TelegramClient(
                         session_target,
                         API_ID,
@@ -1419,7 +1420,7 @@ class TelegramClientManager:
                     if sec_session and not _sqlite_session_has_auth_key(SESSION_FILE_PATH_2):
                         save_session_string_to_sqlite(sec_session, SESSION_FILE_PATH_2)
                     # Always use persistent SQLite session file for secondary account
-                    session_target = str(SESSION_FILE_PATH_2)
+                    session_target = open_resilient_sqlite_session(SESSION_FILE_PATH_2)
                     cls._secondary_client = TelegramClient(
                         session_target,
                         API_ID,
@@ -1586,7 +1587,7 @@ class TelegramClientManager:
                 existing = None
             if existing is None:
                 client = TelegramClient(
-                    str(base_path),
+                    open_resilient_sqlite_session(base_path),
                     API_ID,
                     API_HASH,
                     loop=running_loop,
@@ -2610,6 +2611,7 @@ class MTProtoSenderPool:
         self._active_senders: Dict[Any, set] = {}
         self._auth_keys: Dict[Any, Any] = {}
         self._last_active: Dict[Any, float] = {}
+        self._export_auth_cooldowns: Dict[Tuple[int, int], float] = {}
         self._prewarming_keys: Set[Any] = set()
         self._keepalive_task: Optional[asyncio.Task] = None
         self._lock = asyncio.Lock()
@@ -2785,9 +2787,25 @@ class MTProtoSenderPool:
                     pass
                 raise
         else:
-            # Foreign DC: create an independent authenticated MTProtoSender via ExportAuthorization
+            # Foreign DC: fast-fail if ExportAuthorization recently hit FloodWait for this client/DC
+            exp_key = (id(client), dc_id)
+            now_mono = time.monotonic()
+            exp_until = self._export_auth_cooldowns.get(exp_key, 0.0)
+            if now_mono < exp_until:
+                rem_secs = max(1, int(exp_until - now_mono + 0.999))
+                from telethon import errors as _tg_errors
+                raise _tg_errors.FloodWaitError(request=None, capture=rem_secs)
+
+            # Create an independent authenticated MTProtoSender via ExportAuthorization
             # Serialized via _create_lock to prevent race conditions on client._init_request.query and simultaneous ExportAuth requests
             async with self._create_lock:
+                now_mono = time.monotonic()
+                exp_until = self._export_auth_cooldowns.get(exp_key, 0.0)
+                if now_mono < exp_until:
+                    rem_secs = max(1, int(exp_until - now_mono + 0.999))
+                    from telethon import errors as _tg_errors
+                    raise _tg_errors.FloodWaitError(request=None, capture=rem_secs)
+
                 sender = None
                 try:
                     if hasattr(client, "is_connected") and not client.is_connected():
@@ -2820,6 +2838,16 @@ class MTProtoSenderPool:
                             await sender.disconnect()
                         except Exception:
                             pass
+                    from telethon import errors as _tg_errors
+                    if isinstance(e, _tg_errors.FloodWaitError):
+                        wait_s = max(1, int(getattr(e, "seconds", 5) or 5))
+                        self._export_auth_cooldowns[exp_key] = time.monotonic() + wait_s + 1.0
+                        try:
+                            from app.services.rate_governor import rate_governor
+                            rate_governor.report_flood_wait(wait_s, f"ExportAuthorization DC {dc_id}", client=client)
+                        except Exception:
+                            pass
+                        raise
                     logger.debug(f"Export authorization for DC {dc_id} delegated to Telethon borrower: {e}")
                     try:
                         if hasattr(client, "is_connected") and not client.is_connected():

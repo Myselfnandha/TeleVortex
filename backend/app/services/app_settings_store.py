@@ -176,7 +176,8 @@ def save_session_string_to_sqlite(session_string: str, session_path: Path) -> bo
     if not session_string or not session_string.strip():
         return False
     try:
-        from telethon.sessions import SQLiteSession, StringSession
+        from telethon.sessions import StringSession
+        from app.config import open_resilient_sqlite_session
 
         src = StringSession(session_string.strip())
         if not getattr(src, "auth_key", None):
@@ -188,16 +189,7 @@ def save_session_string_to_sqlite(session_string: str, session_path: Path) -> bo
         target.parent.mkdir(parents=True, exist_ok=True)
         base = str(target.with_suffix(""))
 
-        # Remove stale WAL/journal sidecars before rewriting session state
-        for sidecar_ext in (".session-journal", ".session-wal", ".session-shm"):
-            sidecar = Path(f"{base}{sidecar_ext}")
-            if sidecar.exists():
-                try:
-                    sidecar.unlink()
-                except Exception:
-                    pass
-
-        dst = SQLiteSession(base)
+        dst = open_resilient_sqlite_session(base)
         try:
             dst.set_dc(src.dc_id, src.server_address, src.port)
             dst.auth_key = src.auth_key

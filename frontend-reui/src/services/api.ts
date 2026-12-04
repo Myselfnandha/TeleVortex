@@ -513,6 +513,7 @@ class ApiService {
       caption?: string;
       replyToMsgId?: number;
       asDocument?: boolean;
+      asVoice?: boolean;
       silent?: boolean;
       onProgress?: (pct: number) => void;
     } = {}
@@ -523,6 +524,7 @@ class ApiService {
       if (options.caption) formData.append('caption', options.caption);
       if (options.replyToMsgId) formData.append('reply_to_msg_id', String(options.replyToMsgId));
       formData.append('as_document', String(Boolean(options.asDocument)));
+      formData.append('as_voice', String(Boolean(options.asVoice)));
       formData.append('silent', String(Boolean(options.silent)));
 
       const xhr = new XMLHttpRequest();
@@ -631,7 +633,28 @@ class ApiService {
     return this.request(`/api/chats/${encodeURIComponent(chatId)}/info`);
   }
 
-  async resolveChat(query: string, join = false): Promise<{ success: boolean; chat: ChatItem }> {
+  async getChatMessageContext(
+    chatId: string | number,
+    messageId: number,
+    limit = 35
+  ): Promise<{
+    success: boolean;
+    chat_id: string;
+    canonical_peer_id: string;
+    account_id: string;
+    target_message_id: number;
+    messages: import('@/types').ChatMessage[];
+  }> {
+    return this.request(
+      `/api/chats/${encodeURIComponent(chatId)}/messages/${messageId}/context?limit=${encodeURIComponent(String(limit))}`
+    );
+  }
+
+  async sendChatTyping(chatId: string | number): Promise<{ success: boolean }> {
+    return this.request(`/api/chats/${encodeURIComponent(chatId)}/typing`, { method: 'POST' });
+  }
+
+  async resolveChat(query: string, join = false): Promise<{ success: boolean; chat: ChatItem; message_id?: number | null }> {
     return this.request('/api/chats/resolve', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -1128,12 +1151,21 @@ class ApiService {
       auto_download: boolean;
       auto_save_me: boolean;
       enabled: boolean;
+      scan_now: boolean;
     }>
-  ): Promise<{ success: boolean; rule: import('@/types').TrackedSeriesRule }> {
+  ): Promise<{ success: boolean; rule: import('@/types').TrackedSeriesRule; scan?: any }> {
     return this.request(`/api/series-tracker/rules/${encodeURIComponent(ruleId)}`, {
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(patch),
+    });
+  }
+
+  async markSeriesRuleWatched(
+    ruleId: string
+  ): Promise<{ success: boolean; marked_count: number; rule: import('@/types').TrackedSeriesRule }> {
+    return this.request(`/api/series-tracker/rules/${encodeURIComponent(ruleId)}/mark-watched`, {
+      method: 'POST',
     });
   }
 
@@ -1146,7 +1178,14 @@ class ApiService {
   async scanSeriesNow(payload?: {
     rule_id?: string;
     limit_per_chat?: number;
-  }): Promise<{ success: boolean; scanned_chats: number; matched: number; detections: import('@/types').TrackedEpisodeRelease[]; last_sweep_at: number }> {
+  }): Promise<{
+    success: boolean;
+    scanned_chats: number;
+    global_hits?: number;
+    matched: number;
+    detections: import('@/types').TrackedEpisodeRelease[];
+    last_sweep_at: number;
+  }> {
     return this.request('/api/series-tracker/scan', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -1159,6 +1198,19 @@ class ApiService {
     action: 'save_me' | 'download' | 'watched'
   ): Promise<{ success: boolean; detection: import('@/types').TrackedEpisodeRelease }> {
     return this.request(`/api/series-tracker/detections/${encodeURIComponent(detectionId)}/actions/${action}`, {
+      method: 'POST',
+    });
+  }
+
+  async deleteSeriesDetection(detectionId: string): Promise<{ success: boolean; detection_id: string }> {
+    return this.request(`/api/series-tracker/detections/${encodeURIComponent(detectionId)}`, {
+      method: 'DELETE',
+    });
+  }
+
+  async clearWatchedSeriesDetections(ruleId?: string): Promise<{ success: boolean; cleared: number }> {
+    const q = ruleId ? `?rule_id=${encodeURIComponent(ruleId)}` : '';
+    return this.request(`/api/series-tracker/detections/clear-watched${q}`, {
       method: 'POST',
     });
   }

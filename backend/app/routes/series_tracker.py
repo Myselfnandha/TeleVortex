@@ -52,11 +52,12 @@ class SeriesRulePatchRequest(BaseModel):
     auto_download: Optional[bool] = None
     auto_save_me: Optional[bool] = None
     enabled: Optional[bool] = None
+    scan_now: Optional[bool] = None
 
 
 class ScanRequest(BaseModel):
     rule_id: Optional[str] = None
-    limit_per_chat: int = Field(default=25, ge=5, le=100)
+    limit_per_chat: int = Field(default=50, ge=5, le=200)
 
 
 async def _resolve_caller_scope(request: Request):
@@ -151,8 +152,9 @@ async def patch_series_rule(
     request: Request,
 ) -> Dict[str, Any]:
     """Update toggles, baseline episode cutoff, or quality preferences on a tracked rule."""
-    user_id, _ = await _resolve_caller_scope(request)
+    user_id, client = await _resolve_caller_scope(request)
     patch_data = payload.model_dump(exclude_unset=True)
+    should_scan = bool(patch_data.pop("scan_now", False))
     try:
         rule = await series_tracker.update_rule(rule_id=rule_id, user_id=user_id, patch=patch_data)
     except ValueError as ve:
@@ -160,7 +162,28 @@ async def patch_series_rule(
 
     if rule is None:
         raise HTTPException(status_code=404, detail="Tracked series rule not found.")
-    return {"success": True, "rule": rule}
+
+    scan_result = None
+    if should_scan and rule.get("enabled") and client is not None:
+        scan_result = await series_tracker.scan_now(
+            user_id=user_id,
+            rule_id=rule["id"],
+            client=client,
+        )
+
+    return {"success": True, "rule": rule, "scan": scan_result}
+
+
+@router.post("/rules/{rule_id}/mark-watched")
+async def mark_series_rule_watched(rule_id: str, request: Request) -> Dict[str, Any]:
+    """Mark all active detections for a rule watched and advance its cutoff."""
+    user_id, _ = await _resolve_caller_scope(request)
+    rule = await series_tracker.get_rule(rule_id=rule_id, user_id=user_id)
+    if rule is None:
+        raise HTTPException(status_code=404, detail="Tracked series rule not found.")
+    count = await series_tracker.mark_rule_watched(rule_id=rule_id, user_id=user_id)
+    updated_rule = await series_tracker.get_rule(rule_id=rule_id, user_id=user_id)
+    return {"success": True, "marked_count": count, "rule": updated_rule}
 
 
 @router.delete("/rules/{rule_id}")
@@ -216,3 +239,24 @@ async def execute_detection_action(
     if updated is None:
         raise HTTPException(status_code=404, detail="Detected episode release not found.")
     return {"success": True, "detection": updated}
+
+
+@router.delete("/detections/{detection_id}")
+async def delete_series_detection(detection_id: str, request: Request) -> Dict[str, Any]:
+    """Dismiss/remove a detected episode release from the watchlist feed."""
+    user_id, _ = await _resolve_caller_scope(request)
+    deleted = await series_tracker.delete_detection(detection_id=detection_id, user_id=user_id)
+    if not deleted:
+        raise HTTPException(status_code=404, detail="Detected episode release not found.")
+    return {"success": True, "detection_id": detection_id}
+
+
+@router.post("/detections/clear-watched")
+async def clear_watched_series_detections(
+    request: Request,
+    rule_id: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Clear watched detections from the watchlist feed."""
+    user_id, _ = await _resolve_caller_scope(request)
+    count = await series_tracker.clear_watched_detections(user_id=user_id, rule_id=rule_id)
+    return {"success": True, "cleared": count}

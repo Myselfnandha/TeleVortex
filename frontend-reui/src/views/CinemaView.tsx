@@ -71,6 +71,7 @@ import {
   formatMediaDate,
   isSeriesVideo,
   normalizeDateToSeconds,
+  pickBestEpisodesPerNumber,
   type WebSeriesDraft,
   type WebSeriesSeason,
   type SeriesSortOption,
@@ -389,12 +390,16 @@ function resolveCinemaActivePlaylist(
     String(v.chat_id) === String(previewVideo.chat_id) && v.message_id === previewVideo.message_id;
 
   if (activeSelectedShow) {
-    const showEps = activeSelectedShow.seasons.flatMap((s) => s.episodes.map((e) => e.video));
-    if (showEps.some(matchesPreview)) return showEps;
+    const allShowEps = activeSelectedShow.seasons.flatMap((s) => s.episodes);
+    if (allShowEps.some((e) => matchesPreview(e.video))) {
+      return pickBestEpisodesPerNumber(allShowEps, previewVideo).map((e) => e.video);
+    }
   }
   for (const draft of webSeriesDrafts) {
-    const draftEps = draft.seasons.flatMap((s) => s.episodes.map((e) => e.video));
-    if (draftEps.some(matchesPreview)) return draftEps;
+    const allDraftEps = draft.seasons.flatMap((s) => s.episodes);
+    if (allDraftEps.some((e) => matchesPreview(e.video))) {
+      return pickBestEpisodesPerNumber(allDraftEps, previewVideo).map((e) => e.video);
+    }
   }
   if (activeSelectedMovieCollection && activeSelectedMovieCollection.movies.some((m) => matchesPreview(m.video))) {
     return activeSelectedMovieCollection.movies.map((m) => m.video);
@@ -1170,18 +1175,19 @@ export const CinemaView: React.FC = () => {
       return handleDownloadSeasonM3u(showTitle, season);
     }
     try {
+      const bestEpisodes = pickBestEpisodesPerNumber(season.episodes);
       addToast({
         type: 'info',
         title: `Launching ${showTitle}`,
-        message: `Queuing ${season.episodes.length} episodes of ${season.seasonLabel} in VLC...`,
+        message: `Queuing ${bestEpisodes.length} episodes of ${season.seasonLabel} in VLC...`,
       });
-      const videoItems = season.episodes.map((e) => e.video);
+      const videoItems = bestEpisodes.map((e) => e.video);
       const res = await api.launchVlcBatch(videoItems, `${showTitle} - ${season.seasonLabel}`);
       if (res.success) {
         addToast({
           type: 'success',
           title: 'VLC Season Binge Started',
-          message: res.message || `Playing ${season.episodes.length} episodes in VLC Player!`,
+          message: res.message || `Playing ${bestEpisodes.length} episodes in VLC Player!`,
         });
       }
     } catch (err: any) {
@@ -1196,8 +1202,9 @@ export const CinemaView: React.FC = () => {
   // Web Series Season M3U Export Action
   const handleDownloadSeasonM3u = async (showTitle: string, season: WebSeriesSeason) => {
     if (!season.episodes.length) return;
+    const bestEpisodes = pickBestEpisodesPerNumber(season.episodes);
     await exportVideosAsM3u(
-      season.episodes.map((e) => e.video),
+      bestEpisodes.map((e) => e.video),
       `${showTitle}_${season.seasonLabel}.m3u`,
       'Season Playlist Downloaded',
     );

@@ -68,8 +68,9 @@ async def start_url_download(req: DownloadUrlRequest, request: Request):
 @router.post("/{task_id}/pause")
 async def pause_download(task_id: str, request: Request):
     task = download_manager.tasks.get(task_id)
-    if task:
-        _ensure_download_owner(task, request)
+    if not task:
+        raise HTTPException(status_code=404, detail="Download task not found")
+    _ensure_download_owner(task, request)
     download_manager.pause_task(task_id)
     return {"status": "paused", "task_id": task_id}
 
@@ -77,8 +78,9 @@ async def pause_download(task_id: str, request: Request):
 @router.post("/{task_id}/resume")
 async def resume_download(task_id: str, request: Request):
     task = download_manager.tasks.get(task_id)
-    if task:
-        _ensure_download_owner(task, request)
+    if not task:
+        raise HTTPException(status_code=404, detail="Download task not found")
+    _ensure_download_owner(task, request)
     download_manager.resume_task(task_id)
     return {"status": "resumed", "task_id": task_id}
 
@@ -86,8 +88,9 @@ async def resume_download(task_id: str, request: Request):
 @router.post("/{task_id}/cancel")
 async def cancel_download(task_id: str, request: Request):
     task = download_manager.tasks.get(task_id)
-    if task:
-        _ensure_download_owner(task, request)
+    if not task:
+        raise HTTPException(status_code=404, detail="Download task not found")
+    _ensure_download_owner(task, request)
     download_manager.cancel_task(task_id)
     return {"status": "cancelled", "task_id": task_id}
 
@@ -111,7 +114,14 @@ async def send_download_to_telegram(
 
     clean_chat_id = chat_id.strip() if chat_id else "me"
     if clean_chat_id.isdigit() or (clean_chat_id.startswith("-") and clean_chat_id[1:].isdigit()):
-        clean_chat_id = int(clean_chat_id)
+        try:
+            chat_id_int = int(clean_chat_id)
+            # Validate against zero and extreme values (Telegram uses int64)
+            if chat_id_int == 0 or abs(chat_id_int) > 9223372036854775807:
+                raise ValueError("Invalid chat ID")
+            clean_chat_id = chat_id_int
+        except ValueError:
+            pass
 
     principal = _get_verified_principal(request)
     uid = str(principal.user_id) if principal is not None else getattr(task, "user_id", None)

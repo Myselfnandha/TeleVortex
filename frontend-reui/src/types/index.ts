@@ -71,6 +71,35 @@ export interface ChatReplyPreview {
   text: string;
 }
 
+export type ChatMessageEntityType =
+  | 'url'
+  | 'text_url'
+  | 'mention'
+  | 'text_mention'
+  | 'email'
+  | 'hashtag'
+  | 'cashtag'
+  | 'bot_command'
+  | 'phone'
+  | 'bold'
+  | 'italic'
+  | 'underline'
+  | 'strike'
+  | 'spoiler'
+  | 'code'
+  | 'pre'
+  | 'blockquote';
+
+export interface ChatMessageEntity {
+  type: ChatMessageEntityType;
+  offset: number;
+  length: number;
+  url?: string;
+  user_id?: number;
+  language?: string;
+  collapsed?: boolean;
+}
+
 export interface ChatMessage {
   id: number;
   date: string | null;
@@ -88,6 +117,9 @@ export interface ChatMessage {
   edit_date?: string | null;
   pinned?: boolean;
   grouped_id?: string | null;
+  via_bot?: string | null;
+  service_text?: string | null;
+  entities?: ChatMessageEntity[];
   reactions?: ChatMessageReaction[];
   buttons?: ChatMessageButton[][];
   client_nonce?: string;
@@ -295,6 +327,8 @@ export interface TrackedSeriesRule {
   aliases: string[];
   last_season: number;
   last_episode: number;
+  fetched_season?: number;
+  fetched_episode?: number;
   min_quality: number;
   preferred_quality: number;
   quality_wait_secs: number;
@@ -348,6 +382,12 @@ export interface SeriesTrackerStatus {
   is_scanning: boolean;
   last_sweep_at: number;
   pending_quality_groups: number;
+  last_scan_stats?: {
+    scanned_chats?: number;
+    global_hits?: number;
+    matched?: number;
+    last_error?: string | null;
+  };
 }
 
 export interface SeriesTrackerState {

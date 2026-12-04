@@ -1,10 +1,15 @@
 import os
+import re
+import secrets
 import shutil
+import socket
 import subprocess
 import urllib.parse
 import asyncio
 import logging
-from typing import Optional, Dict, Any, Union
+from typing import Optional, Dict, Any, Union, Tuple
+
+import httpx
 
 from pydantic import BaseModel
 from fastapi import APIRouter, HTTPException, Request, Response, Depends
@@ -39,6 +44,121 @@ def _extract_vlc_principal_and_grant(request: Optional[Request]):
     grant = raw_grant if (raw_grant is not None and not hasattr(raw_grant, "assert_called") and isinstance(grant_uid, (_uuid_mod.UUID, str))) else None
     tenant_uid = principal.user_id if principal else (grant.user_id if grant else None)
     return principal, grant, tenant_uid
+
+
+_VLC_NONBLOCKING_OPTS = (
+    "no-video-title-show",
+    "network-caching=1000",
+    "file-caching=1000",
+    "http-reconnect",
+    "no-spdif",
+    "avcodec-hw=any",
+)
+
+_VLC_PLAYLIST_EXTVLCOPTS = (
+    "#EXTVLCOPT:network-caching=2000",
+    "#EXTVLCOPT:file-caching=2000",
+)
+
+
+def _reserve_vlc_control_endpoint() -> Tuple[Optional[int], str]:
+    """Reserve an ephemeral localhost port and random password for VLC's Lua HTTP status interface."""
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            s.bind(("127.0.0.1", 0))
+            port = int(s.getsockname()[1])
+        return port, secrets.token_urlsafe(12)
+    except OSError:
+        return None, ""
+
+
+def _build_vlc_launch_args(
+    vlc_bin: str,
+    http_port: Optional[int] = None,
+    http_password: str = "",
+) -> list[str]:
+    """Build non-blocking VLC CLI arguments plus optional Lua HTTP status interface for live resume tracking."""
+    args = [vlc_bin, *(f"--{opt}" for opt in _VLC_NONBLOCKING_OPTS)]
+    if http_port:
+        args.extend([
+            "--extraintf=http",
+            "--http-host=127.0.0.1",
+            f"--http-port={http_port}",
+            f"--http-password={http_password}",
+        ])
+    return args
+
+
+def _extract_message_duration_seconds(message: Any) -> int:
+    """Extract numeric duration in seconds from a Telethon Message or File object (safe on mocks)."""
+    file_dur = getattr(getattr(message, "file", None), "duration", None)
+    if isinstance(file_dur, (int, float)) and not isinstance(file_dur, bool) and file_dur > 0:
+        return int(file_dur)
+    doc = getattr(message, "document", None) or getattr(message, "media", None)
+    attrs = getattr(doc, "attributes", None)
+    if isinstance(attrs, (list, tuple)):
+        for attr in attrs:
+            d = getattr(attr, "duration", None)
+            if isinstance(d, (int, float)) and not isinstance(d, bool) and d > 0:
+                return int(d)
+    return 0
+
+
+def _resolve_vlc_resume_seconds(
+    prog: Optional[Dict[str, Any]],
+    duration_sec: int,
+    file_size: int,
+) -> Tuple[int, int]:
+    """Compute (start_sec, resume_sec_with_rewind) from stored progress, clearing completed items."""
+    raw_start = prog.get("last_position_seconds", 0) if prog else 0
+    start_sec = int(raw_start) if isinstance(raw_start, (int, float)) else 0
+    stored_dur = prog.get("duration_seconds", 0) if prog else 0
+    eff_dur = int(stored_dur) if isinstance(stored_dur, (int, float)) and stored_dur > 0 else duration_sec
+    raw_pct = prog.get("percent", 0.0) if prog else 0.0
+    prog_pct = float(raw_pct) if isinstance(raw_pct, (int, float)) else 0.0
+    raw_byte_off = prog.get("last_byte_offset", 0) if prog else 0
+    byte_off = int(raw_byte_off) if isinstance(raw_byte_off, (int, float)) else 0
+
+    if start_sec <= 0 and byte_off > 0 and eff_dur > 0 and file_size > 0:
+        start_sec = int((byte_off / file_size) * eff_dur)
+    near_eof = (eff_dur > 300 and start_sec >= (eff_dur - 90)) or (0 < eff_dur <= 300 and start_sec >= (eff_dur - 15))
+    is_finished = bool(prog.get("finished", False)) if prog else False
+    if is_finished or prog_pct >= 98.0 or near_eof:
+        start_sec = 0
+
+    resume_sec = max(0, start_sec - 5) if start_sec > 10 else start_sec
+    return start_sec, resume_sec
+
+
+_DL_URI_RE = re.compile(r"/dl/([^/]+)/(\d+)/([^?]+)")
+
+
+def _parse_dl_target_from_uri(uri: str) -> Optional[Tuple[str, int, str]]:
+    if not uri:
+        return None
+    m = _DL_URI_RE.search(uri)
+    if not m:
+        return None
+    return urllib.parse.unquote(m.group(1)), int(m.group(2)), urllib.parse.unquote(m.group(3))
+
+
+def _extract_playlist_uri_map(node: Any, out: Dict[str, str]) -> Optional[str]:
+    if not isinstance(node, dict):
+        return None
+    current_id = None
+    if node.get("type") == "leaf":
+        nid = str(node.get("id", ""))
+        uri = str(node.get("uri", ""))
+        if nid and uri:
+            out[nid] = uri
+        if node.get("current") == "current":
+            return nid
+        return None
+    for child in node.get("children") or ():
+        found = _extract_playlist_uri_map(child, out)
+        if found and not current_id:
+            current_id = found
+    return current_id
 
 
 class VlcPlayPayload(BaseModel):
@@ -89,12 +209,148 @@ async def _emit_continue_watching_update(chat_id: str, message_id: int, user_id:
         pass
 
 
-async def _wait_and_notify_vlc_exit(proc: subprocess.Popen, chat_id: str, message_id: int, user_id: Optional[str] = None):
+async def _persist_vlc_sample(
+    target: Tuple[str, int],
+    sample: Dict[str, Any],
+    items_meta: Dict[Tuple[str, int], Dict[str, Any]],
+    user_id: Optional[str] = None,
+) -> None:
+    pos_sec = float(sample.get("pos", 0.0))
+    dur_sec = float(sample.get("dur", 0.0))
+    if pos_sec < 2.0 or dur_sec <= 0.0:
+        return
+    meta = items_meta.get(target) or {}
+    cid, mid = target
+    fname = sample.get("filename") or meta.get("filename") or f"video_{mid}.mp4"
+    fsize = int(meta.get("file_size") or 0)
+    await playback_tracker.aupdate_progress(
+        chat_id=cid,
+        message_id=mid,
+        filename=fname,
+        last_position_seconds=pos_sec,
+        duration_seconds=dur_sec,
+        file_size=fsize,
+        user_id=user_id,
+    )
+
+
+async def _poll_vlc_http_once(
+    http_client: httpx.AsyncClient,
+    base_url: str,
+    http_password: str,
+    playlist_uris: Dict[str, str],
+) -> Optional[Tuple[str, float, float, Optional[Tuple[str, int, str]]]]:
+    """Query VLC's local Lua HTTP status/playlist endpoints cleanly. Returns (state, pos_sec, length_sec, parsed_target)."""
+    auth = ("", http_password)
+    resp = await http_client.get(f"{base_url}/requests/status.json", auth=auth)
+    if resp.status_code != 200:
+        return None
+    st = resp.json()
+    state = str(st.get("state") or "")
+    length = float(st.get("length") or 0.0)
+    time_val = float(st.get("time") or 0.0)
+    pos_ratio = float(st.get("position") or 0.0)
+    pos_sec = round(max(time_val, pos_ratio * length) if (length > 0 and pos_ratio > 0) else time_val, 1)
+
+    pl_id = str(st.get("currentplid") or "")
+    uri = playlist_uris.get(pl_id)
+    if not uri:
+        try:
+            pl_resp = await http_client.get(f"{base_url}/requests/playlist.json", auth=auth)
+            if pl_resp.status_code == 200:
+                cur_id = _extract_playlist_uri_map(pl_resp.json(), playlist_uris)
+                uri = playlist_uris.get(pl_id) or (playlist_uris.get(cur_id) if cur_id else None)
+        except Exception:
+            pass
+    parsed = _parse_dl_target_from_uri(uri) if uri else None
+    return state, pos_sec, length, parsed
+
+
+async def _wait_and_notify_vlc_exit(
+    proc: Any,
+    chat_id: str,
+    message_id: int,
+    user_id: Optional[str] = None,
+    http_port: Optional[int] = None,
+    http_password: str = "",
+    items_meta: Optional[Dict[Tuple[str, int], Dict[str, Any]]] = None,
+):
+    items_meta = items_meta or {}
+    default_target = (str(chat_id), int(message_id))
+    touched_targets = {default_target}
+    last_samples: Dict[Tuple[str, int], Dict[str, Any]] = {}
+    last_persisted_at: Dict[Tuple[str, int], float] = {}
+    last_persisted_pos: Dict[Tuple[str, int], float] = {}
+    playlist_uris: Dict[str, str] = {}
+    active_target: Optional[Tuple[str, int]] = None
+    last_emit_at = 0.0
+    loop = asyncio.get_running_loop()
+
+    is_live_process = callable(getattr(proc, "poll", None)) and proc.poll() is None
+    if is_live_process and http_port:
+        base_url = f"http://127.0.0.1:{http_port}"
+        async with httpx.AsyncClient(timeout=1.0) as http_client:
+            while proc.poll() is None:
+                await asyncio.sleep(2.5)
+                if proc.poll() is not None:
+                    break
+                try:
+                    polled = await _poll_vlc_http_once(http_client, base_url, http_password, playlist_uris)
+                    if not polled:
+                        continue
+                    state, pos_sec, length, parsed = polled
+                    target = (parsed[0], parsed[1]) if parsed else active_target or default_target
+                    if parsed and parsed[2]:
+                        items_meta.setdefault(target, {})["filename"] = items_meta.get(target, {}).get("filename") or parsed[2]
+                    touched_targets.add(target)
+
+                    # Switching playlist item in batch VLC -> flush prior episode first
+                    if active_target and target != active_target and active_target in last_samples:
+                        await _persist_vlc_sample(active_target, last_samples[active_target], items_meta, user_id=user_id)
+                        await _emit_continue_watching_update(active_target[0], active_target[1], user_id=user_id)
+                        last_persisted_at[active_target] = loop.time()
+
+                    active_target = target
+                    if state in ("playing", "paused") and length > 0:
+                        playback_tracker.mark_player_heartbeat(target[0], target[1], user_id=user_id)
+                        if pos_sec >= 2.0:
+                            last_samples[target] = {
+                                "pos": pos_sec,
+                                "dur": length,
+                                "filename": (items_meta.get(target) or {}).get("filename"),
+                            }
+                            now_t = loop.time()
+                            prev_pos = last_persisted_pos.get(target, -1.0)
+                            prev_t = last_persisted_at.get(target, 0.0)
+                            if state == "paused" or abs(pos_sec - prev_pos) >= 5.0 or (now_t - prev_t) >= 10.0:
+                                await _persist_vlc_sample(target, last_samples[target], items_meta, user_id=user_id)
+                                last_persisted_pos[target] = pos_sec
+                                last_persisted_at[target] = now_t
+                                if (now_t - last_emit_at) >= 15.0:
+                                    await _emit_continue_watching_update(target[0], target[1], user_id=user_id)
+                                    last_emit_at = now_t
+                    elif state == "stopped" and target in last_samples:
+                        sample = last_samples[target]
+                        if sample["dur"] > 0 and (sample["dur"] - sample["pos"]) <= 10.0:
+                            sample["pos"] = sample["dur"]
+                        await _persist_vlc_sample(target, sample, items_meta, user_id=user_id)
+                        last_persisted_at[target] = loop.time()
+                except (httpx.HTTPError, ValueError, OSError):
+                    continue
+
     try:
-        await asyncio.to_thread(proc.wait)
+        if hasattr(proc, "wait"):
+            await asyncio.to_thread(proc.wait)
     except Exception:
         pass
-    await _emit_continue_watching_update(chat_id, message_id, user_id=user_id)
+
+    for t_key, sample in last_samples.items():
+        try:
+            await _persist_vlc_sample(t_key, sample, items_meta, user_id=user_id)
+        except Exception:
+            pass
+    for cid, mid in touched_targets:
+        await _emit_continue_watching_update(cid, mid, user_id=user_id)
 
 
 def _assert_local_desktop_request(request: Request) -> None:
@@ -155,32 +411,19 @@ async def launch_desktop_vlc(chat_id: str, message_id: int, request: Request, fi
         )
 
     file_size = int(getattr(getattr(message, "file", None), "size", 0))
+    msg_file_name = getattr(getattr(message, "file", None), "name", None)
+    resolved_name = filename or (msg_file_name if isinstance(msg_file_name, str) and msg_file_name else None) or f"video_{message_id}.mp4"
     spawn_background_task(stream_buffer.prewarm_media(client, clean_chat_id, message_id, file_size, tenant_id=tenant_user_id), name="vlc_prewarm", task_logger=logger)
 
-    safe_name = urllib.parse.quote(filename or f"video_{message_id}.mp4")
+    safe_name = urllib.parse.quote(resolved_name)
     grant = playback_grants.issue(chat_id, message_id, tenant_id=tenant_user_id)
     url = f"http://127.0.0.1:{PROXY_PORT}/dl/{urllib.parse.quote(str(chat_id), safe='')}/{message_id}/{safe_name}?playback_token={urllib.parse.quote(grant)}"
     prog = await playback_tracker.aget_playback_progress(str(clean_chat_id), message_id, user_id=tenant_user_id)
-    start_sec = int(prog.get("last_position_seconds", 0)) if prog else 0
-    duration_sec = int(prog.get("duration_seconds", 0)) if prog else 0
-    prog_pct = float(prog.get("percent", 0.0)) if prog else 0.0
-    if start_sec <= 0 and prog and prog.get("last_byte_offset", 0) > 0 and duration_sec > 0 and file_size > 0:
-        start_sec = int((prog["last_byte_offset"] / file_size) * duration_sec)
-    is_finished = bool(prog.get("finished", False)) if prog else False
-    if is_finished or prog_pct >= 98.0 or (duration_sec > 0 and start_sec >= max(0, duration_sec - 90)):
-        start_sec = 0
+    msg_duration_sec = _extract_message_duration_seconds(message)
+    start_sec, resume_sec = _resolve_vlc_resume_seconds(prog, msg_duration_sec, file_size)
 
-    resume_sec = max(0, start_sec - 5) if start_sec > 10 else start_sec
-
-    vlc_args = [
-        vlc_bin,
-        "--no-video-title-show",
-        "--network-caching=1000",
-        "--file-caching=1000",
-        "--http-reconnect",
-        "--no-spdif",
-        "--avcodec-hw=any",
-    ]
+    http_port, http_password = _reserve_vlc_control_endpoint()
+    vlc_args = _build_vlc_launch_args(vlc_bin, http_port=http_port, http_password=http_password)
     if resume_sec > 2:
         vlc_args.append(f"--start-time={resume_sec}")
         logger.info(f"VLC [{safe_name}] Resuming at {resume_sec}s")
@@ -188,6 +431,10 @@ async def launch_desktop_vlc(chat_id: str, message_id: int, request: Request, fi
     vlc_args.append(url)
 
     desktop_env = await asyncio.to_thread(get_desktop_env)
+    items_meta: Dict[Tuple[str, int], Dict[str, Any]] = {
+        (str(clean_chat_id), int(message_id)): {"filename": resolved_name, "file_size": file_size},
+        (str(chat_id), int(message_id)): {"filename": resolved_name, "file_size": file_size},
+    }
 
     try:
         proc = await asyncio.to_thread(
@@ -201,7 +448,19 @@ async def launch_desktop_vlc(chat_id: str, message_id: int, request: Request, fi
             close_fds=True,
         )
         if hasattr(proc, "wait"):
-            spawn_background_task(_wait_and_notify_vlc_exit(proc, str(clean_chat_id), message_id, user_id=tenant_user_id), name="vlc_exit_wait", task_logger=logger)
+            spawn_background_task(
+                _wait_and_notify_vlc_exit(
+                    proc,
+                    str(clean_chat_id),
+                    message_id,
+                    user_id=tenant_user_id,
+                    http_port=http_port,
+                    http_password=http_password,
+                    items_meta=items_meta,
+                ),
+                name="vlc_exit_wait",
+                task_logger=logger,
+            )
     except OSError as exc:
         logger.exception("Could not launch VLC")
         raise HTTPException(status_code=500, detail=f"Failed to launch VLC: {exc}")
@@ -231,36 +490,47 @@ async def launch_vlc_batch(payload: Dict[str, Any], request: Request):
     principal = getattr(getattr(request, "state", None), "principal", None)
     tenant_user_id = str(principal.user_id) if principal else None
 
-    vlc_args = [
-        vlc_bin,
-        "--no-video-title-show",
-        "--network-caching=1000",
-        "--file-caching=1000",
-        "--http-reconnect",
-        "--no-spdif",
-        "--avcodec-hw=any",
-    ]
+    http_port, http_password = _reserve_vlc_control_endpoint()
+    vlc_args = _build_vlc_launch_args(vlc_bin, http_port=http_port, http_password=http_password)
 
     last_batch_target = None
+    items_meta: Dict[Tuple[str, int], Dict[str, Any]] = {}
+    queued_count = 0
     for item in items:
         cid = item.get("chat_id")
         mid = item.get("message_id")
-        fname = item.get("filename") or f"video_{mid}.mp4"
-        if fname.startswith("video_") and not item.get("filename") and not tenant_user_id:
-            clean_cid = int(cid) if str(cid).lstrip("-").isdigit() else cid
-            cached_msg = sniffer_service._message_cache.get((clean_cid, mid)) or sniffer_service._message_cache.get((str(clean_cid), mid))
-            if cached_msg and getattr(cached_msg, "file", None) and getattr(cached_msg.file, "name", None):
-                fname = auto_rename(cached_msg.file.name)
         if not cid or not mid:
             continue
-        last_batch_target = (str(cid), int(mid))
-        grant = playback_grants.issue(str(cid), int(mid), tenant_id=tenant_user_id)
+        mid_int = int(mid)
+        fname = item.get("filename") or f"video_{mid_int}.mp4"
+        item_size = int(item.get("size") or item.get("file_size") or 0)
+        item_dur = int(item.get("duration") or 0)
+        clean_cid = int(cid) if str(cid).lstrip("-").isdigit() else cid
+        cached_msg = sniffer_service._message_cache.get((clean_cid, mid_int)) or sniffer_service._message_cache.get((str(clean_cid), mid_int))
+        if cached_msg:
+            if fname.startswith("video_") and not item.get("filename") and not tenant_user_id:
+                if getattr(cached_msg, "file", None) and getattr(cached_msg.file, "name", None):
+                    fname = auto_rename(cached_msg.file.name)
+            if item_size <= 0:
+                item_size = int(getattr(getattr(cached_msg, "file", None), "size", 0) or 0)
+            if item_dur <= 0:
+                item_dur = _extract_message_duration_seconds(cached_msg)
+
+        last_batch_target = (str(cid), mid_int)
+        items_meta[(str(cid), mid_int)] = {"filename": fname, "file_size": item_size}
+        grant = playback_grants.issue(str(cid), mid_int, tenant_id=tenant_user_id)
         safe_name = urllib.parse.quote(fname)
         safe_cid = urllib.parse.quote(str(cid), safe="")
-        ep_url = f"http://127.0.0.1:{PROXY_PORT}/dl/{safe_cid}/{mid}/{safe_name}?playback_token={urllib.parse.quote(grant)}"
+        ep_url = f"http://127.0.0.1:{PROXY_PORT}/dl/{safe_cid}/{mid_int}/{safe_name}?playback_token={urllib.parse.quote(grant)}"
         vlc_args.append(ep_url)
+        queued_count += 1
 
-    if len(vlc_args) <= 7:
+        prog = await playback_tracker.aget_playback_progress(str(cid), mid_int, user_id=tenant_user_id)
+        _, ep_resume_sec = _resolve_vlc_resume_seconds(prog, item_dur, item_size)
+        if ep_resume_sec > 2:
+            vlc_args.append(f":start-time={ep_resume_sec}")
+
+    if queued_count == 0:
         raise HTTPException(status_code=400, detail="No valid media streams could be constructed.")
 
     desktop_env = await asyncio.to_thread(get_desktop_env)
@@ -277,7 +547,19 @@ async def launch_vlc_batch(payload: Dict[str, Any], request: Request):
             close_fds=True,
         )
         if hasattr(proc, "wait") and last_batch_target is not None:
-            spawn_background_task(_wait_and_notify_vlc_exit(proc, last_batch_target[0], last_batch_target[1], user_id=tenant_user_id), name="vlc_batch_exit_wait", task_logger=logger)
+            spawn_background_task(
+                _wait_and_notify_vlc_exit(
+                    proc,
+                    last_batch_target[0],
+                    last_batch_target[1],
+                    user_id=tenant_user_id,
+                    http_port=http_port,
+                    http_password=http_password,
+                    items_meta=items_meta,
+                ),
+                name="vlc_batch_exit_wait",
+                task_logger=logger,
+            )
     except OSError as exc:
         logger.exception("Could not launch batch VLC")
         raise HTTPException(status_code=500, detail=f"Failed to launch VLC: {exc}")
@@ -324,8 +606,7 @@ async def generate_batch_playlist(payload: Dict[str, Any], request: Request):
         ep_url = f"{scheme}://{host}/dl/{safe_cid}/{mid}/{safe_name}?playback_token={urllib.parse.quote(grant)}"
         safe_label = "".join(c for c in str(fname) if c not in "\r\n") or f"video_{mid}.mp4"
         lines.append(f"#EXTINF:-1,{safe_label}")
-        lines.append("#EXTVLCOPT:network-caching=2000")
-        lines.append("#EXTVLCOPT:file-caching=2000")
+        lines.extend(_VLC_PLAYLIST_EXTVLCOPTS)
         lines.append(ep_url)
 
     clean_title = "".join(c for c in title if c.isalnum() or c in " .-_").strip() or "playlist"
@@ -364,8 +645,7 @@ async def generate_single_vlc_playlist(chat_id: str, message_id: int, request: R
     lines = [
         "#EXTM3U",
         f"#EXTINF:-1,{safe_label}",
-        "#EXTVLCOPT:network-caching=2000",
-        "#EXTVLCOPT:file-caching=2000",
+        *_VLC_PLAYLIST_EXTVLCOPTS,
         ep_url
     ]
     m3u_content = "\n".join(lines)

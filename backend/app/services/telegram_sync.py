@@ -49,6 +49,7 @@ VIDEO_EXTENSIONS = {".mp4", ".mkv", ".avi", ".mov", ".webm", ".flv", ".wmv", ".m
 _MAX_DEDUP_KEYS = 4096
 _DEFAULT_CATCHUP_RETRIES = 4
 _DEFAULT_SETTLE_TIMEOUT_S = 6.0
+_NETWORK_RESTORED_SETTLE_TIMEOUT_S = 15.0
 
 
 def evaluate_client_sync_health(
@@ -515,9 +516,14 @@ class AccountSyncSession:
         self,
         *,
         reason: str = "network_restored",
-        settle_timeout: float = _DEFAULT_SETTLE_TIMEOUT_S,
+        settle_timeout: Optional[float] = None,
     ) -> bool:
         """Runs full catch-up recovery lifecycle and emits truthful recovery/health control events."""
+        eff_timeout = (
+            float(settle_timeout)
+            if settle_timeout is not None
+            else (_NETWORK_RESTORED_SETTLE_TIMEOUT_S if reason == "network_restored" else _DEFAULT_SETTLE_TIMEOUT_S)
+        )
         await self._emit_custom_event(
             "sync:recovery_started",
             {
@@ -528,7 +534,7 @@ class AccountSyncSession:
                 "ts": round(time.time(), 3),
             },
         )
-        ok = await self.run_catch_up_single_flight(reason=reason, settle_timeout=settle_timeout)
+        ok = await self.run_catch_up_single_flight(reason=reason, settle_timeout=eff_timeout)
         snap = self.get_health_snapshot()
         await self._emit_health_if_changed(force=True)
         if ok:

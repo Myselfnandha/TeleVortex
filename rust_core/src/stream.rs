@@ -242,63 +242,69 @@ impl StreamEngine {
         tenant_id: &str,
         account_idx: usize,
     ) -> Result<(), String> {
-        let exp = tl::functions::auth::ExportAuthorization { dc_id };
-        let res =
-            match tokio::time::timeout(std::time::Duration::from_secs(12), client.invoke(&exp))
-                .await
-            {
-                Ok(Ok(r)) => r,
-                Ok(Err(e)) => {
-                    let err_str = format!("{e:?}");
-                    if err_str.contains("DC_ID_INVALID") {
-                        return Ok(());
-                    }
-                    if let Some(pos) = err_str
-                        .find("FLOOD_WAIT")
-                        .or_else(|| err_str.find("FLOOD_PREMIUM_WAIT"))
-                    {
-                        let sub = &err_str[pos..];
-                        if let Some(v_pos) = sub.find("Some(") {
-                            let num_str = sub[v_pos + 5..]
-                                .chars()
-                                .take_while(|c| c.is_ascii_digit())
-                                .collect::<String>();
-                            if let Ok(secs) = num_str.parse::<u64>() {
-                                self.pacer.report_flood_wait_scoped(tenant_id, account_idx, secs).await;
-                            }
-                        }
-                    }
-                    return Err(format!("ExportAuthorization error: {e:?}"));
-                }
-                Err(_) => {
-                    return Err("ExportAuthorization timed out after 12s".to_string());
-                }
-            };
-        match res {
-            tl::enums::auth::ExportedAuthorization::Authorization(auth) => {
-                let imp = tl::functions::auth::ImportAuthorization {
-                    id: auth.id,
-                    bytes: auth.bytes,
-                };
-                match tokio::time::timeout(
-                    std::time::Duration::from_secs(12),
-                    client.invoke_in_dc(dc_id, &imp),
-                )
-                .await
+        for attempt in 0..2 {
+            let exp = tl::functions::auth::ExportAuthorization { dc_id };
+            let res =
+                match tokio::time::timeout(std::time::Duration::from_secs(12), client.invoke(&exp))
+                    .await
                 {
-                    Ok(Ok(_)) => Ok(()),
+                    Ok(Ok(r)) => r,
                     Ok(Err(e)) => {
                         let err_str = format!("{e:?}");
                         if err_str.contains("DC_ID_INVALID") {
-                            Ok(())
-                        } else {
-                            Err(format!("ImportAuthorization error: {e:?}"))
+                            return Ok(());
                         }
+                        if let Some(pos) = err_str
+                            .find("FLOOD_WAIT")
+                            .or_else(|| err_str.find("FLOOD_PREMIUM_WAIT"))
+                        {
+                            let sub = &err_str[pos..];
+                            if let Some(v_pos) = sub.find("Some(") {
+                                let num_str = sub[v_pos + 5..]
+                                    .chars()
+                                    .take_while(|c| c.is_ascii_digit())
+                                    .collect::<String>();
+                                if let Ok(secs) = num_str.parse::<u64>() {
+                                    self.pacer.report_flood_wait_scoped(tenant_id, account_idx, secs).await;
+                                }
+                            }
+                        }
+                        return Err(format!("ExportAuthorization error: {e:?}"));
                     }
-                    Err(_) => Err("ImportAuthorization timed out after 12s".to_string()),
+                    Err(_) => {
+                        return Err("ExportAuthorization timed out after 12s".to_string());
+                    }
+                };
+            match res {
+                tl::enums::auth::ExportedAuthorization::Authorization(auth) => {
+                    let imp = tl::functions::auth::ImportAuthorization {
+                        id: auth.id,
+                        bytes: auth.bytes,
+                    };
+                    match tokio::time::timeout(
+                        std::time::Duration::from_secs(12),
+                        client.invoke_in_dc(dc_id, &imp),
+                    )
+                    .await
+                    {
+                        Ok(Ok(_)) => return Ok(()),
+                        Ok(Err(e)) => {
+                            let err_str = format!("{e:?}");
+                            if err_str.contains("DC_ID_INVALID") {
+                                return Ok(());
+                            }
+                            if err_str.contains("AUTH_BYTES_INVALID") && attempt == 0 {
+                                tokio::time::sleep(std::time::Duration::from_millis(75)).await;
+                                continue;
+                            }
+                            return Err(format!("ImportAuthorization error: {e:?}"));
+                        }
+                        Err(_) => return Err("ImportAuthorization timed out after 12s".to_string()),
+                    }
                 }
             }
         }
+        Err("ImportAuthorization failed after retry".to_string())
     }
 
     pub async fn mark_dc_authed(&self, tenant_id: &str, account_idx: usize, dc_id: i32) {
@@ -466,11 +472,9 @@ impl StreamEngine {
             return Ok(cached);
         }
 
-        let max_sub_chunk = if priority == StreamPriority::Bulk {
-            1024 * 1024
-        } else {
-            512 * 1024
-        };
+        // Capped at 512 KiB per GetFile RPC: grammers-mtproto-0.11.0 MessageContainer::MAXIMUM_SIZE
+        // is 1 MiB, so 1 MiB responses can panic in manual_tl.rs.
+        let max_sub_chunk = 512 * 1024;
         let result = if limit <= max_sub_chunk {
             self.fetch_single_subchunk(
                 client,

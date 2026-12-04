@@ -6,10 +6,17 @@ import { chatSyncStore, useSyncStoreVersion, useThreadSyncState } from '@/servic
 import { useApp } from '@/context/AppContext';
 import { formatBytes } from '@/lib/formatters';
 import { safeCopyToClipboard } from '@/lib/clipboard';
+import {
+  classifyTelegramTarget,
+  matchesChatTarget,
+  normalizeHref,
+  type TelegramTargetInfo,
+} from '@/lib/linkUtils';
 import { ErrorStateBanner, type ContextualErrorInfo } from '@/components/ErrorStateBanner';
 import { ChatRichMedia } from '@/components/chat/ChatRichMedia';
 import { ChatForwardModal } from '@/components/chat/ChatForwardModal';
 import { ChatInfoDrawer, type ChatMediaFilterType } from '@/components/chat/ChatInfoDrawer';
+import { RichMessageText } from '@/components/chat/RichMessageText';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import {
@@ -56,7 +63,9 @@ interface DockedTelegramChatProps {
   onPlayVideo?: (video: CinemaVideo, forceBrowser?: boolean) => void;
   onPlayVlc?: (video: CinemaVideo) => void;
   onChatRead?: (chatId: string | number) => void;
-  onOpenTargetChat?: (target: string) => void;
+  onOpenTargetChat?: (target: string, meta?: TelegramTargetInfo) => Promise<boolean> | void;
+  jumpToTarget?: { chatId: string | number; messageId: number; nonce: number } | null;
+  isOpeningTarget?: boolean;
   isExpanded?: boolean;
   onToggleExpand?: () => void;
   showExpandControl?: boolean;
@@ -104,6 +113,8 @@ export const DockedTelegramChat: React.FC<DockedTelegramChatProps> = ({
   onPlayVlc,
   onChatRead,
   onOpenTargetChat,
+  jumpToTarget,
+  isOpeningTarget = false,
   isExpanded = false,
   onToggleExpand,
   showExpandControl = true,
@@ -272,6 +283,22 @@ export const DockedTelegramChat: React.FC<DockedTelegramChatProps> = ({
   const chatIdentityAliases = chat.aliases;
   const chatIdentityType = chat.type;
   const chatIdentityName = chat.name;
+  const jumpToTargetRef = useRef(jumpToTarget);
+  const handledJumpNonceRef = useRef<number | null>(null);
+  useEffect(() => {
+    jumpToTargetRef.current = jumpToTarget;
+  }, [jumpToTarget]);
+
+  const hasPendingJumpForCurrentChat = useCallback(() => {
+    const jt = jumpToTargetRef.current;
+    if (!jt || handledJumpNonceRef.current === jt.nonce) return false;
+    const tid = String(jt.chatId);
+    return (
+      tid === String(chatIdentityId) ||
+      tid === String(effectiveChatId) ||
+      tid === String(chatIdentityCanon ?? '')
+    );
+  }, [chatIdentityId, effectiveChatId, chatIdentityCanon]);
 
   useEffect(() => {
     activeChatIdRef.current = chatIdentityId;
@@ -303,7 +330,7 @@ export const DockedTelegramChat: React.FC<DockedTelegramChatProps> = ({
         // Instantly show preserved thread scrollback while healing any missed forward delta / edits
         void chatSyncStore.reconcileThread(targetScope, 'chat_switch_back');
         setTimeout(() => {
-          if (!cancelled && !showScrollBottomRef.current) {
+          if (!cancelled && !showScrollBottomRef.current && !hasPendingJumpForCurrentChat()) {
             bottomRef.current?.scrollIntoView({ behavior: 'auto' });
           }
         }, 40);
@@ -314,7 +341,7 @@ export const DockedTelegramChat: React.FC<DockedTelegramChatProps> = ({
           if (cancelled) return;
           chatSyncStore.applyMessagesResponse(targetScope, res);
           setTimeout(() => {
-            if (!cancelled) {
+            if (!cancelled && !hasPendingJumpForCurrentChat()) {
               bottomRef.current?.scrollIntoView({ behavior: 'auto' });
               setShowScrollBottom(false);
               chatSyncStore.clearNewJumpCounter(targetScope);
@@ -359,6 +386,7 @@ export const DockedTelegramChat: React.FC<DockedTelegramChatProps> = ({
     effectiveChatId,
     scopeKey,
     loadInfo,
+    hasPendingJumpForCurrentChat,
   ]);
 
   // Smoothly auto-scroll ONLY when pinned near bottom (`!showScrollBottom`)
@@ -428,16 +456,41 @@ export const DockedTelegramChat: React.FC<DockedTelegramChatProps> = ({
     }
   };
 
-  const jumpToMessage = (targetId: number) => {
-    const el = document.getElementById(`tg-msg-${targetId}`);
-    if (el) {
-      el.scrollIntoView({ behavior: 'smooth', block: 'center' });
-      setHighlightedMsgId(targetId);
-      setTimeout(() => setHighlightedMsgId((cur) => (cur === targetId ? null : cur)), 1800);
-    } else {
-      addToast({ type: 'info', title: 'Pinned / Reply Message', message: `Message #${targetId} is earlier in history.` });
-    }
-  };
+  const jumpToMessage = useCallback(
+    (targetId: number) => {
+      const el = document.getElementById(`tg-msg-${targetId}`);
+      if (el) {
+        el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        setHighlightedMsgId(targetId);
+        setTimeout(() => setHighlightedMsgId((cur) => (cur === targetId ? null : cur)), 1800);
+      } else {
+        addToast({
+          type: 'info',
+          title: 'Message Earlier in History',
+          message: `Message #${targetId} is earlier in history — use "Load older messages" at the top to reveal it.`,
+        });
+      }
+    },
+    [addToast]
+  );
+
+  useEffect(() => {
+    if (!jumpToTarget || loading || messages.length === 0) return;
+    if (handledJumpNonceRef.current === jumpToTarget.nonce) return;
+
+    const targetIdStr = String(jumpToTarget.chatId);
+    const sameChat =
+      targetIdStr === String(chat.id) ||
+      targetIdStr === String(effectiveChatId) ||
+      targetIdStr === String(chat.canonical_peer_id ?? '');
+    if (!sameChat) return;
+
+    handledJumpNonceRef.current = jumpToTarget.nonce;
+    const timer = window.setTimeout(() => {
+      jumpToMessage(jumpToTarget.messageId);
+    }, 80);
+    return () => window.clearTimeout(timer);
+  }, [jumpToTarget, loading, messages.length, chat.id, effectiveChatId, chat.canonical_peer_id, jumpToMessage]);
 
   const handleScroll = () => {
     const el = containerRef.current;
@@ -609,11 +662,20 @@ export const DockedTelegramChat: React.FC<DockedTelegramChatProps> = ({
 
   const handleClickInlineButton = async (msg: ChatMessage, row: number, col: number, url?: string | null) => {
     if (url) {
-      if (/(?:t\.me|telegram\.me)\//i.test(url) && onOpenTargetChat) {
-        onOpenTargetChat(url);
-      } else {
-        window.open(url, '_blank', 'noopener,noreferrer');
+      const normalized = normalizeHref(url, { allowBareDomain: false });
+      if (!normalized) return;
+      const target = classifyTelegramTarget(normalized);
+      if (target.kind === 'chat') {
+        if (target.messageId && matchesChatTarget(chat, target)) {
+          jumpToMessage(target.messageId);
+          return;
+        }
+        if (onOpenTargetChat) {
+          await onOpenTargetChat(target.query, target);
+          return;
+        }
       }
+      window.open(normalized, '_blank', 'noopener,noreferrer');
       return;
     }
     try {
@@ -722,58 +784,6 @@ export const DockedTelegramChat: React.FC<DockedTelegramChatProps> = ({
       const url = await api.buildMediaAccessUrl('stream', chat.id, msg.id, msg.media.file_name || 'video.mp4', Boolean(v3User), 'stream');
       window.location.href = `vlc://${url}`;
     }
-  };
-
-  const renderRichText = (text: string) => {
-    const parts = text.split(/(https?:\/\/[^\s]+|@[A-Za-z0-9_]{4,32})/g);
-    return parts.map((part, idx) => {
-      if (/^https?:\/\/[^\s]+$/i.test(part)) {
-        const isTgLink = /^https?:\/\/(?:t\.me|telegram\.me)\//i.test(part) && Boolean(onOpenTargetChat);
-        if (isTgLink) {
-          return (
-            <button
-              key={idx}
-              type="button"
-              onClick={(e) => {
-                e.stopPropagation();
-                onOpenTargetChat?.(part);
-              }}
-              className="text-sky-400 hover:underline break-all cursor-pointer text-left"
-            >
-              {part}
-            </button>
-          );
-        }
-        return (
-          <a
-            key={idx}
-            href={part}
-            target="_blank"
-            rel="noopener noreferrer"
-            className="text-sky-400 hover:underline break-all"
-            onClick={(e) => e.stopPropagation()}
-          >
-            {part}
-          </a>
-        );
-      }
-      if (/^@[A-Za-z0-9_]{4,32}$/.test(part) && onOpenTargetChat) {
-        return (
-          <button
-            key={idx}
-            type="button"
-            onClick={(e) => {
-              e.stopPropagation();
-              onOpenTargetChat(part);
-            }}
-            className="text-sky-400 hover:underline font-medium cursor-pointer"
-          >
-            {part}
-          </button>
-        );
-      }
-      return <React.Fragment key={idx}>{part}</React.Fragment>;
-    });
   };
 
   const displayedMessages = useMemo(() => {
@@ -909,12 +919,12 @@ export const DockedTelegramChat: React.FC<DockedTelegramChatProps> = ({
             variant="ghost"
             size="sm"
             onClick={() => void loadMessages(chat.id, false)}
-            disabled={loading}
+            disabled={loading || isOpeningTarget}
             className="h-7 w-7 p-0 text-muted-foreground hover:text-foreground cursor-pointer"
-            title="Refresh messages"
-            aria-label="Refresh messages"
+            title={isOpeningTarget ? 'Opening Telegram link...' : 'Refresh messages'}
+            aria-label={isOpeningTarget ? 'Opening Telegram link' : 'Refresh messages'}
           >
-            <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
+            <RefreshCw className={`w-3.5 h-3.5 ${loading || isOpeningTarget ? 'animate-spin text-primary' : ''}`} />
           </Button>
           {showExpandControl && onToggleExpand && (
             <Button
@@ -963,6 +973,7 @@ export const DockedTelegramChat: React.FC<DockedTelegramChatProps> = ({
             });
           }}
           onJoinOrLeave={handleJoinOrLeave}
+          onOpenTargetChat={onOpenTargetChat}
           onClose={() => setShowInfo(false)}
         />
       )}
@@ -1161,7 +1172,13 @@ export const DockedTelegramChat: React.FC<DockedTelegramChatProps> = ({
 
                       {msg.text && (
                         <div className="text-[11px] leading-relaxed whitespace-pre-wrap break-words">
-                          {renderRichText(msg.text)}
+                          <RichMessageText
+                            text={msg.text}
+                            entities={msg.entities}
+                            currentChat={chat}
+                            onOpenTargetChat={onOpenTargetChat}
+                            onJumpToMessage={jumpToMessage}
+                          />
                         </div>
                       )}
 

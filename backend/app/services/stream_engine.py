@@ -464,7 +464,8 @@ class StreamEngine:
             # SFASE v1.0: 512 KiB seek-aligned chunk size for instant TTFB
             chunk_size = 512 * 1024
         else:
-            chunk_size = 1024 * 1024
+            # Capped at 512 KiB to stay safely under grammers-mtproto MessageContainer 1 MiB limit.
+            chunk_size = 512 * 1024
 
         episode = self.seek_episode_manager.observe(norm_cid, orig_mid, effective_start, chunk_size, tenant_id=str(tenant_id or "default"))
         episode.active_subscribers.add(request_id)
@@ -1202,17 +1203,18 @@ class StreamEngine:
                     await asyncio.sleep(0.5)
                     if stop_event.is_set():
                         return
-                    head_anchor = stream_buffer.get_slice(norm_cid, message_id, 0, 1024 * 1024, tenant_id=t_uid) or stream_cache_service.get_slice(norm_cid, message_id, 0, 1024 * 1024, user_id=t_uid)
-                    tail_offset = max(0, (file_size // 1024 // 1024 - 1) * 1024 * 1024)
-                    tail_anchor = stream_buffer.get_slice(norm_cid, message_id, tail_offset, 1024 * 1024, tenant_id=t_uid) or stream_cache_service.get_slice(norm_cid, message_id, tail_offset, 1024 * 1024, user_id=t_uid)
+                    anchor_sz = 512 * 1024
+                    head_anchor = stream_buffer.get_slice(norm_cid, message_id, 0, anchor_sz, tenant_id=t_uid) or stream_cache_service.get_slice(norm_cid, message_id, 0, anchor_sz, user_id=t_uid)
+                    tail_offset = max(0, (file_size // anchor_sz - 1) * anchor_sz)
+                    tail_anchor = stream_buffer.get_slice(norm_cid, message_id, tail_offset, anchor_sz, tenant_id=t_uid) or stream_cache_service.get_slice(norm_cid, message_id, tail_offset, anchor_sz, user_id=t_uid)
                     anchor_client = active_clients[-1] if len(active_clients) > 1 else active_clients[0]
                     if not head_anchor and not stop_event.is_set():
-                        h_data = await _download_chunk_from_mtproto(0, 1024 * 1024, anchor_client, is_emergency=False, is_head_chunk=True)
+                        h_data = await _download_chunk_from_mtproto(0, anchor_sz, anchor_client, is_emergency=False, is_head_chunk=True)
                         if h_data:
                             stream_buffer.push(norm_cid, message_id, 0, h_data, tenant_id=t_uid)
                             stream_cache_service.put_slice_async(norm_cid, message_id, 0, h_data, user_id=t_uid)
                     if not tail_anchor and not stop_event.is_set():
-                        sz = min(1024 * 1024, file_size - tail_offset)
+                        sz = min(anchor_sz, file_size - tail_offset)
                         if sz > 0:
                             t_data = await _download_chunk_from_mtproto(tail_offset, sz, anchor_client, is_emergency=False, is_head_chunk=True)
                             if t_data:

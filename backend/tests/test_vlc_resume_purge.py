@@ -40,6 +40,8 @@ def test_vlc_batch_playlist_generation(test_client):
     assert "audio/x-mpegurl" in response.headers["content-type"]
     text = response.text
     assert "#EXTM3U" in text
+    assert "#EXTVLCOPT:network-caching=2000" in text
+    assert "#EXTVLCOPT:file-caching=2000" in text
     assert "Ep1.mkv" in text
     assert "Ep2.mkv" in text
     assert "Ep3.mkv" in text
@@ -134,3 +136,105 @@ def test_vlc_progress_bar_color_classification():
     assert classify(69.9) == "bg-amber-500"
     assert classify(70.0) == "bg-emerald-500"
     assert classify(97.9) == "bg-emerald-500"
+
+
+@pytest.mark.asyncio
+async def test_vlc_live_http_telemetry_sync_and_batch_completion(monkeypatch):
+    """Verify VLC Lua HTTP polling captures exact playback timestamps, batch item transitions, and 98% auto-purge."""
+    import json
+    import threading
+    import http.server
+    from app.routes import proxy_vlc
+
+    await playback_tracker.ainit_db()
+    cid = "-10077799"
+    await playback_tracker.aremove_progress(cid, 1001)
+    await playback_tracker.aremove_progress(cid, 1002)
+
+    polls = [
+        {
+            "status": {"state": "playing", "time": 245, "length": 1000, "position": 0.245, "currentplid": 3},
+            "playlist": {
+                "id": "0",
+                "type": "node",
+                "children": [
+                    {
+                        "id": "1",
+                        "type": "node",
+                        "children": [
+                            {"id": "3", "type": "leaf", "uri": f"http://127.0.0.1:8000/dl/{cid}/1001/Show.S01E01.mkv?playback_token=abc", "current": "current"},
+                            {"id": "4", "type": "leaf", "uri": f"http://127.0.0.1:8000/dl/{cid}/1002/Show.S01E02.mkv?playback_token=def"},
+                        ],
+                    }
+                ],
+            },
+        },
+        {
+            "status": {"state": "playing", "time": 985, "length": 1000, "position": 0.985, "currentplid": 3},
+        },
+        {
+            "status": {"state": "playing", "time": 120, "length": 1000, "position": 0.12, "currentplid": 4},
+        },
+    ]
+    poll_idx = {"i": 0}
+
+    class MockVlcHttp(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            cur = polls[min(poll_idx["i"], len(polls) - 1)]
+            if self.path.startswith("/requests/playlist.json"):
+                body = json.dumps(polls[0]["playlist"]).encode()
+            else:
+                body = json.dumps(cur["status"]).encode()
+                poll_idx["i"] += 1
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *args):
+            pass
+
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), MockVlcHttp)
+    port = srv.server_address[1]
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+
+    try:
+        class FakeProc:
+            def poll(self):
+                return None if poll_idx["i"] < len(polls) else 0
+
+            def wait(self):
+                return 0
+
+        orig_sleep = asyncio.sleep
+
+        async def fast_sleep(_sec):
+            await orig_sleep(0.005)
+
+        monkeypatch.setattr(proxy_vlc.asyncio, "sleep", fast_sleep)
+
+        items_meta = {
+            (cid, 1001): {"filename": "Show.S01E01.mkv", "file_size": 500_000_000},
+            (cid, 1002): {"filename": "Show.S01E02.mkv", "file_size": 500_000_000},
+        }
+        await proxy_vlc._wait_and_notify_vlc_exit(
+            FakeProc(),
+            cid,
+            1001,
+            http_port=port,
+            http_password="secret",
+            items_meta=items_meta,
+        )
+
+        # Episode 1 hit 98.5% -> auto-purged; Episode 2 paused/exited at 120s/1000s -> preserved for exact resume
+        assert await playback_tracker.aget_playback_progress(cid, 1001) is None
+        ep2 = await playback_tracker.aget_playback_progress(cid, 1002)
+        assert ep2 is not None
+        assert ep2["last_position_seconds"] == 120.0
+        assert ep2["duration_seconds"] == 1000.0
+        await playback_tracker.aremove_progress(cid, 1002)
+    finally:
+        srv.shutdown()
+

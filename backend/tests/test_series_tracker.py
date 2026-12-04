@@ -36,10 +36,14 @@ def _make_video_msg(
     width: int = 0,
     height: int = 0,
     date_offset_sec: int = 0,
+    duration: int = 1800,
+    caption: str = "",
+    chat_id: int = 0,
+    chat: Any = None,
 ):
     attrs = [DocumentAttributeFilename(file_name=filename)]
-    if width or height:
-        attrs.append(DocumentAttributeVideo(duration=1800, w=width, h=height))
+    if width or height or duration:
+        attrs.append(DocumentAttributeVideo(duration=duration, w=width, h=height))
     doc = SimpleNamespace(attributes=attrs)
     file_obj = SimpleNamespace(name=filename, size=size, mime_type="video/x-matroska")
     msg_date = datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(seconds=date_offset_sec)
@@ -49,6 +53,10 @@ def _make_video_msg(
         document=doc,
         file=file_obj,
         date=msg_date,
+        raw_text=caption,
+        message=caption,
+        chat_id=chat_id,
+        chat=chat,
     )
 
 
@@ -358,3 +366,315 @@ def test_series_tracker_api_routes_and_auth_gate(tmp_path):
             del_res = tc.delete(f"/api/series-tracker/rules/{rule_id}")
             assert del_res.status_code == 200
             assert tc.get("/api/series-tracker/rules").json() == []
+
+
+def test_real_world_telegram_patterns_and_bitrate_inference():
+    # Parenthesized episode range
+    p_paren = parse_episode_release("Heart beat (2026) S03 EP (73-76) HQ HDRip.mkv", file_size=900_000_000)
+    assert p_paren.is_series is True
+    assert p_paren.show_title == "Heart beat"
+    assert p_paren.season == 3
+    assert p_paren.episode_start == 73
+    assert p_paren.episode_end == 76
+    assert p_paren.episode_label == "S03E73-76"
+
+    # Glued language token immediately after episode number
+    p_glued = parse_episode_release("ViP LinkZz Celebrity Master Chef (2026) S01 EP15Tamil.mkv", file_size=750_000_000)
+    assert p_glued.is_series is True
+    assert p_glued.normalized_title == "celebritymasterchef"
+    assert p_glued.season == 1
+    assert p_glued.episode_start == 15
+
+    # Truncated quality suffix ("TRUE WEB-DL - 10.mkv") -> 1080p
+    p_trunc = parse_episode_release("Celebrity Master Chef (2026) S01 EP29 Tamil TRUE WEB-DL - 10.mkv", file_size=1_554_258_111)
+    assert p_trunc.is_series is True
+    assert p_trunc.episode_start == 29
+    assert p_trunc.episode_end == 29
+    assert p_trunc.resolution == 1080
+    assert "WEB-DL" in p_trunc.quality_label
+
+    # Bitrate inference when filename & video_height omit resolution
+    p_bps = parse_episode_release(
+        "CineTamilOfficial Celebrity Master Chef (2026) S01 EP33 TRUE.mkv",
+        file_size=1_290_194_998,
+        duration=3290,
+    )
+    assert p_bps.is_series is True
+    assert p_bps.resolution == 1080
+    assert p_bps.episode_start == 33
+
+    # Caption fallback when filename is generic
+    p_cap = parse_episode_release(
+        "video_228.mp4",
+        file_size=520_000_000,
+        caption="1. Heart beat (2026) S03 EP (73-76) 1080p WEB-DL",
+    )
+    assert p_cap.is_series is True
+    assert p_cap.normalized_title == "heartbeat"
+    assert p_cap.season == 3
+    assert p_cap.episode_start == 73
+    assert p_cap.episode_end == 76
+    assert p_cap.resolution == 1080
+
+    # Trailers/teasers must be excluded
+    p_trailer = parse_episode_release("Heart Beat Season 4 Official Teaser 1080p.mp4", file_size=50_000_000)
+    assert p_trailer.is_series is False
+
+    # Complete season packs
+    p_pack = parse_episode_release("Heart Beat S04 Complete 1080p WEB-DL.mkv", file_size=4_000_000_000)
+    assert p_pack.is_series is True
+    assert p_pack.season == 4
+    assert p_pack.episode_start == 0
+    assert p_pack.episode_end == 0
+    assert p_pack.episode_label == "S04 Complete"
+
+
+def test_untagged_hd_not_dropped_by_min_quality_and_chronological_archived_global_scan(tmp_path):
+    async def _run():
+        tracker = SeriesTrackerService(db_path=tmp_path / "realworld.db")
+        try:
+            rule_hb = await tracker.upsert_rule(
+                title="Heart Beat",
+                last_season=3,
+                last_episode=72,
+                min_quality=720,
+                quality_wait_secs=0,
+                auto_save_me=True,
+                auto_download=False,
+            )
+            rule_chef = await tracker.upsert_rule(
+                title="Celebrity Master Chef",
+                last_season=1,
+                last_episode=28,
+                min_quality=720,
+                quality_wait_secs=0,
+                auto_save_me=True,
+                auto_download=False,
+            )
+
+            # OnlyHD4U is in main dialogs, with untagged resolutions (w=0, h=0, dur=0)
+            ch_onlyhd = SimpleNamespace(id=-1002348798377, title="ONLYHD4U", username="ONLYHD4U")
+            # Archived channel (folder=1) has Chef EP30-EP33
+            ch_chef_arch = SimpleNamespace(id=-1004368436938, title="Celebrity Master Chef Tamil", username="cinetamil")
+            # Deep bot outside dialog sweep found only via global search
+            ch_bot_deep = SimpleNamespace(id=8564928510, title="SkxMovie Bot", username="SkxMoviezs_Bot")
+
+            main_dialogs = [SimpleNamespace(entity=ch_onlyhd, name="ONLYHD4U", id=-1002348798377)]
+            archived_dialogs = [SimpleNamespace(entity=ch_chef_arch, name="Celebrity Master Chef Tamil", id=-1004368436938)]
+
+            msgs_by_chat = {
+                -1002348798377: [
+                    # E76 in 3 untagged sizes (503MB > 245MB > 130MB); 130MB (<150MB) ignored by min_quality=720
+                    _make_video_msg(11994, "ONLYHD4U Heart Beat S03E76 A Birthday to Remember.mkv", size=130_925_736, duration=0),
+                    _make_video_msg(11989, "ONLYHD4U Heart Beat S03E76 A Birthday to Remember.mkv", size=245_373_109, duration=0),
+                    _make_video_msg(11984, "ONLYHD4U Heart Beat S03E76 A Birthday to Remember.mkv", size=503_427_857, duration=0),
+                    _make_video_msg(11983, "ONLYHD4U Heart Beat S03E75 A Painful Reminder.mkv", size=319_602_961, duration=0),
+                    _make_video_msg(11982, "ONLYHD4U Heart Beat S03E74 Uncertain Celebrations.mkv", size=396_644_840, duration=0),
+                    _make_video_msg(11981, "ONLYHD4U Heart Beat S03E73 Under Watch.mkv", size=324_779_406, duration=0),
+                ],
+                -1004368436938: [
+                    _make_video_msg(232, "CineTamilOfficial Celebrity Master Chef (2026) S01 EP33 TRUE.mkv", size=1_290_194_998, duration=3290),
+                    _make_video_msg(219, "CineTamilOfficial Celebrity Master Chef (2026) S01 EP32 TRUE.mkv", size=1_620_638_801, duration=4147),
+                ],
+            }
+            global_search_msgs = [
+                _make_video_msg(
+                    15223,
+                    "Celebrity Master Chef (2026) S01 EP29 Tamil TRUE WEB-DL - 10.mkv",
+                    size=1_554_258_111,
+                    duration=3200,
+                    chat_id=8564928510,
+                    chat=ch_bot_deep,
+                )
+            ]
+
+            client = _make_fake_client(dialogs_data=main_dialogs, messages_by_chat=msgs_by_chat)
+
+            async def _get_dialogs(limit=80, folder=None):
+                if folder == 1:
+                    return archived_dialogs[:limit]
+                return main_dialogs[:limit]
+
+            async def _get_messages(entity, limit=50, search=None):
+                if entity is None and search:
+                    q = search.lower()
+                    return [m for m in global_search_msgs if q in (m.file.name or "").lower()][:limit]
+                eid = getattr(entity, "id", entity)
+                return list(msgs_by_chat.get(eid, []))[:limit]
+
+            client.get_dialogs = AsyncMock(side_effect=_get_dialogs)
+            client.get_messages = AsyncMock(side_effect=_get_messages)
+
+            with patch("app.services.series_tracker.send_desktop_notification"), \
+                 patch.object(tracker, "_emit_state_update", new=AsyncMock()):
+                res = await tracker.scan_now(client=client)
+
+            assert res["matched"] == 7  # HB E73..E76 (4) + Chef E29, E32, E33 (3)
+            hb_dets = [d for d in res["detections"] if d["rule_id"] == rule_hb["id"]]
+            assert [d["episode_label"] for d in hb_dets] == ["S03E73", "S03E74", "S03E75", "S03E76"]
+            assert hb_dets[-1]["message_id"] == 11984  # Picked 503MB over 245MB/130MB
+
+            chef_dets = [d for d in res["detections"] if d["rule_id"] == rule_chef["id"]]
+            assert [d["episode_label"] for d in chef_dets] == ["S01E29", "S01E32", "S01E33"]
+            assert all(d["resolution"] == 1080 for d in chef_dets)
+
+            # Mark all watched for Heart Beat advances cutoff to S03E76
+            marked = await tracker.mark_rule_watched(rule_hb["id"])
+            assert marked == 4
+            updated_hb = await tracker.get_rule(rule_hb["id"])
+            assert (updated_hb["last_season"], updated_hb["last_episode"]) == (3, 76)
+
+            cleared = await tracker.clear_watched_detections(rule_id=rule_hb["id"])
+            assert cleared == 4
+        finally:
+            await tracker.stop()
+
+    asyncio.run(_run())
+
+
+def test_series_tracker_extended_api_endpoints(tmp_path):
+    from app.routes import series_tracker as st_route
+
+    isolated = SeriesTrackerService(db_path=tmp_path / "ext_api.db")
+    ch = SimpleNamespace(id=-100777, title="Series Drops", username="seriesdrops")
+    msgs = {
+        -100777: [
+            _make_video_msg(1, "Heart Beat S03E73 1080p.mkv", size=600 * 1024 * 1024),
+            _make_video_msg(2, "Heart Beat S03E74 1080p.mkv", size=610 * 1024 * 1024),
+        ]
+    }
+    fake_client = _make_fake_client(
+        dialogs_data=[SimpleNamespace(entity=ch, name="Series Drops", id=-100777)],
+        messages_by_chat=msgs,
+    )
+
+    with patch.object(st_route, "series_tracker", isolated), \
+         patch("app.routes.series_tracker._resolve_caller_scope", new=AsyncMock(return_value=("default", fake_client))), \
+         patch("app.services.series_tracker.send_desktop_notification"), \
+         patch("app.services.series_tracker.auto_send", new=AsyncMock(return_value=("fdm", True))):
+
+        with TestClient(app) as tc:
+            # Create with high cutoff first (no matches), then lower cutoff via PATCH + scan_now=True
+            res = tc.post(
+                "/api/series-tracker/rules",
+                json={"title": "Heart Beat", "last_season": 3, "last_episode": 75, "quality_wait_secs": 0, "scan_now": True},
+            )
+            assert res.status_code == 200
+            rule_id = res.json()["rule"]["id"]
+            assert res.json()["scan"]["matched"] == 0
+
+            patch_res = tc.patch(
+                f"/api/series-tracker/rules/{rule_id}",
+                json={"last_episode": 72, "scan_now": True},
+            )
+            assert patch_res.status_code == 200
+            assert patch_res.json()["scan"]["matched"] == 2
+
+            mark_res = tc.post(f"/api/series-tracker/rules/{rule_id}/mark-watched")
+            assert mark_res.status_code == 200
+            assert mark_res.json()["marked_count"] == 2
+            assert mark_res.json()["rule"]["last_episode"] == 74
+
+            clear_res = tc.post(f"/api/series-tracker/detections/clear-watched?rule_id={rule_id}")
+            assert clear_res.status_code == 200
+            assert clear_res.json()["cleared"] == 2
+
+            # Trigger another scan after adding E75 and test delete detection endpoint
+            msgs[-100777].append(_make_video_msg(3, "Heart Beat S03E75 1080p.mkv", size=620 * 1024 * 1024))
+            scan_res = tc.post("/api/series-tracker/scan", json={"rule_id": rule_id})
+            assert scan_res.status_code == 200
+            assert scan_res.json()["matched"] == 1
+            det_id = scan_res.json()["detections"][0]["id"]
+
+            del_det = tc.delete(f"/api/series-tracker/detections/{det_id}")
+            assert del_det.status_code == 200
+            assert tc.get("/api/series-tracker/state").json()["detections"] == []
+
+
+def test_dual_cursor_backfill_pack_dedup_sniffer_feed_and_playback_autoclear(tmp_path):
+    async def _run():
+        from app.services import playback_tracker as pt_mod
+        from app.services import series_tracker as st_mod
+        from app.services.sniffer_service import sniffer_service
+
+        tracker = SeriesTrackerService(db_path=tmp_path / "grill_me.db")
+        orig_feed = list(sniffer_service.recent_feed)
+        try:
+            rule = await tracker.upsert_rule(
+                title="Heart Beat",
+                last_season=3,
+                last_episode=72,
+                min_quality=720,
+                quality_wait_secs=0,
+                auto_save_me=False,
+                auto_download=False,
+            )
+            assert (rule["last_season"], rule["last_episode"]) == (3, 72)
+            assert (rule["fetched_season"], rule["fetched_episode"]) == (3, 72)
+
+            ch = SimpleNamespace(id=-100555, title="Series Hub", username="serieshub")
+            msgs = {
+                -100555: [
+                    _make_video_msg(10, "Heart Beat S03E76 1080p.mkv", size=600 * 1024 * 1024),
+                ]
+            }
+            client = _make_fake_client(
+                dialogs_data=[SimpleNamespace(entity=ch, name="Series Hub", id=-100555)],
+                messages_by_chat=msgs,
+            )
+
+            with patch("app.services.series_tracker.send_desktop_notification"), \
+                 patch.object(tracker, "_emit_state_update", new=AsyncMock()), \
+                 patch.object(sniffer_service, "_emit_feed_update", wraps=sniffer_service._emit_feed_update) as mock_feed:
+
+                # 1. E76 arrives first: fetched cursor advances to S03E76 while target stays S03E72
+                res1 = await tracker.scan_now(client=client)
+                assert res1["matched"] == 1
+                r1 = await tracker.get_rule(rule["id"])
+                assert (r1["last_season"], r1["last_episode"]) == (3, 72)
+                assert (r1["fetched_season"], r1["fetched_episode"]) == (3, 76)
+                assert mock_feed.call_count == 1
+                assert any(x["message_id"] == 10 and x["chat_id"] == "-100555" for x in sniffer_service.recent_feed)
+
+                # 2. Out-of-order E73 and E74 arrive later -> backfilled cleanly!
+                msgs[-100555].extend([
+                    _make_video_msg(11, "Heart Beat S03E73 1080p.mkv", size=580 * 1024 * 1024),
+                    _make_video_msg(12, "Heart Beat S03E74 1080p.mkv", size=590 * 1024 * 1024),
+                ])
+                res2 = await tracker.scan_now(client=client)
+                assert res2["matched"] == 2
+                assert [d["episode_label"] for d in res2["detections"]] == ["S03E73", "S03E74"]
+
+                # 3. Redundant lower/equal combined pack S03E73-74 (720p) is skipped
+                msgs[-100555].append(_make_video_msg(13, "Heart Beat S03E73-74 720p.mkv", size=700 * 1024 * 1024))
+                res3 = await tracker.scan_now(client=client)
+                assert res3["matched"] == 0
+
+                # 4. Raising target cutoff (72 -> 73) auto-clears S03E73 as watched
+                updated = await tracker.update_rule(rule["id"], patch={"last_episode": 73})
+                assert updated["last_episode"] == 73
+                active_labels = [d["episode_label"] for d in await tracker.list_detections() if d["status"] != "watched"]
+                assert active_labels == ["S03E76", "S03E74"] or set(active_labels) == {"S03E74", "S03E76"}
+
+                # 5. Playback reaching >= 98% via PlaybackTracker auto-clears E74 and advances target to E74
+                pb = pt_mod.playback_tracker
+                with patch.object(st_mod, "series_tracker", tracker):
+                    await pb.aupdate_progress(
+                        chat_id="-100555",
+                        message_id=12,
+                        filename="Heart Beat S03E74 1080p.mkv",
+                        last_position_seconds=990.0,
+                        duration_seconds=1000.0,
+                        file_size=590 * 1024 * 1024,
+                    )
+
+                active_after_pb = [d["episode_label"] for d in await tracker.list_detections() if d["status"] != "watched"]
+                assert active_after_pb == ["S03E76"]
+                r_final = await tracker.get_rule(rule["id"])
+                assert (r_final["last_season"], r_final["last_episode"]) == (3, 74)
+                assert (r_final["fetched_season"], r_final["fetched_episode"]) == (3, 76)
+        finally:
+            sniffer_service.recent_feed = orig_feed
+            await tracker.stop()
+
+    asyncio.run(_run())

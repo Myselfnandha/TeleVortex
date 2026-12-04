@@ -173,6 +173,31 @@ class PlaybackTracker:
             cursor.execute("CREATE INDEX IF NOT EXISTS idx_playback_user_watched ON playback_history(user_id, last_watched_at DESC)")
             conn.commit()
 
+    @staticmethod
+    def _notify_series_completed_sync(chat_id: str, message_id: int, user_id: str) -> None:
+        """Schedule auto-clear of matching Auto Watch Series episode when playback hits >= 98%."""
+        try:
+            import asyncio
+            from app.services.series_tracker import series_tracker
+
+            try:
+                loop = asyncio.get_running_loop()
+            except RuntimeError:
+                return
+            loop.create_task(series_tracker.mark_playback_completed(chat_id, int(message_id), user_id=user_id))
+        except Exception as exc:
+            logger.debug(f"Series completion sync hook skipped: {exc}")
+
+    @staticmethod
+    async def _notify_series_completed_async(chat_id: str, message_id: int, user_id: str) -> None:
+        """Auto-clear matching Auto Watch Series episode when playback hits >= 98%."""
+        try:
+            from app.services.series_tracker import series_tracker
+
+            await series_tracker.mark_playback_completed(chat_id, int(message_id), user_id=user_id)
+        except Exception as exc:
+            logger.debug(f"Series completion async hook skipped: {exc}")
+
     def update_progress(
         self,
         chat_id: str,
@@ -212,6 +237,7 @@ class PlaybackTracker:
 
         if not is_reset and progress_percent >= 98.0:
             self.remove_progress(chat_id, message_id, user_id=uid)
+            self._notify_series_completed_sync(chat_id, message_id, uid)
             return
 
         alias_ids = [f"{prefix}{cid}_{message_id}" for cid in _candidate_chat_ids(chat_id) if f"{prefix}{cid}_{message_id}" != record_id]
@@ -308,6 +334,7 @@ class PlaybackTracker:
         )
         if is_finished:
             self.remove_progress(chat_id, message_id, user_id=uid)
+            self._notify_series_completed_sync(chat_id, message_id, uid)
             return
 
         display_title, is_series, series_title, season_num, episode_num = _parse_media_metadata(filename)
@@ -498,6 +525,7 @@ class PlaybackTracker:
 
         if not is_reset and progress_percent >= 98.0:
             await self.aremove_progress(chat_id, message_id, user_id=uid)
+            await self._notify_series_completed_async(chat_id, message_id, uid)
             return
 
         alias_ids = [f"{prefix}{cid}_{message_id}" for cid in _candidate_chat_ids(chat_id) if f"{prefix}{cid}_{message_id}" != record_id]
@@ -589,6 +617,7 @@ class PlaybackTracker:
         )
         if is_finished:
             await self.aremove_progress(chat_id, message_id, user_id=uid)
+            await self._notify_series_completed_async(chat_id, message_id, uid)
             return
 
         display_title, is_series, series_title, season_num, episode_num = _parse_media_metadata(filename)

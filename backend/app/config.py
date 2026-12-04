@@ -279,6 +279,33 @@ def _purge_keys_from_env_files(keys_to_purge: set[str]) -> None:
                 logger.warning(f"Failed purging env keys in {target}: {e}")
 
 
+def open_resilient_sqlite_session(session_path: Union[Path, str]):
+    """Open a Telethon SQLiteSession configured with WAL mode and busy_timeout to prevent lock errors."""
+    import sqlite3
+    from telethon.sessions import SQLiteSession
+
+    raw = str(session_path)
+    base = raw[:-8] if raw.endswith(".session") else raw
+
+    class _ResilientSQLiteSession(SQLiteSession):
+        def _cursor(self):
+            if self._conn is None:
+                self._conn = sqlite3.connect(
+                    self.filename,
+                    timeout=30.0,
+                    check_same_thread=False,
+                )
+                try:
+                    self._conn.execute("PRAGMA journal_mode=WAL")
+                    self._conn.execute("PRAGMA synchronous=NORMAL")
+                    self._conn.execute("PRAGMA busy_timeout=30000")
+                except Exception:
+                    pass
+            return self._conn.cursor()
+
+    return _ResilientSQLiteSession(base)
+
+
 def _sqlite_session_has_auth_key(session_path: Path) -> bool:
     """Returns True if an existing SQLite .session file contains a stored auth_key."""
     target = session_path.with_suffix(".session") if not str(session_path).endswith(".session") else session_path
@@ -286,9 +313,7 @@ def _sqlite_session_has_auth_key(session_path: Path) -> bool:
         return False
     sess = None
     try:
-        from telethon.sessions import SQLiteSession
-        base = target.with_suffix("")
-        sess = SQLiteSession(str(base))
+        sess = open_resilient_sqlite_session(target)
         return bool(getattr(sess, "auth_key", None))
     except Exception:
         return False

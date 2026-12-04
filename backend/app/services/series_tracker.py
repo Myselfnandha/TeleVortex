@@ -41,7 +41,15 @@ logger = logging.getLogger("series_tracker")
 
 DEFAULT_SCAN_INTERVAL_SECS = int(os.getenv("SERIES_TRACKER_SCAN_INTERVAL", "300"))
 MAX_SCAN_CHATS_PER_SWEEP = int(os.getenv("SERIES_TRACKER_MAX_CHATS", "35"))
-MAX_SCAN_MSGS_PER_CHAT = int(os.getenv("SERIES_TRACKER_MSGS_PER_CHAT", "25"))
+MAX_SCAN_ARCHIVED_CHATS = int(os.getenv("SERIES_TRACKER_MAX_ARCHIVED_CHATS", "15"))
+MAX_SCAN_MSGS_PER_CHAT = int(os.getenv("SERIES_TRACKER_MSGS_PER_CHAT", "50"))
+GLOBAL_SEARCH_LIMIT_PER_QUERY = int(os.getenv("SERIES_TRACKER_GLOBAL_SEARCH_LIMIT", "30"))
+INITIAL_SCAN_DELAY_SECS = int(os.getenv("SERIES_TRACKER_INITIAL_SCAN_DELAY", "10"))
+
+_PROMO_RE = re.compile(
+    r"\b(?:trailer|teaser|promo|sneak\s*peek|glimpse|first\s*look|official\s*announcement|sample)\b",
+    re.IGNORECASE,
+)
 
 # Leading Telegram channel / uploader prefixes stripped before show comparison
 _CHANNEL_PREFIX_RE = re.compile(
@@ -56,6 +64,9 @@ _CHANNEL_PREFIX_RE = re.compile(
     r"|trendy[\s._-]*movies(?:[\s._-]*hub)?|trending[\s._-]*tamizhaa?s?"
     r"|movies?[\s._-]*tamizhaa?|(?:team[\s._-]+)?tamil[\s._-]*linkz+|team[\s._-]*hdt"
     r"|csz[\s._-]*movies|mspx[\s._-]*movies|aha[\s._-]*linkz?|linkz+z?"
+    r"|cine[\s._-]*tamil(?:[\s._-]*official)?|series[\s._-]*bayx?|pic[\s._-]*tube[\s._-]*bot"
+    r"|star[\s._-]*flix(?:[\s._-]*tamil)?|i?papkorn|skx[\s._-]*movies?(?:zs)?(?:[\s._-]*bot)?"
+    r"|jio[\s._-]*hotstar(?:[\s._-]*specials)?|hotstar(?:[\s._-]*specials)?"
     r"|flimshdofficial|cinemas[\s._-]*trend|prakytv|moviee?[\s._-]*man(?:[\s._-]*hd)?"
     r"|hotp(?:[\s._-]*files?)?|tamizhan|1?tamilmv|tamilblasters|tamilhq|secl4u)"
     r")[\s._:|/-]*",
@@ -64,20 +75,23 @@ _CHANNEL_PREFIX_RE = re.compile(
 
 # Multi-pattern season & episode extractor (ordered most-specific first)
 _EPISODE_PATTERNS: Tuple[Tuple[re.Pattern, str], ...] = (
-    # S02E77-80 / S02 EP 77 80 / S02 E05 / S02EP05
+    # S02E77-80 / S02 EP (77-80) / S02 EP 77 80 / S02 E05 / S01 EP15Tamil
     (
         re.compile(
             r"^(.*?)\bS(\d{1,2})\s*(?:[\.\-_]*\s*(?:COMBINED|COMPLETE|PACK))?\s*[\.\-_\s]*"
-            r"E(?:P|PISODE)?\s*(\d{1,4})(?:\s*(?:-|to|\s)\s*E?(?:P)?\s*(\d{1,4}))?\b(.*)$",
+            r"E(?:P|PISODE)?\s*[\(\[]?\s*(\d{1,4})"
+            r"(?:\s*(?P<sep>-|to|&|,|\s)\s*(?:E(?:P|PISODE)?\s*)?(\d{1,4}))?"
+            r"\s*[\)\]]?(?=$|[^0-9])(.*)$",
             re.IGNORECASE,
         ),
         "season_ep",
     ),
-    # Season 2 Episode 77-80 / Season 02 Ep 05
+    # Season 2 Episode 77-80 / Season 02 Ep (05-08)
     (
         re.compile(
-            r"^(.*?)\bSeason\s*(\d{1,2})\s*[\.\-_\s]*(?:Episode|Ep)\s*(\d{1,4})"
-            r"(?:\s*(?:-|to|\s)\s*(?:Ep)?\s*(\d{1,4}))?\b(.*)$",
+            r"^(.*?)\bSeason\s*(\d{1,2})\s*[\.\-_\s]*(?:Episode|Ep)\s*[\(\[]?\s*(\d{1,4})"
+            r"(?:\s*(?P<sep>-|to|&|,|\s)\s*(?:Ep\s*)?(\d{1,4}))?"
+            r"\s*[\)\]]?(?=$|[^0-9])(.*)$",
             re.IGNORECASE,
         ),
         "season_ep",
@@ -85,15 +99,17 @@ _EPISODE_PATTERNS: Tuple[Tuple[re.Pattern, str], ...] = (
     # 02x05 or 02x05-06
     (
         re.compile(
-            r"^(.*?)\b(\d{1,2})x(\d{1,4})(?:\s*-\s*(\d{1,4}))?\b(.*)$",
+            r"^(.*?)\b(\d{1,2})x(\d{1,4})(?:\s*(?P<sep>-)\s*(\d{1,4}))?(?=$|[^0-9])(.*)$",
             re.IGNORECASE,
         ),
         "season_ep",
     ),
-    # Standalone EP 78 / Episode 78 / EP 77 80 (explicit Sxx omitted)
+    # Standalone EP 78 / Episode 78 / EP (73-76) / EP15Tamil (explicit Sxx omitted)
     (
         re.compile(
-            r"^(.*?)\b(?:Episode|EP)\s*[-._]?\s*(\d{1,4})(?:\s*(?:-|to|\s)\s*(?:EP)?\s*(\d{1,4}))?\b(.*)$",
+            r"^(.*?)\b(?:Episode|EP)\s*[-._]?\s*[\(\[]?\s*(\d{1,4})"
+            r"(?:\s*(?P<sep>-|to|&|,|\s)\s*(?:EP\s*)?(\d{1,4}))?"
+            r"\s*[\)\]]?(?=$|[^0-9])(.*)$",
             re.IGNORECASE,
         ),
         "ep_only",
@@ -101,19 +117,28 @@ _EPISODE_PATTERNS: Tuple[Tuple[re.Pattern, str], ...] = (
     # E05 standalone with delimiters (e.g. Heart Beat - E05 - 1080p)
     (
         re.compile(
-            r"^(.*?)[\s\.\-_]+E(\d{2,4})(?:\s*-\s*E?(\d{2,4}))?\b(.*)$",
+            r"^(.*?)[\s\.\-_]+E(\d{2,4})(?:\s*(?P<sep>-)\s*E?(\d{2,4}))?(?=$|[^0-9])(.*)$",
             re.IGNORECASE,
         ),
         "ep_only",
     ),
+    # Complete Season pack: Show S02 Complete / Season 02 Combined
+    (
+        re.compile(
+            r"^(.*?)\b(?:S(\d{1,2})|Season\s*(\d{1,2}))\s*[\.\-_\s]+"
+            r"(?:Complete|Combined|Full\s*Season|Season\s*Pack)\b(.*)$",
+            re.IGNORECASE,
+        ),
+        "season_pack",
+    ),
 )
 
 _TRAILING_SHOW_NOISE_RE = re.compile(
-    r"\b(19\d\d|20\d\d|2160p|4320p|1440p|1080p|720p|480p|360p|240p|4k|8k|2k|uhd|fhd|hd|"
+    r"\b(19\d\d|20\d\d|2160p|4320p|1440p|1080p|720p|480p|360p|240p|4k|8k|2k|ds4k|uhd|fhd|hd|"
     r"s\d{1,2}\s*(?:e(?:p|pisode)?\s*\d+|combined|complete|pack)|s\d{1,2}$|season\s*\d+|(?:ep|episode)\s*\d+|\d{1,2}x\d+|"
     r"remux|bluray|blu-ray|bdrip|web-?dl|webrip|hdrip|hdtv|dvdrip|predvd|camrip|hdcam|"
-    r"x264|x265|hevc|h\.?26[45]|av1|avc|10bit|8bit|hdr\d*|dv|"
-    r"aac|ac3|eac3|ddp?\d*|dts|atmos|true|hq|combined|complete|pack|unrated|uncut|"
+    r"x264|x265|hevc|h\.?26[45]|av1|avc|10bit|8bit|hdr\d*|dv|hq|true|"
+    r"aac|ac3|eac3|ddp?\d*|dts|atmos|combined|complete|pack|unrated|uncut|"
     r"multi|dual|audio|audios|tamil|telugu|hindi|malayalam|kannada|english|dubbed|esub|esubs|subs?)\b.*",
     re.IGNORECASE,
 )
@@ -179,6 +204,8 @@ def compute_quality_rank(
     file_size: int = 0,
     video_width: int = 0,
     video_height: int = 0,
+    caption: str = "",
+    duration: int = 0,
 ) -> Tuple[int, str, int]:
     """
     Compute deterministic quality rank `(resolution, quality_label, composite_score)`.
@@ -188,20 +215,35 @@ def compute_quality_rank(
     (AV1 > HEVC/x265 > x264/AVC), and bounded file size in MB.
     """
     lower = (filename or "").lower()
+    cap_lower = (caption or "").lower()
+    combined = f"{lower} {cap_lower}".strip()
 
-    resolution = 0
-    for res_val, pat in (
+    res_patterns = (
         (4320, r"\b(4320p|8k)\b"),
-        (2160, r"\b(2160p|4k|uhd)\b"),
+        (2160, r"\b(2160p|4k|ds4k|uhd)\b"),
         (1440, r"\b(1440p|2k)\b"),
         (1080, r"\b(1080p|1080i|fhd)\b"),
         (720, r"\b(720p)\b"),
         (480, r"\b(480p)\b"),
         (360, r"\b(360p|240p)\b"),
-    ):
+    )
+
+    resolution = 0
+    for res_val, pat in res_patterns:
         if re.search(pat, lower):
             resolution = res_val
             break
+
+    # Handle Telegram-truncated filename resolution suffixes (e.g. "TRUE WEB-DL - 10.mkv", "TRUE 72.mkv")
+    if resolution == 0 and lower:
+        stem_lower = re.sub(r"\.[a-z0-9]{2,5}(?:\.\d+)?$", "", lower).strip()
+        trunc_m = re.search(
+            r"(?:web-?dl|webrip|hdrip|bluray|true|hevc|x26[45]|-)\s*(21|10|72|48|36)$",
+            stem_lower,
+        )
+        if trunc_m:
+            trunc_map = {"21": 2160, "10": 1080, "72": 720, "48": 480, "36": 360}
+            resolution = trunc_map.get(trunc_m.group(1), 0)
 
     # Fall back to Telegram video stream metadata dimensions when filename omits resolution
     if resolution == 0 and (video_height > 0 or video_width > 0):
@@ -219,6 +261,24 @@ def compute_quality_rank(
         elif video_height > 0:
             resolution = 360
 
+    # Check caption only if it names a single unambiguous resolution
+    if resolution == 0 and cap_lower:
+        cap_hits = [res_val for res_val, pat in res_patterns if re.search(pat, cap_lower)]
+        if len(cap_hits) == 1:
+            resolution = cap_hits[0]
+
+    # Fall back to bitrate inference when duration + file_size are available
+    if resolution == 0 and duration > 0 and file_size > 0:
+        bps = (int(file_size) * 8) / max(int(duration), 1)
+        if bps >= 2_200_000:
+            resolution = 1080
+        elif bps >= 1_000_000:
+            resolution = 720
+        elif bps >= 400_000:
+            resolution = 480
+        else:
+            resolution = 360
+
     source_tier = 20
     source_tag = ""
     for tier, tag, pat in (
@@ -230,20 +290,20 @@ def compute_quality_rank(
         (30, "DVDRip", r"\b(dvdrip)\b"),
         (0, "CAM", r"\b(predvd|hdcam|camrip|hdts|telesync)\b"),
     ):
-        if re.search(pat, lower):
+        if re.search(pat, combined):
             source_tier = tier
             source_tag = tag
             break
 
     codec_tier = 1
     codec_tag = ""
-    if re.search(r"\bav1\b", lower):
+    if re.search(r"\bav1\b", combined):
         codec_tier = 4
         codec_tag = "AV1"
-    elif re.search(r"\b(hevc|x265|h\.?265|10bit)\b", lower):
+    elif re.search(r"\b(hevc|x265|h\.?265|10bit)\b", combined):
         codec_tier = 3
         codec_tag = "HEVC"
-    elif re.search(r"\b(x264|h\.?264|avc)\b", lower):
+    elif re.search(r"\b(x264|h\.?264|avc)\b", combined):
         codec_tier = 2
         codec_tag = "x264"
 
@@ -262,8 +322,10 @@ def compute_quality_rank(
         parts.append("2160p 4K")
     elif resolution > 0:
         parts.append(f"{resolution}p")
-    else:
+    elif source_tag == "CAM" or size_mb < 150:
         parts.append("SD")
+    else:
+        parts.append("Auto")
     if source_tag:
         parts.append(source_tag)
     if codec_tag:
@@ -272,64 +334,135 @@ def compute_quality_rank(
     return resolution, " ".join(parts), composite_score
 
 
-def parse_episode_release(
-    filename: str,
-    file_size: int = 0,
-    video_width: int = 0,
-    video_height: int = 0,
-) -> ParsedRelease:
-    """Parse show title, season/episode range, and quality rank from a Telegram video filename."""
-    clean_fname = auto_rename(filename or "")
-    stem = re.sub(r"\.[a-zA-Z0-9]{2,5}(?:\.\d+)?$", "", filename or "")
-    # Separate glued forms like "2025S02" or "S02EP77"
+_TRUNCATED_RES_ENDINGS = {10, 21, 36, 48, 72, 108, 216, 360, 480, 720, 1080, 1440, 2160}
+
+
+def _extract_episode_from_text(text: str) -> Tuple[bool, int, int, int, bool, str]:
+    """Attempt to extract `(is_series, season, ep_start, ep_end, season_explicit, raw_show)` from one text line."""
+    stem = re.sub(r"\.[a-zA-Z0-9]{2,5}(?:\.\d+)?$", "", text or "")
     spaced = re.sub(r"(?i)\b(v\d{1,2})(s\d{1,2})\b", r"\1 \2", stem)
     spaced = re.sub(r"(?i)\b(s\d{1,2})(e(?:p)?\d{1,4})\b", r"\1 \2", spaced)
     spaced = re.sub(r"([a-zA-Z])((?:19|20)\d{2})\b", r"\1 \2", spaced)
     spaced = re.sub(r"((?:19|20)\d{2})([a-zA-Z]{2,})", r"\1 \2", spaced)
 
-    season = 0
-    ep_start = 0
-    ep_end = 0
-    season_explicit = False
-    is_series = False
-    raw_show = spaced
-
     for pat, kind in _EPISODE_PATTERNS:
         m = pat.match(spaced)
         if not m:
             continue
-        is_series = True
+
+        if kind == "season_pack":
+            prefix = (m.group(1) or "").strip()
+            season = int(m.group(2) or m.group(3) or 1)
+            trailing = (m.group(4) or "").strip()
+            raw_show = prefix if clean_show_title(prefix) else trailing or prefix
+            return True, season, 0, 0, True, raw_show
+
         prefix = (m.group(1) or "").strip()
         if kind == "season_ep":
             season = int(m.group(2) or 1)
             ep_start = int(m.group(3) or 1)
-            raw_end = m.group(4)
-            trailing = (m.group(5) or "").strip()
+            sep = (m.group("sep") or "").strip() if "sep" in m.groupdict() else ""
+            raw_end = m.group(5)
+            trailing = (m.group(6) or "").strip()
             season_explicit = True
         else:
             season = 1
             ep_start = int(m.group(2) or 1)
-            raw_end = m.group(3)
-            trailing = (m.group(4) or "").strip()
+            sep = (m.group("sep") or "").strip() if "sep" in m.groupdict() else ""
+            raw_end = m.group(4)
+            trailing = (m.group(5) or "").strip()
             season_explicit = False
 
-        # Reject years (2025) or file sizes ("700 MB") mistakenly captured as ep_end
+        # Reject false matches like "EP 1080p" where digits belong to resolution/units
+        trailing_head = trailing.lstrip().lower()
+        if not raw_end and re.match(r"^(?:p|i|k|fps|hz|kbps|mb|gb|kb|bit)\b", trailing_head):
+            continue
+
         ep_end = ep_start
         if raw_end:
             cand_end = int(raw_end)
-            trailing_head = trailing.lstrip().lower()
-            is_unit = bool(re.match(r"^(?:mb|gb|kb|kbps|fps|hz|bit|x26[45])\b", trailing_head))
+            is_unit = bool(re.match(r"^(?:p|i|k|mb|gb|kb|kbps|fps|hz|bit|x26[45])\b", trailing_head))
             is_year = 1900 <= cand_end <= 2099
-            if not is_unit and not is_year and ep_start < cand_end <= ep_start + 30:
+            is_space_only = sep == ""
+            is_trunc_res_eof = is_space_only and not trailing_head and cand_end in _TRUNCATED_RES_ENDINGS
+            max_span = 12 if is_space_only else 30
+            if not is_unit and not is_year and not is_trunc_res_eof and ep_start < cand_end <= ep_start + max_span:
                 ep_end = cand_end
+
         raw_show = prefix if clean_show_title(prefix) else trailing or prefix
-        break
+        return True, season, ep_start, ep_end, season_explicit, raw_show
+
+    return False, 0, 0, 0, False, spaced
+
+
+def parse_episode_release(
+    filename: str,
+    file_size: int = 0,
+    video_width: int = 0,
+    video_height: int = 0,
+    caption: str = "",
+    duration: int = 0,
+) -> ParsedRelease:
+    """Parse show title, season/episode range, and quality rank from filename and optional caption."""
+    clean_fname = auto_rename(filename or "")
+
+    # Skip trailers, teasers, promos, and samples
+    if _PROMO_RE.search(filename or "") or (
+        not filename and caption and _PROMO_RE.search(caption)
+    ):
+        resolution, q_label, q_score = compute_quality_rank(
+            filename or clean_fname,
+            file_size=file_size,
+            video_width=video_width,
+            video_height=video_height,
+            caption=caption,
+            duration=duration,
+        )
+        return ParsedRelease(
+            raw_filename=filename or "",
+            clean_filename=clean_fname,
+            show_title=clean_show_title(filename or ""),
+            normalized_title="",
+            title_tokens=[],
+            season=0,
+            episode_start=0,
+            episode_end=0,
+            season_explicit=False,
+            episode_label="",
+            is_series=False,
+            resolution=resolution,
+            quality_label=q_label,
+            quality_score=q_score,
+            file_size=int(file_size or 0),
+        )
+
+    is_series, season, ep_start, ep_end, season_explicit, raw_show = _extract_episode_from_text(filename or "")
+
+    # Fall back to message caption when filename is generic (e.g. media_123.mp4 / video_228.mp4)
+    if (not is_series or not clean_show_title(raw_show)) and caption:
+        for line in (caption or "").splitlines():
+            line_clean = re.sub(r"^\s*\d+[.)]\s*", "", line.strip())
+            if not line_clean or _PROMO_RE.search(line_clean):
+                continue
+            c_series, c_season, c_ep_start, c_ep_end, c_season_exp, c_raw_show = _extract_episode_from_text(line_clean)
+            if c_series and clean_show_title(c_raw_show):
+                is_series, season, ep_start, ep_end, season_explicit, raw_show = (
+                    c_series,
+                    c_season,
+                    c_ep_start,
+                    c_ep_end,
+                    c_season_exp,
+                    c_raw_show,
+                )
+                break
 
     show_title = clean_show_title(raw_show)
     tokens = normalize_show_tokens(raw_show)
     norm_key = "".join(tokens)
 
-    if ep_end > ep_start:
+    if is_series and ep_start == 0 and ep_end == 0:
+        ep_label = f"S{season:02d} Complete"
+    elif ep_end > ep_start:
         ep_label = f"S{season:02d}E{ep_start:02d}-{ep_end:02d}"
     elif is_series:
         ep_label = f"S{season:02d}E{ep_start:02d}"
@@ -341,6 +474,8 @@ def parse_episode_release(
         file_size=file_size,
         video_width=video_width,
         video_height=video_height,
+        caption=caption,
+        duration=duration,
     )
 
     return ParsedRelease(
@@ -377,12 +512,17 @@ def _match_show_tokens(candidate: ParsedRelease, rule_title: str, aliases: List[
         if candidate.normalized_title == target_key:
             return True
 
-        # For multi-word shows (e.g. "Heart Beat"), allow up to 2 leading channel tags
-        # that weren't in the static spam list (e.g. "CustomTeam Heart Beat S03E01")
+        # For multi-word shows (e.g. "Heart Beat", "Celebrity Master Chef"), allow up to 4
+        # leading channel/uploader tags (e.g. "Cine Tamil Official Celebrity Master Chef")
         if len(target_tokens) >= 2 and len(candidate.title_tokens) > len(target_tokens):
             extra_prefix = len(candidate.title_tokens) - len(target_tokens)
-            if extra_prefix <= 2 and candidate.title_tokens[-len(target_tokens):] == target_tokens:
+            if extra_prefix <= 4 and candidate.title_tokens[-len(target_tokens):] == target_tokens:
                 return True
+        # Also allow glued forms after leading channel tags (e.g. "CustomTeam HeartBeat")
+        if len(target_key) >= 6 and len(candidate.title_tokens) > 1:
+            for idx in range(1, min(5, len(candidate.title_tokens))):
+                if "".join(candidate.title_tokens[idx:]) == target_key:
+                    return True
 
     return False
 
@@ -403,26 +543,28 @@ def _selection_sort_key(
     return (1, quality_score)
 
 
-def _is_video_message(message: Any) -> Tuple[bool, str, int, int, int]:
-    """Extract `(is_video, filename, file_size, width, height)` cleanly from a Telethon message."""
+def _extract_video_metadata(message: Any) -> Tuple[bool, str, int, int, int, int, str]:
+    """Extract `(is_video, filename, file_size, width, height, duration, caption)` from a Telethon message."""
     if not message or not getattr(message, "media", None):
-        return False, "", 0, 0, 0
+        return False, "", 0, 0, 0, 0, ""
 
     file_obj = getattr(message, "file", None)
     if not file_obj:
-        return False, "", 0, 0, 0
+        return False, "", 0, 0, 0, 0, ""
 
     fname = getattr(file_obj, "name", None) or ""
     mime = (getattr(file_obj, "mime_type", None) or "").lower()
     size = int(getattr(file_obj, "size", None) or 0)
     width = 0
     height = 0
+    duration = 0
 
     doc = getattr(message, "document", None) or getattr(getattr(message, "media", None), "document", None)
     for attr in getattr(doc, "attributes", None) or []:
         if isinstance(attr, DocumentAttributeVideo):
             width = int(getattr(attr, "w", 0) or 0)
             height = int(getattr(attr, "h", 0) or 0)
+            duration = int(getattr(attr, "duration", 0) or 0)
         elif isinstance(attr, DocumentAttributeFilename) and not fname:
             fname = getattr(attr, "file_name", "") or ""
 
@@ -430,8 +572,15 @@ def _is_video_message(message: Any) -> Tuple[bool, str, int, int, int]:
         ext = ".mp4" if mime.startswith("video/") else ""
         fname = f"media_{getattr(message, 'id', 0)}{ext}"
 
+    caption = (getattr(message, "raw_text", None) or getattr(message, "message", None) or "").strip()
     ext = os.path.splitext(fname.lower())[1]
     is_vid = ext in VIDEO_EXTENSIONS or mime.startswith("video/") or bool(height > 0 and ext in ("", ".bin"))
+    return is_vid, fname, size, width, height, duration, caption
+
+
+def _is_video_message(message: Any) -> Tuple[bool, str, int, int, int]:
+    """Backward-compatible wrapper returning `(is_video, filename, file_size, width, height)`."""
+    is_vid, fname, size, width, height, _, _ = _extract_video_metadata(message)
     return is_vid, fname, size, width, height
 
 
@@ -466,9 +615,16 @@ class SeriesTrackerService:
         self._pending_timers: Dict[Tuple[str, str, int, int, int], asyncio.TimerHandle] = {}
         self._scanner_task: Optional[asyncio.Task] = None
         self._scan_lock = asyncio.Lock()
+        self._flood_wait_until_by_user: Dict[str, float] = {}
         self.scan_interval_secs: int = max(60, DEFAULT_SCAN_INTERVAL_SECS)
         self.last_sweep_at: float = 0.0
         self.is_scanning: bool = False
+        self.last_scan_stats: Dict[str, Any] = {
+            "scanned_chats": 0,
+            "global_hits": 0,
+            "matched": 0,
+            "last_error": None,
+        }
 
     def _init_schema_sync(self) -> None:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
@@ -485,6 +641,8 @@ class SeriesTrackerService:
                     aliases_json TEXT NOT NULL DEFAULT '[]',
                     last_season INTEGER NOT NULL DEFAULT 0,
                     last_episode INTEGER NOT NULL DEFAULT 0,
+                    fetched_season INTEGER NOT NULL DEFAULT 0,
+                    fetched_episode INTEGER NOT NULL DEFAULT 0,
                     min_quality INTEGER NOT NULL DEFAULT 0,
                     preferred_quality INTEGER NOT NULL DEFAULT 0,
                     quality_wait_secs INTEGER NOT NULL DEFAULT 25,
@@ -497,6 +655,22 @@ class SeriesTrackerService:
                     created_at REAL NOT NULL,
                     updated_at REAL NOT NULL
                 );
+                """
+            )
+            for col_name, col_def in (
+                ("fetched_season", "INTEGER NOT NULL DEFAULT 0"),
+                ("fetched_episode", "INTEGER NOT NULL DEFAULT 0"),
+            ):
+                try:
+                    conn.execute(f"ALTER TABLE tracked_series ADD COLUMN {col_name} {col_def};")
+                except sqlite3.OperationalError:
+                    pass
+            conn.execute(
+                """
+                UPDATE tracked_series
+                SET fetched_season = last_season, fetched_episode = last_episode
+                WHERE (fetched_season = 0 AND fetched_episode = 0)
+                  AND (last_season > 0 OR last_episode > 0);
                 """
             )
             conn.execute(
@@ -546,14 +720,22 @@ class SeriesTrackerService:
             conn.commit()
 
     def _row_to_rule(self, row: sqlite3.Row) -> Dict[str, Any]:
+        last_s = int(row["last_season"] or 0)
+        last_e = int(row["last_episode"] or 0)
+        fetched_s = int(row["fetched_season"] or 0) if "fetched_season" in row.keys() else last_s
+        fetched_e = int(row["fetched_episode"] or 0) if "fetched_episode" in row.keys() else last_e
+        if (last_s, last_e) > (fetched_s, fetched_e):
+            fetched_s, fetched_e = last_s, last_e
         return {
             "id": row["id"],
             "user_id": row["user_id"],
             "title": row["title"],
             "normalized_title": row["normalized_title"],
             "aliases": json.loads(row["aliases_json"] or "[]"),
-            "last_season": int(row["last_season"] or 0),
-            "last_episode": int(row["last_episode"] or 0),
+            "last_season": last_s,
+            "last_episode": last_e,
+            "fetched_season": fetched_s,
+            "fetched_episode": fetched_e,
             "min_quality": int(row["min_quality"] or 0),
             "preferred_quality": int(row["preferred_quality"] or 0),
             "quality_wait_secs": int(row["quality_wait_secs"] if row["quality_wait_secs"] is not None else 25),
@@ -670,6 +852,50 @@ class SeriesTrackerService:
             rows = await cur.fetchall()
             return [self._row_to_detection(r) for r in rows]
 
+    async def _reconcile_rule_cutoff(
+        self,
+        db: aiosqlite.Connection,
+        rule_id: str,
+        user_id: str,
+        last_season: int,
+        last_episode: int,
+        now: float,
+    ) -> None:
+        """Clear active detections <= target cutoff as already watched and sync fetched cursor."""
+        await db.execute(
+            """
+            UPDATE tracked_episode_releases
+            SET status = 'watched', updated_at = ?
+            WHERE rule_id = ? AND user_id = ? AND status != 'watched'
+              AND (
+                  season < ?
+                  OR (season = ? AND episode_end <= ?)
+              );
+            """,
+            (now, rule_id, user_id, last_season, last_season, last_episode),
+        )
+        cur = await db.execute(
+            """
+            SELECT MAX(season * 100000 + episode_end) AS max_pos
+            FROM tracked_episode_releases
+            WHERE rule_id = ? AND user_id = ? AND status != 'watched';
+            """,
+            (rule_id, user_id),
+        )
+        row = await cur.fetchone()
+        max_active = int(row["max_pos"]) if (row and row["max_pos"] is not None) else 0
+        target_packed = last_season * 100000 + last_episode
+        best_packed = max(target_packed, max_active)
+        f_season, f_ep = divmod(best_packed, 100000)
+        await db.execute(
+            """
+            UPDATE tracked_series
+            SET fetched_season = ?, fetched_episode = ?, updated_at = ?
+            WHERE id = ? AND user_id = ?;
+            """,
+            (f_season, f_ep, now, rule_id, user_id),
+        )
+
     async def upsert_rule(
         self,
         title: str,
@@ -694,6 +920,8 @@ class SeriesTrackerService:
         now = time.time()
         clean_aliases = [a.strip() for a in (aliases or []) if a and a.strip()]
         clean_channels = [str(c).strip() for c in (source_channels or []) if str(c).strip()]
+        target_s = max(0, int(last_season))
+        target_e = max(0, int(last_episode))
 
         async with aiosqlite.connect(str(self.db_path), timeout=10.0) as db:
             db.row_factory = sqlite3.Row
@@ -716,8 +944,8 @@ class SeriesTrackerService:
                     (
                         cleaned_title,
                         json.dumps(clean_aliases),
-                        max(0, int(last_season)),
-                        max(0, int(last_episode)),
+                        target_s,
+                        target_e,
                         max(0, int(min_quality)),
                         max(0, int(preferred_quality)),
                         max(0, min(300, int(quality_wait_secs))),
@@ -731,17 +959,18 @@ class SeriesTrackerService:
                         user_id,
                     ),
                 )
+                await self._reconcile_rule_cutoff(db, rule_id, user_id, target_s, target_e, now)
             else:
                 rule_id = f"ser_{uuid.uuid4().hex[:12]}"
                 await db.execute(
                     """
                     INSERT INTO tracked_series (
                         id, user_id, title, normalized_title, aliases_json,
-                        last_season, last_episode, min_quality, preferred_quality,
-                        quality_wait_secs, source_channels_json, auto_notify,
-                        auto_download, auto_save_me, enabled, last_scanned_at,
-                        created_at, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?);
+                        last_season, last_episode, fetched_season, fetched_episode,
+                        min_quality, preferred_quality, quality_wait_secs,
+                        source_channels_json, auto_notify, auto_download,
+                        auto_save_me, enabled, last_scanned_at, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?);
                     """,
                     (
                         rule_id,
@@ -749,8 +978,10 @@ class SeriesTrackerService:
                         cleaned_title,
                         norm_key,
                         json.dumps(clean_aliases),
-                        max(0, int(last_season)),
-                        max(0, int(last_episode)),
+                        target_s,
+                        target_e,
+                        target_s,
+                        target_e,
                         max(0, int(min_quality)),
                         max(0, int(preferred_quality)),
                         max(0, min(300, int(quality_wait_secs))),
@@ -792,8 +1023,9 @@ class SeriesTrackerService:
             "enabled": lambda v: int(bool(v)),
         }
 
+        now = time.time()
         sets: List[str] = ["updated_at = ?"]
-        params: List[Any] = [time.time()]
+        params: List[Any] = [now]
 
         if "title" in patch and patch["title"]:
             c_title = clean_show_title(str(patch["title"])) or str(patch["title"]).strip()
@@ -813,10 +1045,13 @@ class SeriesTrackerService:
             sets.append("source_channels_json = ?")
             params.append(json.dumps(clean_chs))
 
+        cutoff_changed = False
         for col, coerce in allowed_scalars.items():
             if col in patch and patch[col] is not None:
                 sets.append(f"{col} = ?")
                 params.append(coerce(patch[col]))
+                if col in ("last_season", "last_episode"):
+                    cutoff_changed = True
 
         params.extend([rule_id, user_id])
         async with aiosqlite.connect(str(self.db_path), timeout=10.0) as db:
@@ -825,14 +1060,29 @@ class SeriesTrackerService:
                 f"UPDATE tracked_series SET {', '.join(sets)} WHERE id = ? AND user_id = ?;",
                 tuple(params),
             )
-            await db.commit()
             cur = await db.execute(
                 "SELECT * FROM tracked_series WHERE id = ? AND user_id = ? LIMIT 1;",
                 (rule_id, user_id),
             )
             row = await cur.fetchone()
             if not row:
+                await db.commit()
                 return None
+            if cutoff_changed:
+                await self._reconcile_rule_cutoff(
+                    db,
+                    rule_id,
+                    user_id,
+                    int(row["last_season"] or 0),
+                    int(row["last_episode"] or 0),
+                    now,
+                )
+                cur = await db.execute(
+                    "SELECT * FROM tracked_series WHERE id = ? AND user_id = ? LIMIT 1;",
+                    (rule_id, user_id),
+                )
+                row = await cur.fetchone()
+            await db.commit()
             rule = self._row_to_rule(row)
 
         await self._emit_state_update("series_tracker:rules_updated", {"rule": rule}, user_id)
@@ -871,7 +1121,7 @@ class SeriesTrackerService:
         detection_id: str,
         user_id: str = "default",
     ) -> Optional[Dict[str, Any]]:
-        """Mark release watched and advance rule's baseline `(last_season, last_episode)`."""
+        """Mark release watched, clear covered pack/episodes, and advance rule's baseline cutoff."""
         now = time.time()
         async with aiosqlite.connect(str(self.db_path), timeout=10.0) as db:
             db.row_factory = sqlite3.Row
@@ -883,24 +1133,89 @@ class SeriesTrackerService:
             if not det_row:
                 return None
 
+            det_season = int(det_row["season"])
+            det_start = int(det_row["episode_start"])
+            det_end = int(det_row["episode_end"])
+            rule_id = det_row["rule_id"]
+
             await db.execute(
                 "UPDATE tracked_episode_releases SET status = 'watched', updated_at = ? WHERE id = ?;",
                 (now, detection_id),
             )
 
+            # If a combined pack is watched, mark covered individual episodes as watched too
+            if det_end > det_start > 0:
+                await db.execute(
+                    """
+                    UPDATE tracked_episode_releases
+                    SET status = 'watched', updated_at = ?
+                    WHERE rule_id = ? AND user_id = ? AND season = ? AND status != 'watched'
+                      AND episode_start >= ? AND episode_end <= ?;
+                    """,
+                    (now, rule_id, user_id, det_season, det_start, det_end),
+                )
+
             rule_cur = await db.execute(
-                "SELECT last_season, last_episode FROM tracked_series WHERE id = ? AND user_id = ? LIMIT 1;",
-                (det_row["rule_id"], user_id),
+                "SELECT last_season, last_episode, fetched_season, fetched_episode FROM tracked_series WHERE id = ? AND user_id = ? LIMIT 1;",
+                (rule_id, user_id),
             )
             r_row = await rule_cur.fetchone()
+            new_last_s = int(r_row["last_season"]) if r_row else 0
+            new_last_e = int(r_row["last_episode"]) if r_row else 0
             if r_row:
-                curr_pos = (int(r_row["last_season"]), int(r_row["last_episode"]))
-                new_pos = (int(det_row["season"]), int(det_row["episode_end"]))
+                curr_pos = (new_last_s, new_last_e)
+                new_pos = (det_season, det_end)
                 if new_pos > curr_pos:
-                    await db.execute(
-                        "UPDATE tracked_series SET last_season = ?, last_episode = ?, updated_at = ? WHERE id = ?;",
-                        (new_pos[0], new_pos[1], now, det_row["rule_id"]),
+                    new_last_s, new_last_e = new_pos
+                curr_fetched = (
+                    int(r_row["fetched_season"] or new_last_s),
+                    int(r_row["fetched_episode"] or new_last_e),
+                )
+                f_pos = max(curr_fetched, (new_last_s, new_last_e))
+                await db.execute(
+                    """
+                    UPDATE tracked_series
+                    SET last_season = ?, last_episode = ?, fetched_season = ?, fetched_episode = ?, updated_at = ?
+                    WHERE id = ?;
+                    """,
+                    (new_last_s, new_last_e, f_pos[0], f_pos[1], now, rule_id),
+                )
+
+            # Also clear any active combined pack whose range is now fully <= cutoff or individually watched
+            pack_cur = await db.execute(
+                """
+                SELECT id, episode_start, episode_end FROM tracked_episode_releases
+                WHERE rule_id = ? AND user_id = ? AND season = ? AND status != 'watched'
+                  AND episode_end > episode_start AND episode_start > 0;
+                """,
+                (rule_id, user_id, det_season),
+            )
+            packs = await pack_cur.fetchall()
+            if packs:
+                w_cur = await db.execute(
+                    """
+                    SELECT episode_start, episode_end FROM tracked_episode_releases
+                    WHERE rule_id = ? AND user_id = ? AND season = ? AND status = 'watched';
+                    """,
+                    (rule_id, user_id, det_season),
+                )
+                watched_eps: Set[int] = set()
+                for w in await w_cur.fetchall():
+                    ws, we = int(w["episode_start"]), int(w["episode_end"])
+                    if ws > 0:
+                        watched_eps.update(range(ws, we + 1))
+                for pk in packs:
+                    ps, pe = int(pk["episode_start"]), int(pk["episode_end"])
+                    all_covered = all(
+                        (det_season, ep) <= (new_last_s, new_last_e) or ep in watched_eps
+                        for ep in range(ps, pe + 1)
                     )
+                    if all_covered:
+                        await db.execute(
+                            "UPDATE tracked_episode_releases SET status = 'watched', updated_at = ? WHERE id = ?;",
+                            (now, pk["id"]),
+                        )
+
             await db.commit()
 
             cur2 = await db.execute("SELECT * FROM tracked_episode_releases WHERE id = ?;", (detection_id,))
@@ -909,6 +1224,126 @@ class SeriesTrackerService:
 
         await self._emit_state_update("series_tracker:rules_updated", {"detection": result}, user_id)
         return result
+
+    async def mark_playback_completed(
+        self,
+        chat_id: Union[int, str],
+        message_id: int,
+        user_id: str = "default",
+    ) -> int:
+        """Auto-mark matching tracked episode(s) watched when playback reaches >= 98%."""
+        if not message_id:
+            return 0
+        _, aliases = canonicalize_chat_id(chat_id)
+        chat_candidates = list(dict.fromkeys([str(chat_id), *aliases]))
+        placeholders = ",".join("?" for _ in chat_candidates)
+
+        async with aiosqlite.connect(str(self.db_path), timeout=10.0) as db:
+            db.row_factory = sqlite3.Row
+            params: List[Any] = [user_id, *chat_candidates, int(message_id), int(message_id)]
+            cur = await db.execute(
+                f"""
+                SELECT id, user_id FROM tracked_episode_releases
+                WHERE user_id = ? AND status != 'watched'
+                  AND (
+                      (chat_id IN ({placeholders}) AND message_id = ?)
+                      OR saved_me_message_id = ?
+                  );
+                """,
+                tuple(params),
+            )
+            matches = await cur.fetchall()
+
+        cleared = 0
+        for row in matches:
+            res = await self.mark_detection_watched(row["id"], user_id=row["user_id"])
+            if res is not None:
+                cleared += 1
+        return cleared
+
+    async def delete_detection(self, detection_id: str, user_id: str = "default") -> bool:
+        """Delete a single detected episode release."""
+        async with aiosqlite.connect(str(self.db_path), timeout=10.0) as db:
+            cur = await db.execute(
+                "DELETE FROM tracked_episode_releases WHERE id = ? AND user_id = ?;",
+                (detection_id, user_id),
+            )
+            await db.commit()
+            deleted = cur.rowcount > 0
+        if deleted:
+            await self._emit_state_update(
+                "series_tracker:rules_updated",
+                {"deleted_detection_id": detection_id},
+                user_id,
+            )
+        return deleted
+
+    async def clear_watched_detections(
+        self,
+        user_id: str = "default",
+        rule_id: Optional[str] = None,
+    ) -> int:
+        """Remove watched detection rows to keep the feed tidy."""
+        async with aiosqlite.connect(str(self.db_path), timeout=10.0) as db:
+            if rule_id:
+                cur = await db.execute(
+                    "DELETE FROM tracked_episode_releases WHERE user_id = ? AND rule_id = ? AND status = 'watched';",
+                    (user_id, rule_id),
+                )
+            else:
+                cur = await db.execute(
+                    "DELETE FROM tracked_episode_releases WHERE user_id = ? AND status = 'watched';",
+                    (user_id,),
+                )
+            await db.commit()
+            count = int(cur.rowcount or 0)
+        if count > 0:
+            await self._emit_state_update("series_tracker:rules_updated", {"cleared_watched": count}, user_id)
+        return count
+
+    async def mark_rule_watched(self, rule_id: str, user_id: str = "default") -> int:
+        """Mark all active detections for a rule watched and advance its baseline cutoff."""
+        now = time.time()
+        async with aiosqlite.connect(str(self.db_path), timeout=10.0) as db:
+            db.row_factory = sqlite3.Row
+            cur = await db.execute(
+                "SELECT season, episode_end FROM tracked_episode_releases WHERE rule_id = ? AND user_id = ? AND status != 'watched';",
+                (rule_id, user_id),
+            )
+            rows = await cur.fetchall()
+            if not rows:
+                return 0
+            max_pos = max((int(r["season"]), int(r["episode_end"])) for r in rows)
+            upd = await db.execute(
+                "UPDATE tracked_episode_releases SET status = 'watched', updated_at = ? WHERE rule_id = ? AND user_id = ? AND status != 'watched';",
+                (now, rule_id, user_id),
+            )
+            r_cur = await db.execute(
+                "SELECT last_season, last_episode, fetched_season, fetched_episode FROM tracked_series WHERE id = ? AND user_id = ? LIMIT 1;",
+                (rule_id, user_id),
+            )
+            r_row = await r_cur.fetchone()
+            if r_row:
+                curr_pos = (int(r_row["last_season"]), int(r_row["last_episode"]))
+                new_last = max(curr_pos, max_pos)
+                curr_fetched = (
+                    int(r_row["fetched_season"] or new_last[0]),
+                    int(r_row["fetched_episode"] or new_last[1]),
+                )
+                new_fetched = max(curr_fetched, new_last)
+                await db.execute(
+                    """
+                    UPDATE tracked_series
+                    SET last_season = ?, last_episode = ?, fetched_season = ?, fetched_episode = ?, updated_at = ?
+                    WHERE id = ?;
+                    """,
+                    (new_last[0], new_last[1], new_fetched[0], new_fetched[1], now, rule_id),
+                )
+            await db.commit()
+            count = int(upd.rowcount or 0)
+        if count > 0:
+            await self._emit_state_update("series_tracker:rules_updated", {"rule_id": rule_id}, user_id)
+        return count
 
     # ────────────────────────────────────────────────────────
     #  Telethon Attachment, Live Filtering & Quality Evaluation
@@ -1028,6 +1463,20 @@ class SeriesTrackerService:
                 return True
         return False
 
+    @staticmethod
+    def _is_after_cutoff(
+        eff_season: int,
+        ep_start: int,
+        ep_end: int,
+        last_season: int,
+        last_ep: int,
+    ) -> bool:
+        """Check whether `(eff_season, ep_start, ep_end)` comes strictly after `(last_season, last_ep)`."""
+        if ep_start == 0 and ep_end == 0:
+            # Season pack (`Sxx Complete`): allow newer seasons, or current season when baseline is 0
+            return eff_season > last_season or (eff_season == last_season and last_ep == 0)
+        return (eff_season, ep_end) > (last_season, last_ep)
+
     def _evaluate_candidate_against_rule(
         self,
         rule: Dict[str, Any],
@@ -1046,8 +1495,20 @@ class SeriesTrackerService:
             return None
 
         min_q = int(rule.get("min_quality") or 0)
-        if min_q > 0 and parsed.resolution < min_q:
-            return None
+        if min_q > 0:
+            if parsed.resolution > 0:
+                if parsed.resolution < min_q:
+                    return None
+            else:
+                # Resolution unknown (no filename/caption tag, no video dims, no duration):
+                # Reject explicit CAM or tiny/low-res files, but allow untagged HD uploads (>=150MB)
+                is_cam = "CAM" in (parsed.quality_label or "").upper()
+                if is_cam:
+                    return None
+                if min_q >= 2160 and parsed.file_size < 1_200 * 1024 * 1024:
+                    return None
+                if min_q >= 720 and parsed.file_size < 150 * 1024 * 1024:
+                    return None
 
         last_season = int(rule.get("last_season") or 0)
         last_ep = int(rule.get("last_episode") or 0)
@@ -1057,14 +1518,15 @@ class SeriesTrackerService:
         if not parsed.season_explicit and last_season > 1 and parsed.episode_end > last_ep:
             eff_season = last_season
 
-        if (eff_season, parsed.episode_end) <= (last_season, last_ep):
+        if not self._is_after_cutoff(eff_season, parsed.episode_start, parsed.episode_end, last_season, last_ep):
             return None
 
-        ep_label = (
-            f"S{eff_season:02d}E{parsed.episode_start:02d}-{parsed.episode_end:02d}"
-            if parsed.episode_end > parsed.episode_start
-            else f"S{eff_season:02d}E{parsed.episode_start:02d}"
-        )
+        if parsed.episode_start == 0 and parsed.episode_end == 0:
+            ep_label = f"S{eff_season:02d} Complete"
+        elif parsed.episode_end > parsed.episode_start:
+            ep_label = f"S{eff_season:02d}E{parsed.episode_start:02d}-{parsed.episode_end:02d}"
+        else:
+            ep_label = f"S{eff_season:02d}E{parsed.episode_start:02d}"
         return eff_season, parsed.episode_start, parsed.episode_end, 1, ep_label
 
     async def process_incoming_event(
@@ -1084,7 +1546,7 @@ class SeriesTrackerService:
         if not message or msg_id in forwarded_set:
             return 0
 
-        is_vid, fname, size, w, h = _is_video_message(message)
+        is_vid, fname, size, w, h, duration, caption = _extract_video_metadata(message)
         if not is_vid:
             return 0
 
@@ -1109,7 +1571,14 @@ class SeriesTrackerService:
         if not rules:
             return 0
 
-        parsed = parse_episode_release(fname, file_size=size, video_width=w, video_height=h)
+        parsed = parse_episode_release(
+            fname,
+            file_size=size,
+            video_width=w,
+            video_height=h,
+            caption=caption,
+            duration=duration,
+        )
         if not parsed.is_series:
             return 0
 
@@ -1208,7 +1677,13 @@ class SeriesTrackerService:
         )
 
         # Ensure baseline cutoff still holds before writing
-        if (season, ep_end) <= (int(rule["last_season"]), int(rule["last_episode"])):
+        if not self._is_after_cutoff(
+            season,
+            ep_start,
+            ep_end,
+            int(rule["last_season"]),
+            int(rule["last_episode"]),
+        ):
             return None
 
         now = time.time()
@@ -1228,6 +1703,52 @@ class SeriesTrackerService:
             existing = await cur.fetchone()
 
             if existing is None:
+                # Skip redundant combined pack if all episodes after target are already covered in equal/better quality
+                if ep_end > ep_start > 0:
+                    needed_eps = [
+                        ep
+                        for ep in range(ep_start, ep_end + 1)
+                        if self._is_after_cutoff(
+                            season, ep, ep, int(rule["last_season"]), int(rule["last_episode"])
+                        )
+                    ]
+                    if needed_eps:
+                        cov_cur = await db.execute(
+                            """
+                            SELECT episode_start, episode_end, status, resolution, quality_score
+                            FROM tracked_episode_releases
+                            WHERE rule_id = ? AND season = ? AND episode_start > 0;
+                            """,
+                            (rule_id, season),
+                        )
+                        cov_rows = await cov_cur.fetchall()
+                        cand_key = _selection_sort_key(
+                            best.parsed.resolution,
+                            best.parsed.quality_score,
+                            preferred_q,
+                        )
+                        all_covered = True
+                        for ep in needed_eps:
+                            ep_ok = False
+                            for cr in cov_rows:
+                                if int(cr["episode_start"]) <= ep <= int(cr["episode_end"]):
+                                    if cr["status"] == "watched":
+                                        ep_ok = True
+                                        break
+                                    cr_key = _selection_sort_key(
+                                        int(cr["resolution"] or 0),
+                                        int(cr["quality_score"] or 0),
+                                        preferred_q,
+                                    )
+                                    if cr_key >= cand_key:
+                                        ep_ok = True
+                                        break
+                            if not ep_ok:
+                                all_covered = False
+                                break
+                        if all_covered:
+                            return None
+
                 det_id = f"rel_{uuid.uuid4().hex[:12]}"
                 await db.execute(
                     """
@@ -1262,6 +1783,13 @@ class SeriesTrackerService:
                         now,
                     ),
                 )
+                # Auto-advance fetched cursor to latest found episode
+                curr_fetched = (int(rule.get("fetched_season") or 0), int(rule.get("fetched_episode") or 0))
+                if (season, ep_end) > curr_fetched:
+                    await db.execute(
+                        "UPDATE tracked_series SET fetched_season = ?, fetched_episode = ?, updated_at = ? WHERE id = ?;",
+                        (season, ep_end, now, rule_id),
+                    )
                 await db.commit()
                 cur2 = await db.execute("SELECT * FROM tracked_episode_releases WHERE id = ?;", (det_id,))
                 detection_row = self._row_to_detection(await cur2.fetchone())
@@ -1365,6 +1893,26 @@ class SeriesTrackerService:
                 cur = await db.execute("SELECT * FROM tracked_episode_releases WHERE id = ?;", (detection["id"],))
                 detection = self._row_to_detection(await cur.fetchone())
 
+        # Push matched series episode into the main Sniffer Dispatched Media Feed
+        try:
+            from app.services.sniffer_service import sniffer_service
+
+            dl_path = detection.get("download_url") or ""
+            full_dl_url = f"http://{PROXY_HOST}:{PROXY_PORT}{dl_path}"
+            sniffer_service.publish_external_media(
+                chat_id=detection["chat_id"],
+                message_id=detection["message_id"],
+                filename=detection["filename"],
+                size_bytes=detection["file_size"],
+                download_url=full_dl_url,
+                quality=detection["quality_label"],
+                chat_title=detection.get("chat_title") or "",
+                manager=detection.get("manager_used") or "Series Watcher",
+                status="dispatched" if detection.get("auto_downloaded") else "ready",
+            )
+        except Exception as e:
+            logger.debug(f"Sniffer feed publish skipped for {detection['id']}: {e}")
+
         if rule.get("auto_notify"):
             prefix = "Quality Upgrade" if is_upgrade else "New Episode"
             prev_q = detection.get("previous_quality_label")
@@ -1421,6 +1969,25 @@ class SeriesTrackerService:
                         self._our_forwarded_me_ids.clear()
                 return fwd_id
         except Exception as e:
+            err_str = str(e).upper()
+            if "FORWARD" in err_str or "PROTECTED" in err_str or "RESTRICTED" in err_str:
+                try:
+                    dl_url = f"http://{PROXY_HOST}:{PROXY_PORT}{detection.get('download_url') or ''}"
+                    msg_txt = (
+                        f"📺 **{detection['series_title']} {detection['episode_label']}** ({detection['quality_label']})\n"
+                        f"📁 `{detection['clean_name']}`\n"
+                        f"🔒 Source channel restricts forwarding — stream/download:\n`{dl_url}`"
+                    )
+                    sent = await client.send_message("me", msg_txt)
+                    sent_id = int(getattr(sent, "id", 0) or 0)
+                    if sent_id:
+                        user_fwd = self._our_forwarded_me_ids_by_user.setdefault(user_id, set())
+                        user_fwd.add(sent_id)
+                        if user_id == "default":
+                            self._our_forwarded_me_ids.add(sent_id)
+                        return sent_id
+                except Exception as send_err:
+                    logger.debug(f"Fallback Saved Messages send failed: {send_err}")
             logger.warning(f"Failed saving episode {detection['episode_label']} to Saved Messages: {e}")
         return None
 
@@ -1454,9 +2021,10 @@ class SeriesTrackerService:
             if not active_client:
                 raise RuntimeError("Telegram client is not connected.")
             saved_id = await self._save_detection_to_me(active_client, user_id, det)
+            if not saved_id:
+                raise RuntimeError("Could not forward or send episode to Saved Messages.")
             updates["saved_to_me"] = 1
-            if saved_id:
-                updates["saved_me_message_id"] = saved_id
+            updates["saved_me_message_id"] = saved_id
         elif action == "download":
             full_dl_url = f"http://{PROXY_HOST}:{PROXY_PORT}{det['download_url']}"
             mgr, ok = await auto_send(full_dl_url)
@@ -1486,9 +2054,12 @@ class SeriesTrackerService:
     # ────────────────────────────────────────────────────────
 
     async def _scanner_loop(self) -> None:
+        first_run = True
         while True:
             try:
-                await asyncio.sleep(self.scan_interval_secs)
+                delay = min(self.scan_interval_secs, INITIAL_SCAN_DELAY_SECS) if first_run else self.scan_interval_secs
+                first_run = False
+                await asyncio.sleep(max(1, delay))
                 for uid, client in list(self._clients.items()):
                     if not client:
                         continue
@@ -1516,6 +2087,38 @@ class SeriesTrackerService:
                 return int(raw_id)
             return 0
 
+    @staticmethod
+    def _find_rule_matching_cached_chats(rules: List[Dict[str, Any]], max_extra: int = 15) -> List[str]:
+        """Find additional chat IDs/usernames from `chats_cache` whose title matches tracked shows."""
+        if os.environ.get("TG_TEST_MODE") == "1":
+            return []
+        rule_tokens: Set[str] = set()
+        for r in rules:
+            for t in [r.get("title", ""), *(r.get("aliases") or [])]:
+                for tok in normalize_show_tokens(t):
+                    if len(tok) >= 4:
+                        rule_tokens.add(tok)
+        if not rule_tokens:
+            return []
+
+        extra: List[str] = []
+        try:
+            from app.routes.chats import _chats_cache
+
+            for c in _chats_cache or []:
+                cname = f"{getattr(c, 'name', '') or ''} {getattr(c, 'username', '') or ''}".lower()
+                if not cname.strip():
+                    continue
+                if any(tok in cname for tok in rule_tokens):
+                    cid = getattr(c, "canonical_peer_id", None) or getattr(c, "id", None)
+                    if cid is not None and str(cid) not in extra:
+                        extra.append(str(cid))
+                        if len(extra) >= max_extra:
+                            break
+        except Exception:
+            pass
+        return extra
+
     async def _gather_scan_entities(
         self,
         client: Any,
@@ -1541,6 +2144,17 @@ class SeriesTrackerService:
             dialogs = await client.get_dialogs(limit=MAX_SCAN_CHATS_PER_SWEEP) or []
         except Exception as e:
             logger.debug(f"Dialog enumeration error in series scan: {e}")
+
+        # Include archived chats (folder=1) safely; mock clients in tests may reject `folder=`
+        if needs_all_chats:
+            try:
+                archived = await client.get_dialogs(folder=1, limit=MAX_SCAN_ARCHIVED_CHATS) or []
+                if archived:
+                    dialogs = list(dialogs) + list(archived)
+            except TypeError:
+                pass
+            except Exception as e:
+                logger.debug(f"Archived dialog enumeration notice in series scan: {e}")
 
         # 1. Resolve explicit source channels via dialogs cache first, then Telethon entity RPC
         unresolved: List[str] = []
@@ -1585,7 +2199,7 @@ class SeriesTrackerService:
             except Exception as e:
                 logger.debug(f"Could not resolve watched source channel {key}: {e}")
 
-        # 2. For broad rules (source_channels=[]), scan remaining recent dialogs
+        # 2. For broad rules (source_channels=[]), scan all main + archived dialogs first
         if needs_all_chats:
             for d in dialogs:
                 ent = getattr(d, "entity", None)
@@ -1594,14 +2208,200 @@ class SeriesTrackerService:
                 cid = self._extract_peer_id(ent, getattr(d, "id", 0))
                 if not cid or (my_id and cid == my_id):
                     continue
-                if str(cid) in seen_keys:
+                uname = getattr(ent, "username", "") or ""
+                if str(cid) in seen_keys or (uname and uname.lower() in seen_keys):
                     continue
                 seen_keys.add(str(cid))
+                if uname:
+                    seen_keys.add(uname.lower())
                 title = getattr(d, "name", None) or getattr(ent, "title", None) or str(cid)
-                uname = getattr(ent, "username", "") or ""
                 results.append((ent, cid, title, uname))
 
+            # 3. Resolve Sniffer watched channels & show-matching cached chats not already in dialogs
+            extra_targets: List[str] = []
+            if os.environ.get("TG_TEST_MODE") != "1":
+                try:
+                    from app.services.sniffer_service import sniffer_service
+
+                    for sc in sniffer_service.active_channels:
+                        sc_str = str(sc).strip()
+                        if sc_str:
+                            extra_targets.append(sc_str)
+                except Exception:
+                    pass
+                extra_targets.extend(self._find_rule_matching_cached_chats(rules))
+
+            for key in extra_targets:
+                k_low = key.lower().lstrip("@")
+                if not k_low or key.lower() in seen_keys or k_low in seen_keys:
+                    continue
+                seen_keys.add(key.lower())
+                seen_keys.add(k_low)
+                try:
+                    ent = await resolve_telegram_entity(client, key)
+                    cid = my_id if ent == "me" and my_id else self._extract_peer_id(ent, key)
+                    if not cid or (my_id and cid == my_id) or str(cid) in seen_keys:
+                        continue
+                    seen_keys.add(str(cid))
+                    title = getattr(ent, "title", None) or getattr(ent, "first_name", None) or key
+                    uname = getattr(ent, "username", "") or ""
+                    results.append((ent, cid, title, uname))
+                except Exception as e:
+                    logger.debug(f"Could not resolve extra watched chat {key}: {e}")
+
         return results
+
+    def _collect_candidates_from_message(
+        self,
+        msg: Any,
+        cid: Union[int, str],
+        chat_title: str,
+        source_peer: Any,
+        relevant_rules: List[Dict[str, Any]],
+        user_id: str,
+        active_client: Any,
+        user_fwd: Set[int],
+        seen_msg_keys: Set[Tuple[str, int]],
+        batch_groups: Dict[Tuple[str, str, int, int, int], List[PendingCandidate]],
+    ) -> None:
+        """Evaluate one Telethon message against `relevant_rules` and append matches to `batch_groups`."""
+        msg_id = getattr(msg, "id", None)
+        if msg_id is None or msg_id in user_fwd:
+            return
+        dedup_key = (str(cid), int(msg_id))
+        if dedup_key in seen_msg_keys:
+            return
+        seen_msg_keys.add(dedup_key)
+
+        is_vid, fname, size, w, h, duration, caption = _extract_video_metadata(msg)
+        if not is_vid:
+            return
+        parsed = parse_episode_release(
+            fname,
+            file_size=size,
+            video_width=w,
+            video_height=h,
+            caption=caption,
+            duration=duration,
+        )
+        if not parsed.is_series:
+            return
+
+        posted_at = (
+            msg.date.timestamp()
+            if getattr(msg, "date", None) and hasattr(msg.date, "timestamp")
+            else time.time()
+        )
+
+        for rule in relevant_rules:
+            eval_res = self._evaluate_candidate_against_rule(rule, parsed)
+            if not eval_res:
+                continue
+            eff_season, ep_start, ep_end, _, ep_label = eval_res
+            adj_parsed = ParsedRelease(
+                **{
+                    **parsed.__dict__,
+                    "season": eff_season,
+                    "episode_label": ep_label,
+                }
+            )
+            gk = (user_id, rule["id"], eff_season, ep_start, ep_end)
+            batch_groups.setdefault(gk, []).append(
+                PendingCandidate(
+                    rule_id=rule["id"],
+                    user_id=user_id,
+                    chat_id=cid,
+                    chat_title=chat_title,
+                    message_id=int(msg_id),
+                    parsed=adj_parsed,
+                    posted_at=posted_at,
+                    message=msg,
+                    client=active_client,
+                    source_peer=source_peer,
+                )
+            )
+
+    async def _run_global_search(
+        self,
+        active_client: Any,
+        rules: List[Dict[str, Any]],
+        user_id: str,
+        my_id: Optional[int],
+        user_fwd: Set[int],
+        seen_msg_keys: Set[Tuple[str, int]],
+        batch_groups: Dict[Tuple[str, str, int, int, int], List[PendingCandidate]],
+    ) -> int:
+        """Use Telegram server-side global message search to find episodes across all chats/history."""
+        queries: List[str] = []
+        seen_q: Set[str] = set()
+        for r in rules:
+            for cand_q in [r["title"], *(r.get("aliases") or [])[:1]]:
+                q_clean = clean_show_title(cand_q) or str(cand_q).strip()
+                q_low = q_clean.lower()
+                if len(q_clean) >= 3 and q_low not in seen_q:
+                    seen_q.add(q_low)
+                    queries.append(q_clean)
+
+        hits = 0
+        for query in queries:
+            try:
+                messages = await active_client.get_messages(
+                    None,
+                    search=query,
+                    limit=GLOBAL_SEARCH_LIMIT_PER_QUERY,
+                )
+            except TypeError:
+                # Mock/test clients that don't accept `search=` kwarg
+                return hits
+            except errors.FloodWaitError as fw:
+                wait_s = max(1, int(getattr(fw, "seconds", 10) or 10))
+                self._flood_wait_until_by_user[user_id] = max(
+                    self._flood_wait_until_by_user.get(user_id, 0.0),
+                    time.monotonic() + wait_s + 2.0,
+                )
+                logger.warning(f"SeriesTracker FloodWait ({fw.seconds}s) during global search.")
+                break
+            except Exception as e:
+                logger.debug(f"SeriesTracker global search notice for '{query}': {e}")
+                continue
+
+            for msg in messages or []:
+                hits += 1
+                cid = getattr(msg, "chat_id", None) or self._extract_peer_id(getattr(msg, "peer_id", None), 0)
+                if not cid:
+                    continue
+                chat = getattr(msg, "chat", None)
+                if chat is None and hasattr(msg, "get_chat"):
+                    try:
+                        chat = await msg.get_chat()
+                    except Exception:
+                        chat = None
+                username = getattr(chat, "username", "") or ""
+                chat_title = (
+                    getattr(chat, "title", None)
+                    or f"{getattr(chat, 'first_name', '') or ''} {getattr(chat, 'last_name', '') or ''}".strip()
+                    or username
+                    or str(cid)
+                )
+                relevant_rules = [
+                    r for r in rules if self._rule_matches_chat(r, cid, username, my_id=my_id)
+                ]
+                if not relevant_rules:
+                    continue
+                self._collect_candidates_from_message(
+                    msg=msg,
+                    cid=cid,
+                    chat_title=chat_title,
+                    source_peer=chat if chat is not None else cid,
+                    relevant_rules=relevant_rules,
+                    user_id=user_id,
+                    active_client=active_client,
+                    user_fwd=user_fwd,
+                    seen_msg_keys=seen_msg_keys,
+                    batch_groups=batch_groups,
+                )
+            await asyncio.sleep(0.15)
+        return hits
 
     async def scan_now(
         self,
@@ -1613,22 +2413,44 @@ class SeriesTrackerService:
         """Scan Telegram chats immediately for new/higher-quality episodes."""
         active_client = client or self._clients.get(user_id)
         if not active_client:
-            return {"scanned_chats": 0, "matched": 0, "detections": [], "reason": "no_client"}
+            return {"scanned_chats": 0, "global_hits": 0, "matched": 0, "detections": [], "reason": "no_client"}
+
+        now_mono = time.monotonic()
+        fw_until = self._flood_wait_until_by_user.get(user_id, 0.0)
+        if now_mono < fw_until:
+            rem_s = max(1, int(fw_until - now_mono + 0.999))
+            return {
+                "scanned_chats": 0,
+                "global_hits": 0,
+                "matched": 0,
+                "detections": [],
+                "reason": "flood_wait_cooldown",
+                "cooldown_remaining": rem_s,
+            }
 
         rules = [r for r in await self.list_rules(user_id) if r["enabled"]]
         if rule_id:
             rules = [r for r in rules if r["id"] == rule_id]
         if not rules:
-            return {"scanned_chats": 0, "matched": 0, "detections": [], "reason": "no_enabled_rules"}
+            return {"scanned_chats": 0, "global_hits": 0, "matched": 0, "detections": [], "reason": "no_enabled_rules"}
 
         async with self._scan_lock:
             self.is_scanning = True
             matched_detections: List[Dict[str, Any]] = []
             scanned_chats = 0
+            global_hits = 0
+            last_error: Optional[str] = None
+            flood_hit = False
             try:
                 my_id = await self._get_my_id(active_client, user_id)
                 targets = await self._gather_scan_entities(active_client, rules, user_id)
                 batch_groups: Dict[Tuple[str, str, int, int, int], List[PendingCandidate]] = {}
+                seen_msg_keys: Set[Tuple[str, int]] = set()
+                user_fwd = (
+                    self._our_forwarded_me_ids
+                    if user_id == "default"
+                    else self._our_forwarded_me_ids_by_user.get(user_id, set())
+                )
 
                 for entity, cid, chat_title, username in targets:
                     relevant_rules = [
@@ -1640,64 +2462,50 @@ class SeriesTrackerService:
                     try:
                         messages = await active_client.get_messages(entity, limit=limit_per_chat)
                     except errors.FloodWaitError as fw:
+                        flood_hit = True
+                        wait_s = max(1, int(getattr(fw, "seconds", 10) or 10))
+                        self._flood_wait_until_by_user[user_id] = max(
+                            self._flood_wait_until_by_user.get(user_id, 0.0),
+                            time.monotonic() + wait_s + 2.0,
+                        )
+                        last_error = f"FloodWait ({fw.seconds}s)"
                         logger.warning(f"SeriesTracker FloodWait ({fw.seconds}s) during scan.")
                         break
                     except Exception as e:
                         logger.debug(f"SeriesTracker get_messages failed for {chat_title}: {e}")
                         continue
 
-                    user_fwd = (
-                        self._our_forwarded_me_ids
-                        if user_id == "default"
-                        else self._our_forwarded_me_ids_by_user.get(user_id, set())
-                    )
                     for msg in messages or []:
-                        if getattr(msg, "id", None) in user_fwd:
-                            continue
-                        is_vid, fname, size, w, h = _is_video_message(msg)
-                        if not is_vid:
-                            continue
-                        parsed = parse_episode_release(fname, file_size=size, video_width=w, video_height=h)
-                        if not parsed.is_series:
-                            continue
-                        posted_at = (
-                            msg.date.timestamp()
-                            if getattr(msg, "date", None) and hasattr(msg.date, "timestamp")
-                            else time.time()
+                        self._collect_candidates_from_message(
+                            msg=msg,
+                            cid=cid,
+                            chat_title=chat_title,
+                            source_peer=entity,
+                            relevant_rules=relevant_rules,
+                            user_id=user_id,
+                            active_client=active_client,
+                            user_fwd=user_fwd,
+                            seen_msg_keys=seen_msg_keys,
+                            batch_groups=batch_groups,
                         )
 
-                        for rule in relevant_rules:
-                            eval_res = self._evaluate_candidate_against_rule(rule, parsed)
-                            if not eval_res:
-                                continue
-                            eff_season, ep_start, ep_end, _, ep_label = eval_res
-                            adj_parsed = ParsedRelease(
-                                **{
-                                    **parsed.__dict__,
-                                    "season": eff_season,
-                                    "episode_label": ep_label,
-                                }
-                            )
-                            gk = (user_id, rule["id"], eff_season, ep_start, ep_end)
-                            batch_groups.setdefault(gk, []).append(
-                                PendingCandidate(
-                                    rule_id=rule["id"],
-                                    user_id=user_id,
-                                    chat_id=cid,
-                                    chat_title=chat_title,
-                                    message_id=int(msg.id),
-                                    parsed=adj_parsed,
-                                    posted_at=posted_at,
-                                    message=msg,
-                                    client=active_client,
-                                    source_peer=entity,
-                                )
-                            )
+                    await asyncio.sleep(0.25)
 
-                    await asyncio.sleep(0.02)
+                # Also run Telegram global search unless the sweep already hit FloodWait
+                if not flood_hit:
+                    global_hits = await self._run_global_search(
+                        active_client=active_client,
+                        rules=rules,
+                        user_id=user_id,
+                        my_id=my_id,
+                        user_fwd=user_fwd,
+                        seen_msg_keys=seen_msg_keys,
+                        batch_groups=batch_groups,
+                    )
 
-                # Flush each episode batch immediately so top quality across the entire scan wins once
-                for gk, cands in batch_groups.items():
+                # Flush episode batches in ascending (season, ep_start, ep_end) order
+                for gk in sorted(batch_groups.keys(), key=lambda k: (k[0], k[1], k[2], k[3], k[4])):
+                    cands = batch_groups[gk]
                     self._pending_groups.setdefault(gk, []).extend(cands)
                     timer = self._pending_timers.pop(gk, None)
                     if timer:
@@ -1708,6 +2516,17 @@ class SeriesTrackerService:
 
                 now = time.time()
                 self.last_sweep_at = now
+                self.last_scan_stats = {
+                    "scanned_chats": scanned_chats,
+                    "global_hits": global_hits,
+                    "matched": len(matched_detections),
+                    "last_error": last_error,
+                }
+                if matched_detections:
+                    logger.info(
+                        f"SeriesTracker scan complete (user={user_id}): matched={len(matched_detections)}, "
+                        f"chats={scanned_chats}, global_hits={global_hits}"
+                    )
                 async with aiosqlite.connect(str(self.db_path), timeout=10.0) as db:
                     for r in rules:
                         await db.execute(
@@ -1722,6 +2541,7 @@ class SeriesTrackerService:
             "series_tracker:scan_complete",
             {
                 "scanned_chats": scanned_chats,
+                "global_hits": global_hits,
                 "matched": len(matched_detections),
                 "last_sweep_at": self.last_sweep_at,
             },
@@ -1729,6 +2549,7 @@ class SeriesTrackerService:
         )
         return {
             "scanned_chats": scanned_chats,
+            "global_hits": global_hits,
             "matched": len(matched_detections),
             "detections": matched_detections,
             "last_sweep_at": self.last_sweep_at,
@@ -1751,6 +2572,7 @@ class SeriesTrackerService:
             "is_scanning": self.is_scanning,
             "last_sweep_at": self.last_sweep_at,
             "pending_quality_groups": len(self._pending_groups),
+            "last_scan_stats": dict(self.last_scan_stats),
         }
 
 

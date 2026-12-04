@@ -83,7 +83,7 @@ def extract_media_info(msg: Any, chat_id: str) -> Optional[Dict[str, Any]]:
         if isinstance(wp, WebPage):
             return {
                 "type": "webpage",
-                "url": safe_str(getattr(wp, "url", None)) or "",
+                "url": safe_str(getattr(wp, "url", None)) or safe_str(getattr(wp, "display_url", None)) or "",
                 "site_name": safe_str(getattr(wp, "site_name", None)) or "",
                 "title": safe_str(getattr(wp, "title", None)) or "",
                 "description": safe_str(getattr(wp, "description", None)) or "",
@@ -273,6 +273,124 @@ def extract_buttons(msg: Any) -> List[List[Dict[str, Any]]]:
     return rows_out
 
 
+_SIMPLE_ENTITY_TYPE_MAP: Dict[str, str] = {
+    "MessageEntityUrl": "url",
+    "MessageEntityMention": "mention",
+    "MessageEntityEmail": "email",
+    "MessageEntityHashtag": "hashtag",
+    "MessageEntityCashtag": "cashtag",
+    "MessageEntityBotCommand": "bot_command",
+    "MessageEntityPhone": "phone",
+    "MessageEntityBold": "bold",
+    "MessageEntityItalic": "italic",
+    "MessageEntityUnderline": "underline",
+    "MessageEntityStrike": "strike",
+    "MessageEntitySpoiler": "spoiler",
+    "MessageEntityCode": "code",
+}
+
+
+def extract_entities(msg: Any, text_val: str) -> List[Dict[str, Any]]:
+    """Extracts UTF-16 link, mention, command, hashtag, and rich-formatting entities from a Telethon Message."""
+    raw_entities = getattr(msg, "entities", None)
+    if not text_val or not isinstance(raw_entities, list):
+        return []
+
+    utf16_len = len(text_val.encode("utf-16-le")) // 2
+    if utf16_len <= 0:
+        return []
+
+    out: List[Dict[str, Any]] = []
+    for ent in raw_entities:
+        offset = safe_int(getattr(ent, "offset", None))
+        length = safe_int(getattr(ent, "length", None))
+        if offset is None or length is None or offset < 0 or length <= 0 or offset >= utf16_len:
+            continue
+        safe_length = min(length, utf16_len - offset)
+        if safe_length <= 0:
+            continue
+
+        ent_name = type(ent).__name__
+        mapped_simple = _SIMPLE_ENTITY_TYPE_MAP.get(ent_name)
+        if mapped_simple is not None:
+            out.append({
+                "type": mapped_simple,
+                "offset": offset,
+                "length": safe_length,
+            })
+        elif ent_name == "MessageEntityTextUrl":
+            url = safe_str(getattr(ent, "url", None))
+            if url and url.strip():
+                out.append({
+                    "type": "text_url",
+                    "offset": offset,
+                    "length": safe_length,
+                    "url": url.strip(),
+                })
+        elif ent_name == "MessageEntityTextMention":
+            uid = safe_int(getattr(ent, "user_id", None))
+            if uid is None:
+                uid = safe_int(getattr(getattr(ent, "user", None), "id", None))
+            if uid is not None:
+                out.append({
+                    "type": "text_mention",
+                    "offset": offset,
+                    "length": safe_length,
+                    "user_id": uid,
+                })
+        elif ent_name == "MessageEntityPre":
+            item: Dict[str, Any] = {
+                "type": "pre",
+                "offset": offset,
+                "length": safe_length,
+            }
+            lang = safe_str(getattr(ent, "language", None))
+            if lang and lang.strip():
+                item["language"] = lang.strip()
+            out.append(item)
+        elif ent_name == "MessageEntityBlockquote":
+            bq: Dict[str, Any] = {
+                "type": "blockquote",
+                "offset": offset,
+                "length": safe_length,
+            }
+            if bool(getattr(ent, "collapsed", False)):
+                bq["collapsed"] = True
+            out.append(bq)
+
+    out.sort(key=lambda item: (item["offset"], -item["length"]))
+    return out
+
+
+_SERVICE_ACTION_LABELS: Dict[str, str] = {
+    "MessageActionPinMessage": "Pinned a message",
+    "MessageActionChatEditPhoto": "Updated chat photo",
+    "MessageActionChatDeletePhoto": "Removed chat photo",
+    "MessageActionChatJoinedByLink": "Joined the chat via invite link",
+    "MessageActionChatAddUser": "Member joined the chat",
+    "MessageActionChatDeleteUser": "Member left the chat",
+    "MessageActionPhoneCall": "Call",
+    "MessageActionGroupCall": "Group call",
+    "MessageActionScreenshotTaken": "Took a screenshot",
+}
+
+
+def extract_service_action(msg: Any) -> Optional[str]:
+    """Formats Telethon MessageService action objects into concise human-readable notices."""
+    action = getattr(msg, "action", None)
+    if not action or type(action).__name__ == "MagicMock":
+        return None
+    act_name = type(action).__name__
+    if act_name in ("MessageActionChannelCreate", "MessageActionChatCreate"):
+        title = safe_str(getattr(action, "title", None))
+        verb = "Created channel" if act_name == "MessageActionChannelCreate" else "Created group"
+        return f'{verb} "{title}"' if title else verb
+    if act_name == "MessageActionChatEditTitle":
+        title = safe_str(getattr(action, "title", None))
+        return f'Renamed chat to "{title}"' if title else "Updated chat title"
+    return _SERVICE_ACTION_LABELS.get(act_name)
+
+
 def serialize_message(
     msg: Any,
     chat_id: str,
@@ -300,6 +418,8 @@ def serialize_message(
     edited = isinstance(raw_edit_date, datetime)
     pinned = safe_bool(getattr(msg, "pinned", None)) or False
     grouped_id = safe_int(getattr(msg, "grouped_id", None))
+    via_bot = getattr(msg, "via_bot", None)
+    via_bot_username = safe_str(getattr(via_bot, "username", None)) if (via_bot and type(via_bot).__name__ != "MagicMock") else None
 
     payload: Dict[str, Any] = {
         "id": msg_id,
@@ -325,6 +445,14 @@ def serialize_message(
         payload["pinned"] = True
     if grouped_id:
         payload["grouped_id"] = str(grouped_id)
+    if via_bot_username:
+        payload["via_bot"] = via_bot_username
+    service_text = extract_service_action(msg)
+    if service_text:
+        payload["service_text"] = service_text
+    entities = extract_entities(msg, text_val)
+    if entities:
+        payload["entities"] = entities
     reactions = extract_reactions(msg)
     if reactions:
         payload["reactions"] = reactions

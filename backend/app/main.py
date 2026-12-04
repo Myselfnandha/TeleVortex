@@ -460,6 +460,8 @@ class ClientDisconnectSuppressorMiddleware:
             raise
         except RuntimeError as re:
             if scope["type"] == "http" and "Response content shorter than Content-Length" in str(re):
+                # Yield control so Uvicorn processes transport disconnect callbacks cleanly.
+                await asyncio.sleep(0)
                 return
             raise
 

@@ -1,5 +1,7 @@
 import React from 'react';
 import type { ChatInfo, ChatItem } from '@/types';
+import type { TelegramTargetInfo } from '@/lib/linkUtils';
+import { RichMessageText } from '@/components/chat/RichMessageText';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import {
@@ -28,6 +30,7 @@ interface ChatInfoDrawerProps {
   onSelectMediaFilter: (filter: ChatMediaFilterType) => void;
   onMarkRead: () => void;
   onJoinOrLeave: (join: boolean) => void;
+  onOpenTargetChat?: (target: string, meta?: TelegramTargetInfo) => Promise<boolean> | void;
   onClose: () => void;
 }
 
@@ -50,6 +53,7 @@ export const ChatInfoDrawer: React.FC<ChatInfoDrawerProps> = ({
   onSelectMediaFilter,
   onMarkRead,
   onJoinOrLeave,
+  onOpenTargetChat,
   onClose,
 }) => {
   const isChannelOrGroup = chat.type === 'channel' || chat.type === 'supergroup' || chat.type === 'group';
@@ -98,7 +102,11 @@ export const ChatInfoDrawer: React.FC<ChatInfoDrawerProps> = ({
         </div>
       ) : chatInfo?.about ? (
         <p className="text-[10px] text-muted-foreground leading-relaxed whitespace-pre-wrap break-words max-h-16 overflow-y-auto scrollbar-thin">
-          {chatInfo.about}
+          <RichMessageText
+            text={chatInfo.about}
+            currentChat={chat}
+            onOpenTargetChat={onOpenTargetChat}
+          />
         </p>
       ) : null}
 

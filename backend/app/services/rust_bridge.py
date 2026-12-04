@@ -639,13 +639,14 @@ class RustBridge:
             if "FILE_REFERENCE_EXPIRED" in err_text:
                 raise RuntimeError("FILE_REFERENCE_EXPIRED")
             now = time.monotonic()
-            if resp.status_code in (500, 502, 503, 504):
+            if resp.status_code == 404 or "No registered" in err_text or "not registered" in err_text:
+                self._schedule_session_registration()
+            elif resp.status_code in (500, 502, 503, 504):
                 self._consecutive_failures = getattr(self, "_consecutive_failures", 0) + 1
                 if self._consecutive_failures >= 3:
                     if now >= getattr(self, "_circuit_broken_until", 0.0):
                         self.trip_circuit(3.0)
                         logger.warning(f"Rust bridge circuit tripped for 3s due to {self._consecutive_failures} consecutive errors ({resp.status_code})")
-                        self._schedule_session_registration()
             logger.warning(f"Rust stream_chunk failed: {resp.status_code} {err_text}")
         except asyncio.CancelledError:
             self.chunks_cancelled += 1
@@ -667,7 +668,8 @@ class RustBridge:
                 if now >= getattr(self, "_circuit_broken_until", 0.0):
                     self.trip_circuit(3.0)
                     logger.warning(f"Rust bridge circuit tripped for 3s due to {self._consecutive_failures} consecutive failures ({type(e).__name__})")
-                    self._schedule_session_registration()
+                    if isinstance(e, httpx.ConnectError):
+                        self._schedule_session_registration()
             logger.warning(f"Rust stream_chunk error: {type(e).__name__} ({e or 'timeout'})")
         return None
 

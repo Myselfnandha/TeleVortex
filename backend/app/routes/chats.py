@@ -11,6 +11,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from typing import List, Optional, Union, Any, Dict, NoReturn, Tuple
+from urllib.parse import parse_qs, urlparse
 from pydantic import BaseModel, Field
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Request, UploadFile
 from fastapi.responses import FileResponse, Response
@@ -34,6 +35,7 @@ from telethon.tl.types import (
 from telethon.tl.functions.contacts import GetContactsRequest
 from telethon.tl.functions.channels import JoinChannelRequest, LeaveChannelRequest, GetFullChannelRequest
 from telethon.tl.functions.messages import (
+    CheckChatInviteRequest,
     GetFullChatRequest,
     ImportChatInviteRequest,
     SendReactionRequest,
@@ -97,7 +99,12 @@ _TG_CHAT_ERROR_RULES = (
         "Telegram chat, message, or invite link was not found or expired",
     ),
     (
-        ("UsernameInvalidError", "MessageEmptyError", "MessageTooLongError", "PollVoteRequiredError", "OptionInvalidError", "ReactionInvalidError", "ButtonDataInvalidError", "FilePartsInvalidError", "MediaInvalidError", "MessageNotModifiedError"),
+        ("InviteRequestSentError",),
+        409,
+        "A join request for this private Telegram link is awaiting admin approval",
+    ),
+    (
+        ("UsernameInvalidError", "MessageEmptyError", "MessageTooLongError", "PollVoteRequiredError", "OptionInvalidError", "ReactionInvalidError", "ButtonDataInvalidError", "FilePartsInvalidError", "MediaInvalidError", "MessageNotModifiedError", "InviteHashEmptyError"),
         400,
         "Invalid Telegram request parameters",
     ),
@@ -1427,6 +1434,64 @@ async def hydrate_chat_messages(
         _raise_chat_telegram_error(e, "hydrating incomplete messages", str(chat_id))
 
 
+@router.get("/chats/{chat_id}/messages/{message_id}/context")
+async def get_message_context(
+    chat_id: str,
+    message_id: int,
+    request: Request,
+    limit: int = Query(35, ge=5, le=100),
+    account_id: Optional[str] = Query(None),
+):
+    """Fetches a chronological slice of messages centered around a historical `message_id`."""
+    if message_id <= 0:
+        raise HTTPException(status_code=400, detail="Target message_id must be a positive integer.")
+
+    client = await (
+        _require_authorized_chat_client(request, account_id=account_id)
+        if account_id is not None
+        else _require_authorized_chat_client(request)
+    )
+    try:
+        resolved, _, acct_str = await _resolve_chat_target(client, chat_id, request=request)
+        entity = _effective_peer_arg(resolved, _parse_peer_id(chat_id))
+        canon_cid = resolved.canonical_peer_id
+
+        offset_anchor = message_id + max(5, limit // 2)
+        raw_batch = await client.get_messages(entity, limit=limit, offset_id=offset_anchor)
+        by_id: Dict[int, Any] = {}
+        for item in (raw_batch or []):
+            if _is_valid_message_obj(item):
+                by_id[int(item.id)] = item
+
+        if message_id not in by_id:
+            try:
+                exact_item = await client.get_messages(entity, ids=message_id)
+                if isinstance(exact_item, list):
+                    exact_item = exact_item[0] if exact_item else None
+                if _is_valid_message_obj(exact_item):
+                    by_id[int(exact_item.id)] = exact_item
+            except Exception:
+                pass
+
+        if not by_id or message_id not in by_id:
+            raise HTTPException(status_code=404, detail=f"Message #{message_id} was not found in this chat.")
+
+        chronological = [by_id[mid] for mid in sorted(by_id.keys())]
+        reply_lookup = await _build_reply_lookup(client, entity, chronological)
+        stream_key = str(chat_id)
+        serialized = [_serialize_message(m, stream_key, reply_lookup) for m in chronological]
+        return {
+            "success": True,
+            "chat_id": stream_key,
+            "canonical_peer_id": canon_cid,
+            "account_id": acct_str,
+            "target_message_id": message_id,
+            "messages": serialized,
+        }
+    except Exception as e:
+        _raise_chat_telegram_error(e, f"loading context for message #{message_id}", str(chat_id))
+
+
 @router.get("/sync/replay")
 async def http_sync_replay(
     request: Request,
@@ -1904,38 +1969,153 @@ async def get_chat_info(chat_id: str, request: Request):
         _raise_chat_telegram_error(e, "loading chat details", str(chat_id))
 
 
+_NON_CHAT_TG_PATHS = frozenset({
+    "addstickers",
+    "addemoji",
+    "addlist",
+    "addtheme",
+    "share",
+    "proxy",
+    "socks",
+    "setlanguage",
+    "iv",
+    "boost",
+    "giftcode",
+    "nft",
+    "blog",
+    "login",
+    "confirm",
+    "bg",
+    "k",
+    "a",
+    "z",
+    "m",
+    "auth",
+    "contact",
+})
+
+
+def _clean_resolve_url_input(raw: str) -> str:
+    s = raw.strip()
+    if re.match(r"^(?:https?://|tg://|(?:www\.)?(?:t\.me|telegram\.me|telegram\.dog)/)", s, re.IGNORECASE):
+        while s and s[-1] in ".,;:!?'\"":
+            s = s[:-1]
+        while s.endswith(")") and s.count(")") > s.count("("):
+            s = s[:-1]
+        while s.endswith("]") and s.count("]") > s.count("["):
+            s = s[:-1]
+    return s
+
+
+def _extract_optional_msg_id(raw_url: str, fallback: Optional[int] = None) -> Optional[int]:
+    if fallback is not None and fallback > 0:
+        return fallback
+    try:
+        qs = parse_qs(urlparse(raw_url).query)
+        for key in ("comment", "post", "message_id"):
+            vals = qs.get(key)
+            if vals and vals[0].isdigit():
+                val = int(vals[0])
+                if val > 0:
+                    return val
+    except Exception:
+        pass
+    return None
+
+
+async def _resolve_invite_entity(client: Any, invite_hash: str) -> Any:
+    try:
+        updates = await client(ImportChatInviteRequest(invite_hash))
+        chats_list = getattr(updates, "chats", []) or []
+        if not chats_list:
+            raise HTTPException(status_code=404, detail="Unable to resolve Telegram invite link.")
+        return chats_list[0]
+    except Exception as exc:
+        already_cls = getattr(tg_errors, "UserAlreadyParticipantError", None)
+        if (already_cls and isinstance(exc, already_cls)) or type(exc).__name__ == "UserAlreadyParticipantError":
+            checked = await client(CheckChatInviteRequest(invite_hash))
+            chat_obj = getattr(checked, "chat", None)
+            if chat_obj is not None:
+                return chat_obj
+        raise
+
+
 @router.post("/chats/resolve")
 async def resolve_or_join_chat(payload: ResolveChatRequest, request: Request):
-    """Resolves a @username, https://t.me/... link, or invite hash and optionally joins it."""
+    """Resolves a @username, https://t.me/..., tg://... link, or invite hash and optionally joins it."""
     client = await _require_authorized_chat_client(request)
-    raw = payload.query.strip()
+    raw = _clean_resolve_url_input(payload.query)
     if not raw:
         raise HTTPException(status_code=400, detail="Username, ID, or Telegram link is required.")
 
+    target_message_id: Optional[int] = None
     try:
-        invite_match = re.search(r"(?:t\.me|telegram\.me)/(?:\+|joinchat/)([A-Za-z0-9_-]+)", raw)
-        private_chan_match = re.search(r"(?:t\.me|telegram\.me)/c/(\d+)", raw)
-        if invite_match:
-            invite_hash = invite_match.group(1)
-            updates = await client(ImportChatInviteRequest(invite_hash))
-            chats_list = getattr(updates, "chats", []) or []
-            if not chats_list:
-                raise HTTPException(status_code=404, detail="Unable to resolve Telegram invite link.")
-            entity = chats_list[0]
-        elif private_chan_match:
-            peer = int(tg_utils.get_peer_id(PeerChannel(int(private_chan_match.group(1))), add_mark=True))
-            entity = await client.get_entity(peer)
-        else:
-            link_match = re.search(r"(?:t\.me|telegram\.me)/([A-Za-z0-9_]+)", raw)
-            target = link_match.group(1) if link_match else raw.lstrip("@")
-            peer = _parse_peer_id(target)
-            entity = await client.get_entity(peer)
-            if payload.join and isinstance(entity, Channel) and bool(getattr(entity, "left", False)):
-                await client(JoinChannelRequest(entity))
+        if raw.lower().startswith("tg://"):
+            parsed = urlparse(raw)
+            qs = parse_qs(parsed.query)
+            action = (parsed.netloc or parsed.path or "").strip("/").lower()
+            if action == "join" and qs.get("invite"):
+                entity = await _resolve_invite_entity(client, qs["invite"][0].strip())
+            elif action == "resolve" and qs.get("domain"):
+                target_domain = qs["domain"][0].strip().lstrip("@")
+                if not target_domain:
+                    raise HTTPException(status_code=400, detail="Missing target username in tg://resolve link.")
+                target_message_id = _extract_optional_msg_id(raw)
+                entity = await client.get_entity(_parse_peer_id(target_domain))
+                if payload.join and isinstance(entity, Channel) and bool(getattr(entity, "left", False)):
+                    await client(JoinChannelRequest(entity))
+                    entity = await client.get_entity(_parse_peer_id(target_domain))
+            elif action == "openmessage":
+                target_message_id = _extract_optional_msg_id(raw)
+                if qs.get("channel_id") and qs["channel_id"][0].isdigit():
+                    peer = int(tg_utils.get_peer_id(PeerChannel(int(qs["channel_id"][0])), add_mark=True))
+                elif qs.get("chat_id") and qs["chat_id"][0].lstrip("-").isdigit():
+                    peer = _parse_peer_id(qs["chat_id"][0])
+                elif qs.get("user_id") and qs["user_id"][0].isdigit():
+                    peer = int(qs["user_id"][0])
+                else:
+                    raise HTTPException(status_code=400, detail="Unsupported tg://openmessage target.")
                 entity = await client.get_entity(peer)
+            else:
+                raise HTTPException(status_code=400, detail="Unsupported tg:// link target.")
+        else:
+            invite_match = re.search(r"(?:t\.me|telegram\.me|telegram\.dog)/(?:\+|joinchat/)([A-Za-z0-9_-]+)", raw, re.IGNORECASE)
+            private_chan_match = re.search(r"(?:t\.me|telegram\.me|telegram\.dog)/c/(\d+)(?:/(\d+))?", raw, re.IGNORECASE)
+            if invite_match:
+                entity = await _resolve_invite_entity(client, invite_match.group(1))
+            elif private_chan_match:
+                peer = int(tg_utils.get_peer_id(PeerChannel(int(private_chan_match.group(1))), add_mark=True))
+                path_msg = int(private_chan_match.group(2)) if private_chan_match.group(2) else None
+                target_message_id = _extract_optional_msg_id(raw, path_msg)
+                entity = await client.get_entity(peer)
+            else:
+                link_match = re.search(
+                    r"(?:t\.me|telegram\.me|telegram\.dog)/(?:s/)?([A-Za-z0-9_]+)(?:/(\d+))?",
+                    raw,
+                    re.IGNORECASE,
+                )
+                if link_match:
+                    target = link_match.group(1)
+                    if target.lower() in _NON_CHAT_TG_PATHS:
+                        raise HTTPException(
+                            status_code=400,
+                            detail="This Telegram link is not a chat or channel and should be opened externally.",
+                        )
+                    path_msg = int(link_match.group(2)) if link_match.group(2) else None
+                    target_message_id = _extract_optional_msg_id(raw, path_msg)
+                else:
+                    target = raw.lstrip("@")
+                peer = _parse_peer_id(target)
+                entity = await client.get_entity(peer)
+                if payload.join and isinstance(entity, Channel) and bool(getattr(entity, "left", False)):
+                    await client(JoinChannelRequest(entity))
+                    entity = await client.get_entity(peer)
 
         chat_item = _entity_to_chat_item(entity)
-        return {"success": True, "chat": chat_item.model_dump()}
+        result: Dict[str, Any] = {"success": True, "chat": chat_item.model_dump()}
+        if target_message_id is not None:
+            result["message_id"] = target_message_id
+        return result
     except Exception as e:
         _raise_chat_telegram_error(e, f"resolving '{raw}'", fallback_status=400)
 

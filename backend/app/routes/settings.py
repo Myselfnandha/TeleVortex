@@ -113,7 +113,8 @@ async def update_settings(req: SettingsUpdateRequest):
                     status_code=400,
                     detail=f"Invalid newline or null character in value for '{k}'.",
                 )
-            sanitized_settings[str(k).strip()] = v_str
+            # Use normalized key consistently with validation
+            sanitized_settings[k_upper] = v_str
         await asyncio.to_thread(save_env_dict, sanitized_settings)
         try:
             from app.services.app_settings_store import set_many_settings

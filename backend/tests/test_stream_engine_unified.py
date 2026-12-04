@@ -131,3 +131,23 @@ async def test_prewarmed_socket_pool_and_keepalive():
         assert s is mock_sender_2 or s is mock_sender_1
 
     assert len(pool._idle_senders.get(2, [])) == 2
+
+
+@pytest.mark.asyncio
+async def test_mtproto_pool_dc_circuit_breaker():
+    pool = MTProtoSenderPool(max_per_dc=4)
+    client = MagicMock()
+    client.session = MagicMock(dc_id=1)
+
+    assert not pool._is_dc_circuit_open(client, 1)
+    pool._record_dc_failure(client, 1)
+    pool._record_dc_failure(client, 1)
+    assert not pool._is_dc_circuit_open(client, 1)
+    pool._record_dc_failure(client, 1)
+    assert pool._is_dc_circuit_open(client, 1)
+
+    with pytest.raises(RuntimeError, match="circuit breaker open"):
+        await pool.acquire(client, 1)
+
+    pool._record_dc_success(client, 1)
+    assert not pool._is_dc_circuit_open(client, 1)

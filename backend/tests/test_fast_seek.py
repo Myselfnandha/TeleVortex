@@ -1089,13 +1089,13 @@ async def test_stream_engine_in_flight_chunk_deduplication():
         mock_borrow.return_value.__aenter__ = AsyncMock(return_value=MagicMock())
         mock_borrow.return_value.__aexit__ = AsyncMock(return_value=None)
 
-        # Run two simultaneous streams that both ask for the first chunk (offset 0..1MB)
+        # Run two simultaneous streams that both ask for the first chunk (offset 0..512KB)
         gen1 = engine.stream_media(
             client=mock_client,
             chat_id=chat_id,
             message_id=msg_id,
             start=0,
-            length=1024 * 1024,
+            length=512 * 1024,
             file_size=10 * 1024 * 1024,
             is_media_player=True,
             clean_name="test.mkv",
@@ -1107,7 +1107,7 @@ async def test_stream_engine_in_flight_chunk_deduplication():
             chat_id=chat_id,
             message_id=msg_id,
             start=0,
-            length=1024 * 1024,
+            length=512 * 1024,
             file_size=10 * 1024 * 1024,
             is_media_player=True,
             clean_name="test.mkv",

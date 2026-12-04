@@ -700,31 +700,65 @@ class StreamEngine:
                         return slot - 1
                     return fallback
 
-                for rust_attempt in range(2):
-                    try:
-                        if rust_healthy or await rust_bridge.is_healthy():
-                            worker_pos = active_clients.index(worker_client) if worker_client in active_clients else 0
-                            target_account = _client_account_idx(worker_client, worker_pos) if id(worker_client) in worker_file_locs else 0
-                            rust_timeout = 8.0 if is_head_chunk else (15.0 if is_media_player else 28.0)
-                            t_wire_start = time.monotonic()
+                def _push_chunk_to_caches(chunk_bytes: bytes) -> None:
+                    stream_buffer.push(norm_cid, message_id, target_offset, chunk_bytes, tenant_id=t_uid)
+                    stream_cache_service.put_slice_async(norm_cid, message_id, target_offset, chunk_bytes, user_id=t_uid)
+                    if (orig_cid, orig_mid) != (norm_cid, message_id):
+                        stream_buffer.push(orig_cid, orig_mid, target_offset, chunk_bytes, tenant_id=t_uid)
+                        stream_cache_service.put_slice_async(orig_cid, orig_mid, target_offset, chunk_bytes, user_id=t_uid)
+                    if file_size > 0 and target_offset >= (file_size - 4 * 1024 * 1024):
+                        stream_buffer.push_tail(norm_cid, message_id, target_offset, chunk_bytes, tenant_id=t_uid)
+
+                rust_timeout = 12.0 if is_head_chunk else (22.0 if is_media_player else 30.0)
+                worker_pos = active_clients.index(worker_client) if worker_client in active_clients else 0
+                rust_candidates = [worker_client]
+                if len(active_clients) > 1 and not is_saved_messages:
+                    for step in range(1, len(active_clients)):
+                        alt_pos = (worker_pos + step) % len(active_clients)
+                        alt_c = active_clients[alt_pos]
+                        if alt_c not in rust_candidates and not rate_governor.is_client_cooling_down(alt_c):
+                            rust_candidates.append(alt_c)
+
+                last_rust_err: Optional[str] = None
+                for cand_client in rust_candidates:
+                    cand_loc = worker_file_locs.get(id(cand_client), target_loc if cand_client is worker_client else None)
+                    if not cand_loc:
+                        continue
+                    cand_doc_id = getattr(cand_loc, "id", None)
+                    cand_access_hash = getattr(cand_loc, "access_hash", None)
+                    cand_file_ref = getattr(cand_loc, "file_reference", None)
+                    if not (cand_doc_id and cand_access_hash and cand_file_ref):
+                        continue
+                    cand_pos = active_clients.index(cand_client) if cand_client in active_clients else 0
+                    cand_idx = _client_account_idx(cand_client, cand_pos) if id(cand_client) in worker_file_locs else 0
+
+                    for rust_attempt in range(2):
+                        t_wire_start = time.monotonic()
+                        try:
+                            if not (rust_healthy or await rust_bridge.is_healthy()):
+                                last_rust_err = "rust_bridge unhealthy"
+                                break
+                            if rust_bridge._is_account_circuit_open(t_uid, cand_idx):
+                                last_rust_err = f"account {cand_idx} circuit open"
+                                break
                             rust_data = await asyncio.wait_for(
                                 rust_bridge.stream_chunk(
                                     dc_id=dc_id,
-                                    doc_id=doc_id,
-                                    access_hash=access_hash,
-                                    file_reference=file_ref,
+                                    doc_id=cand_doc_id,
+                                    access_hash=cand_access_hash,
+                                    file_reference=cand_file_ref,
                                     offset=target_offset,
                                     limit=target_size,
                                     priority="high" if (is_emergency or is_head_chunk) else "bulk",
-                                    account_idx=target_account,
+                                    account_idx=cand_idx,
                                     tenant_id=t_uid,
                                 ),
-                                timeout=rust_timeout
+                                timeout=rust_timeout,
                             )
                             if rust_data and len(rust_data) > 0:
                                 t_wire_ms = (time.monotonic() - t_wire_start) * 1000.0
-                                prev_ema = self._worker_latency_ewma.get(id(worker_client), t_wire_ms)
-                                self._worker_latency_ewma[id(worker_client)] = (0.3 * t_wire_ms) + (0.7 * prev_ema)
+                                prev_ema = self._worker_latency_ewma.get(id(cand_client), t_wire_ms)
+                                self._worker_latency_ewma[id(cand_client)] = (0.3 * t_wire_ms) + (0.7 * prev_ema)
                                 if task_obj:
                                     task_obj.source = "Rust"
                                     task_obj.t_wire = t_wire_ms
@@ -732,112 +766,48 @@ class StreamEngine:
                                         task_obj.metrics.source = "Rust"
                                         task_obj.metrics.t_rust_wire_ms = t_wire_ms
                                         task_obj.metrics.t_wire_ms = t_wire_ms
-                                stream_buffer.push(norm_cid, message_id, target_offset, rust_data, tenant_id=t_uid)
-                                stream_cache_service.put_slice_async(norm_cid, message_id, target_offset, rust_data, user_id=t_uid)
-                                if (orig_cid, orig_mid) != (norm_cid, message_id):
-                                    stream_buffer.push(orig_cid, orig_mid, target_offset, rust_data, tenant_id=t_uid)
-                                    stream_cache_service.put_slice_async(orig_cid, orig_mid, target_offset, rust_data, user_id=t_uid)
-                                if file_size > 0 and target_offset >= (file_size - 4 * 1024 * 1024):
-                                    stream_buffer.push_tail(norm_cid, message_id, target_offset, rust_data, tenant_id=t_uid)
+                                _push_chunk_to_caches(rust_data)
                                 return rust_data
-
-                            if len(active_clients) > 1 and not is_saved_messages:
-                                for step in range(1, len(active_clients)):
-                                    alt_pos = (worker_pos + step) % len(active_clients)
-                                    alt_client = active_clients[alt_pos]
-                                    alt_loc = worker_file_locs.get(id(alt_client))
-                                    if not alt_loc:
-                                        continue
-                                    alt_doc_id = getattr(alt_loc, "id", None)
-                                    alt_access_hash = getattr(alt_loc, "access_hash", None)
-                                    alt_file_ref = getattr(alt_loc, "file_reference", None)
-                                    if not (alt_doc_id and alt_access_hash and alt_file_ref):
-                                        continue
-                                    alt_idx = _client_account_idx(alt_client, alt_pos)
-                                    t_wire_start = time.monotonic()
-                                    rust_data = await asyncio.wait_for(
-                                        rust_bridge.stream_chunk(
-                                            dc_id=dc_id,
-                                            doc_id=alt_doc_id,
-                                            access_hash=alt_access_hash,
-                                            file_reference=alt_file_ref,
-                                            offset=target_offset,
-                                            limit=target_size,
-                                            priority="high" if (is_emergency or is_head_chunk) else "bulk",
-                                            account_idx=alt_idx,
-                                            tenant_id=t_uid,
-                                        ),
-                                        timeout=rust_timeout
-                                    )
-                                    if rust_data and len(rust_data) > 0:
-                                        t_wire_ms = (time.monotonic() - t_wire_start) * 1000.0
-                                        if task_obj:
-                                            task_obj.source = "Rust"
-                                            task_obj.t_wire = t_wire_ms
-                                            if hasattr(task_obj, "metrics"):
-                                                task_obj.metrics.source = "Rust"
-                                                task_obj.metrics.t_rust_wire_ms = t_wire_ms
-                                                task_obj.metrics.t_wire_ms = t_wire_ms
-                                        stream_buffer.push(norm_cid, message_id, target_offset, rust_data, tenant_id=t_uid)
-                                        stream_cache_service.put_slice_async(norm_cid, message_id, target_offset, rust_data, user_id=t_uid)
-                                        if (orig_cid, orig_mid) != (norm_cid, message_id):
-                                            stream_buffer.push(orig_cid, orig_mid, target_offset, rust_data, tenant_id=t_uid)
-                                            stream_cache_service.put_slice_async(orig_cid, orig_mid, target_offset, rust_data, user_id=t_uid)
-                                        if file_size > 0 and target_offset >= (file_size - 4 * 1024 * 1024):
-                                            stream_buffer.push_tail(norm_cid, message_id, target_offset, rust_data, tenant_id=t_uid)
-                                        return rust_data
-                        break
-                    except Exception as r_err:
-                        t_rust_fail_ms = (time.monotonic() - t_wire_start) * 1000.0
-                        if task_obj and hasattr(task_obj, "metrics"):
-                            task_obj.metrics.t_fallback_ms = t_rust_fail_ms
-                        err_s = str(r_err)
-                        if "FILE_REFERENCE_EXPIRED" in err_s and rust_attempt == 0:
-                            logger.info(f"STREAM [{clean_name}] Rust reported FILE_REFERENCE_EXPIRED for chunk at {target_offset:,}. Refreshing...")
-                            if rate_governor.is_client_cooling_down(worker_client) and len(active_clients) > 1:
-                                switched = False
-                                worker_pos = active_clients.index(worker_client) if worker_client in active_clients else 0
-                                for step in range(1, len(active_clients)):
-                                    alt_pos = (worker_pos + step) % len(active_clients)
-                                    alt_client = active_clients[alt_pos]
-                                    if not rate_governor.is_client_cooling_down(alt_client):
-                                        worker_client = alt_client
-                                        target_loc = worker_file_locs.get(id(worker_client), file_loc)
-                                        doc_id = getattr(target_loc, "id", None)
-                                        access_hash = getattr(target_loc, "access_hash", None)
-                                        file_ref = getattr(target_loc, "file_reference", None)
-                                        switched = True
-                                        break
-                                if switched:
-                                    continue
-                            if get_fresh_message_fn:
-                                refreshed = await get_fresh_message_fn(worker_client, chat_id, message_id, force_refresh=True)
+                            last_rust_err = f"empty/None on account {cand_idx}"
+                            break
+                        except asyncio.CancelledError:
+                            if (stop_event.is_set() or gen_stop_event.is_set()) and not is_head_chunk:
+                                raise
+                            # asyncio.wait_for cancellation on timeout raises TimeoutError outside,
+                            # whereas explicit task cancellation propagates CancelledError.
+                            raise
+                        except Exception as r_err:
+                            t_rust_fail_ms = (time.monotonic() - t_wire_start) * 1000.0
+                            if task_obj and hasattr(task_obj, "metrics"):
+                                task_obj.metrics.t_fallback_ms += t_rust_fail_ms
+                            err_s = str(r_err) or type(r_err).__name__
+                            last_rust_err = f"account {cand_idx}: {err_s}"
+                            if "FILE_REFERENCE_EXPIRED" in err_s and rust_attempt == 0 and get_fresh_message_fn:
+                                logger.info(f"STREAM [{clean_name}] Rust reported FILE_REFERENCE_EXPIRED at {target_offset:,}. Refreshing...")
+                                refreshed = await get_fresh_message_fn(cand_client, chat_id, message_id, force_refresh=True)
                                 if refreshed and hasattr(refreshed, "media"):
                                     ref_info = utils._get_file_info(refreshed.media)
                                     if ref_info and hasattr(ref_info, "location"):
-                                        if worker_client is client:
+                                        if cand_client is client:
                                             message = refreshed
                                             file_loc = ref_info.location
-                                        worker_file_locs[id(worker_client)] = ref_info.location
-                                        target_loc = ref_info.location
-                                        doc_id = getattr(target_loc, "id", None)
-                                        access_hash = getattr(target_loc, "access_hash", None)
-                                        file_ref = getattr(target_loc, "file_reference", None)
-                                        req = GetFileRequest(target_loc, offset=target_offset, limit=target_size)
+                                        worker_file_locs[id(cand_client)] = ref_info.location
+                                        cand_loc = ref_info.location
+                                        if cand_client is worker_client:
+                                            target_loc = ref_info.location
+                                        cand_doc_id = getattr(cand_loc, "id", None)
+                                        cand_access_hash = getattr(cand_loc, "access_hash", None)
+                                        cand_file_ref = getattr(cand_loc, "file_reference", None)
                                         continue
-                        elif "SESSION_REVOKED" in err_s or "AUTH_KEY_UNREGISTERED" in err_s:
-                            rust_bridge.trip_circuit(60.0)
+                            elif "SESSION_REVOKED" in err_s or "AUTH_KEY_UNREGISTERED" in err_s:
+                                rust_bridge._trip_account_circuit(t_uid, cand_idx, 60.0)
                             break
-                        if "FloodWait" in err_s or "cooldown" in err_s:
-                            alternate_clients = [c for c in active_clients if c is not worker_client and not rate_governor.is_client_cooling_down(c)]
-                            if alternate_clients:
-                                worker_client = alternate_clients[0]
-                                target_loc = worker_file_locs.get(id(worker_client), file_loc)
-                                doc_id = getattr(target_loc, "id", None)
-                                access_hash = getattr(target_loc, "access_hash", None)
-                                file_ref = getattr(target_loc, "file_reference", None)
-                        logger.debug(f"Rust stream chunk fallback notice: {r_err}")
-                        break
+
+                if last_rust_err:
+                    logger.info(
+                        f"STREAM [{clean_name}] Rust chunk fallback at {target_offset:,} "
+                        f"(tried {len(rust_candidates)} account(s)): {last_rust_err}"
+                    )
 
             from app.services.rust_bridge import rust_bridge
             rust_bridge.python_fallback_chunks += 1
@@ -1068,7 +1038,7 @@ class StreamEngine:
                     task_age = time.time() - getattr(task_obj, "created_at", 0.0)
                     is_old_gen = getattr(task_obj, "generation", 0) < seek_generation
                     is_wedged = task_age > 1.2
-                    if (c_idx == 0 and (is_old_gen or is_wedged)) or (is_old_gen and not task_obj.subscribers):
+                    if (c_idx == 0 and is_wedged) or (is_old_gen and not task_obj.subscribers):
                         superseded_task = task_obj
                         task_obj = None
 
@@ -1148,7 +1118,7 @@ class StreamEngine:
                 if c_idx == 0:
                     res = await asyncio.shield(wire_fut)
                 else:
-                    res = await asyncio.wait_for(asyncio.shield(wire_fut) if is_lead else wire_fut, timeout=25.0)
+                    res = await asyncio.wait_for(asyncio.shield(wire_fut) if is_lead else wire_fut, timeout=45.0)
                 if isinstance(res, tuple) and len(res) == 2:
                     data, metrics = res
                 else:
@@ -1175,7 +1145,7 @@ class StreamEngine:
                         )
                 raise
             except Exception as fut_err:
-                if stop_event.is_set():
+                if stop_event.is_set() or gen_stop_event.is_set():
                     is_cand = self.seek_episode_manager.is_candidate_window(norm_cid, message_id, c_offset, chunk_size, tenant_id=str(tenant_id or "default"))
                     is_retained = stream_buffer.is_chunk_retained(norm_cid, message_id, c_offset, tenant_id=t_uid)
                     if not is_cand and not is_retained:
@@ -1187,15 +1157,26 @@ class StreamEngine:
                 if disk_data and len(disk_data) == chunk_size:
                     stream_buffer.push(norm_cid, message_id, c_offset, disk_data, tenant_id=t_uid)
                     return c_idx, disk_data, ChunkTimingMetrics(t_admission=t_admission, source="Disk")
-                data = await _download_chunk_from_mtproto(
-                    c_offset, chunk_size, worker_client, is_emergency, is_head_chunk=(c_idx == 0)
-                )
-                return c_idx, data, ChunkTimingMetrics(t_admission=t_admission, source="PyTelethon")
+                # Cancel any still-running wire_task before retrying so we never duplicate an in-flight chunk
+                task_obj.subscribers.discard(request_id)
+                if is_lead and task_obj.wire_task and not task_obj.wire_task.done():
+                    task_obj.wire_task.cancel()
+                    self._retained_cleanup_tasks.add(task_obj.wire_task)
+                    task_obj.wire_task.add_done_callback(lambda t: self._retained_cleanup_tasks.discard(t))
+                    if not wire_fut.done():
+                        wire_fut.cancel()
+                if not is_lead and not wire_fut.done():
+                    res = await asyncio.wait_for(wire_fut, timeout=20.0)
+                    if isinstance(res, tuple) and len(res) == 2:
+                        return c_idx, res[0], res[1]
+                    return c_idx, res, getattr(task_obj, "metrics", ChunkTimingMetrics(t_admission=t_admission))
+                raise fut_err
 
         last_progress_log = time.time()
         last_interval_time = last_progress_log
         last_interval_bytes = 0
         delivered_chunks = 0
+        shared_stream_stats = {"player_mb_s": 0.5}
 
         if file_size > 6 * 1024 * 1024 and remaining_length > 0 and start == 0:
             async def _prefetch_dual_anchors():
@@ -1292,24 +1273,42 @@ class StreamEngine:
                         if not healthy_now:
                             healthy_now = active_clients
                         healthy_cnt = max(1, len(healthy_now))
-                        dyn_max_in_flight = min(24, max(max_in_flight if not is_media_player else 6, 6 * healthy_cnt))
+                        dyn_max_in_flight = min(16 if is_media_player else 24, max(4 if is_media_player else 8, (4 if is_media_player else 6) * healthy_cnt))
 
                         if is_media_player:
+                            # Adaptive buffer target: ~12s of measured playback bitrate, bounded to [6, 32] chunks (3-16 MB at 512KB)
+                            est_bitrate_mb_s = max(0.25, shared_stream_stats["player_mb_s"])
+                            target_buf_chunks = max(6, min(32, int(round((est_bitrate_mb_s * 12.0 * 1024 * 1024) / max(1, chunk_size)))))
+                            dyn_lookahead = max(10, min(max_lookahead, target_buf_chunks + 4))
+                            ewma_vals = [
+                                self._worker_latency_ewma[id(c)] / 1000.0
+                                for c in healthy_now
+                                if id(c) in self._worker_latency_ewma
+                            ]
+                            avg_lat = (
+                                (sum(ewma_vals) / len(ewma_vals))
+                                if ewma_vals
+                                else ((sum(client_latencies.values()) / len(client_latencies)) if client_latencies else 1.2)
+                            )
                             if next_to_deliver == 0:
                                 # Keep 1 in-flight for single account (preserves bandwidth for chunk 0);
                                 # with 2+ healthy accounts, overlap Chunk 0 on fastest + Chunk 1 on idle peer.
                                 allowed_in_flight = 1 if healthy_cnt == 1 else min(2, healthy_cnt)
                             elif next_to_deliver <= 2:
                                 allowed_in_flight = min(dyn_max_in_flight, max(2, 2 * healthy_cnt))
-                            elif runway >= 16:
-                                allowed_in_flight = 2
-                                if runway >= 20:
-                                    await asyncio.sleep(0.02)
+                            elif runway >= dyn_lookahead:
+                                allowed_in_flight = 0
+                                await asyncio.sleep(0.05)
+                            elif runway >= target_buf_chunks:
+                                allowed_in_flight = 1
+                                await asyncio.sleep(0.02)
                             else:
-                                avg_lat = (sum(client_latencies.values()) / len(client_latencies)) if client_latencies else 0.35
-                                rtt_scale = max(1.0, min(2.0, avg_lat / 0.30))
-                                target_depth = int(round(healthy_cnt * (3.5 if is_premium_rate else 3.0) * rtt_scale))
-                                allowed_in_flight = max(3, min(dyn_max_in_flight, target_depth))
+                                # Scale concurrency by bitrate deficit vs per-socket throughput, capped to avoid saturating DC sockets
+                                per_socket_mb_s = max(0.25, wire_speed_mb_s / max(1, min(healthy_cnt * 2, len(in_flight) or 1)))
+                                needed_streams = int(round((est_bitrate_mb_s * 1.8) / per_socket_mb_s))
+                                rtt_scale = max(1.0, min(1.75, avg_lat / 1.0))
+                                target_depth = max(needed_streams, int(round(healthy_cnt * (2.5 if is_premium_rate else 2.0) * rtt_scale)))
+                                allowed_in_flight = max(2, min(dyn_max_in_flight, target_depth))
                         else:
                             if next_to_deliver == 0:
                                 allowed_in_flight = 1 if healthy_cnt == 1 else min(2, healthy_cnt)
@@ -1367,17 +1366,20 @@ class StreamEngine:
                             next_to_fetch += 1
 
                         if in_flight:
-                            hedge_wait_s = (
-                                0.35
-                                if (
-                                    is_media_player
-                                    and next_to_deliver == 0
-                                    and not head_hedged
-                                    and 0 not in buffered
-                                    and any(idx == 0 for idx in in_flight.values())
-                                )
-                                else None
-                            )
+                            if (
+                                is_media_player
+                                and next_to_deliver == 0
+                                and not head_hedged
+                                and 0 not in buffered
+                                and any(idx == 0 for idx in in_flight.values())
+                            ):
+                                primary_ewma_ms = self._worker_latency_ewma.get(head_primary_cid) if head_primary_cid else None
+                                if primary_ewma_ms and primary_ewma_ms > 0:
+                                    hedge_wait_s = max(0.75, min(3.5, (primary_ewma_ms / 1000.0) * 1.5))
+                                else:
+                                    hedge_wait_s = 0.40
+                            else:
+                                hedge_wait_s = None
                             done, _ = await asyncio.wait(
                                 list(in_flight.keys()),
                                 timeout=hedge_wait_s,
@@ -1399,17 +1401,19 @@ class StreamEngine:
                                     )
                                     client_active_chunks[id(alt_client)] += 1
 
-                                    async def _hedged_head_fetch(hc=alt_client):
+                                    async def _hedged_head_fetch(hc=alt_client, hw_s=hedge_wait_s):
+                                        hedge_metrics = ChunkTimingMetrics(t_admission=t_admission, source="Rust")
+                                        hedge_holder = type("_HedgeTask", (), {"metrics": hedge_metrics, "source": "Rust", "t_wire": 0.0, "t_rate": 0.0})()
                                         h_data = await _download_chunk_from_mtproto(
-                                            aligned_offset, chunk_size, hc, is_emergency=True, is_head_chunk=True
+                                            aligned_offset, chunk_size, hc, is_emergency=True, is_head_chunk=True, task_obj=hedge_holder
                                         )
-                                        return 0, h_data, ChunkTimingMetrics(t_admission=t_admission, source="Rust")
+                                        return 0, h_data, hedge_metrics
 
                                     ht = asyncio.create_task(_hedged_head_fetch())
                                     in_flight[ht] = 0
                                     in_flight_clients[ht] = (id(alt_client), time.time())
                                     logger.info(
-                                        f"STREAM [{clean_name}] Hedging slow Chunk 0 onto alternate account after 350ms"
+                                        f"STREAM [{clean_name}] Hedging slow Chunk 0 onto alternate account after {int(hedge_wait_s * 1000)}ms"
                                     )
                                 continue
 
@@ -1582,6 +1586,7 @@ class StreamEngine:
                     window_player_speed = (interval_bytes / (1024 * 1024)) / interval_elapsed
                     last_interval_time = now
                     last_interval_bytes = bytes_sent
+                    shared_stream_stats["player_mb_s"] = max(0.1, 0.5 * shared_stream_stats["player_mb_s"] + 0.5 * max(window_player_speed, playback_speed))
                     pct = (bytes_sent * 100.0 / length) if length > 0 else 0
                     q_len = queue.qsize()
                     buffered_mb = (q_len * chunk_size) / (1024 * 1024)

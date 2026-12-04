@@ -137,6 +137,32 @@ impl ChunkRingCache {
 type AuthedDcKey = (String, usize, i32, bool);
 type AccountSemaphoreMap = HashMap<(String, usize), Arc<Semaphore>>;
 type AuthLockMap = HashMap<AuthedDcKey, Arc<tokio::sync::Mutex<()>>>;
+type InFlightKey = (ChunkKey, Option<usize>);
+type InFlightMap = HashMap<InFlightKey, tokio::sync::broadcast::Sender<Result<Bytes, String>>>;
+
+struct InFlightGuard {
+    in_flight: Arc<tokio::sync::Mutex<InFlightMap>>,
+    key: InFlightKey,
+    tx: tokio::sync::broadcast::Sender<Result<Bytes, String>>,
+    completed: bool,
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        if !self.completed {
+            if let Ok(mut map) = self.in_flight.try_lock() {
+                map.remove(&self.key);
+            } else {
+                let in_flight = Arc::clone(&self.in_flight);
+                let key = self.key.clone();
+                tokio::spawn(async move {
+                    in_flight.lock().await.remove(&key);
+                });
+            }
+            let _ = self.tx.send(Err("INFLIGHT_CANCELLED".to_string()));
+        }
+    }
+}
 
 pub struct StreamEngine {
     cache: Arc<ChunkRingCache>,
@@ -147,6 +173,7 @@ pub struct StreamEngine {
     pacer: Arc<AntiBanPacer>,
     authed_dcs: Arc<RwLock<std::collections::HashSet<AuthedDcKey>>>,
     auth_locks: Arc<RwLock<AuthLockMap>>,
+    in_flight: Arc<tokio::sync::Mutex<InFlightMap>>,
 }
 
 impl StreamEngine {
@@ -170,6 +197,7 @@ impl StreamEngine {
             pacer,
             authed_dcs: Arc::new(RwLock::new(std::collections::HashSet::new())),
             auth_locks: Arc::new(RwLock::new(HashMap::new())),
+            in_flight: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
         }
     }
 
@@ -472,72 +500,131 @@ impl StreamEngine {
             return Ok(cached);
         }
 
+        let sf_key: InFlightKey = (
+            key.clone(),
+            if priority == StreamPriority::High {
+                Some(account_idx)
+            } else {
+                None
+            },
+        );
+
+        let mut leader_guard: Option<InFlightGuard> = None;
+        for _attempt in 0..3 {
+            if let Some(cached) = self.cache.get(&key).await {
+                return Ok(cached);
+            }
+            let maybe_rx = {
+                let mut map = self.in_flight.lock().await;
+                if let Some(existing_tx) = map.get(&sf_key) {
+                    Some(existing_tx.subscribe())
+                } else {
+                    let (tx, _) = tokio::sync::broadcast::channel(1);
+                    map.insert(sf_key.clone(), tx.clone());
+                    leader_guard = Some(InFlightGuard {
+                        in_flight: Arc::clone(&self.in_flight),
+                        key: sf_key.clone(),
+                        tx,
+                        completed: false,
+                    });
+                    None
+                }
+            };
+
+            if let Some(mut rx) = maybe_rx {
+                match rx.recv().await {
+                    Ok(Ok(bytes)) => return Ok(bytes),
+                    Ok(Err(e)) if e == "INFLIGHT_CANCELLED" => continue,
+                    Ok(Err(e)) => return Err(e),
+                    Err(_) => continue,
+                }
+            } else {
+                break;
+            }
+        }
+
+        let mut guard = match leader_guard {
+            Some(g) => g,
+            None => return Err("INFLIGHT_DEDUP_CONTENTION: retries exhausted".to_string()),
+        };
+
         // Capped at 512 KiB per GetFile RPC: grammers-mtproto-0.11.0 MessageContainer::MAXIMUM_SIZE
         // is 1 MiB, so 1 MiB responses can panic in manual_tl.rs.
         let max_sub_chunk = 512 * 1024;
-        let result = if limit <= max_sub_chunk {
-            self.fetch_single_subchunk(
-                client,
-                tenant_id,
-                dc_id,
-                doc_id,
-                access_hash,
-                &file_reference,
-                offset,
-                limit,
-                priority,
-                account_idx,
-            )
-            .await?
-        } else {
-            let mut sub_tasks = Vec::new();
-            let mut sub_limits = Vec::new();
-            let mut cur_offset = offset;
-            let mut remaining = limit;
-            while remaining > 0 {
-                let cur_limit = remaining.min(max_sub_chunk);
-                sub_limits.push(cur_limit);
-                sub_tasks.push(self.fetch_single_subchunk(
+        let fetch_res: Result<Bytes, String> = async {
+            let result = if limit <= max_sub_chunk {
+                self.fetch_single_subchunk(
                     client,
                     tenant_id,
                     dc_id,
                     doc_id,
                     access_hash,
                     &file_reference,
-                    cur_offset,
-                    cur_limit,
+                    offset,
+                    limit,
                     priority,
                     account_idx,
-                ));
-                cur_offset += cur_limit as i64;
-                remaining -= cur_limit;
-            }
-            let sub_results = futures::future::try_join_all(sub_tasks).await?;
-            let total_parts = sub_results.len();
-            let mut combined = bytes::BytesMut::with_capacity(limit as usize);
-            for (idx, sub) in sub_results.into_iter().enumerate() {
-                if idx + 1 < total_parts && sub.len() < sub_limits[idx] as usize {
-                    return Err(format!(
-                        "INCOMPLETE_SUBCHUNK: expected {} bytes at part {}, got {}",
-                        sub_limits[idx],
-                        idx,
-                        sub.len()
+                )
+                .await?
+            } else {
+                let mut sub_tasks = Vec::new();
+                let mut sub_limits = Vec::new();
+                let mut cur_offset = offset;
+                let mut remaining = limit;
+                while remaining > 0 {
+                    let cur_limit = remaining.min(max_sub_chunk);
+                    sub_limits.push(cur_limit);
+                    sub_tasks.push(self.fetch_single_subchunk(
+                        client,
+                        tenant_id,
+                        dc_id,
+                        doc_id,
+                        access_hash,
+                        &file_reference,
+                        cur_offset,
+                        cur_limit,
+                        priority,
+                        account_idx,
                     ));
+                    cur_offset += cur_limit as i64;
+                    remaining -= cur_limit;
                 }
-                combined.extend_from_slice(&sub);
+                let sub_results = futures::future::try_join_all(sub_tasks).await?;
+                let total_parts = sub_results.len();
+                let mut combined = bytes::BytesMut::with_capacity(limit as usize);
+                for (idx, sub) in sub_results.into_iter().enumerate() {
+                    if idx + 1 < total_parts && sub.len() < sub_limits[idx] as usize {
+                        return Err(format!(
+                            "INCOMPLETE_SUBCHUNK: expected {} bytes at part {}, got {}",
+                            sub_limits[idx],
+                            idx,
+                            sub.len()
+                        ));
+                    }
+                    combined.extend_from_slice(&sub);
+                }
+                combined.freeze()
+            };
+
+            if result.is_empty() {
+                return Err("EMPTY_CHUNK_READ: MTProto returned 0 bytes".to_string());
             }
-            combined.freeze()
-        };
 
-        if result.is_empty() {
-            return Err("EMPTY_CHUNK_READ: MTProto returned 0 bytes".to_string());
+            self.pacer
+                .report_success_scoped(tenant_id, account_idx, result.len())
+                .await;
+            self.cache.insert(key, result.clone()).await;
+            Ok(result)
         }
+        .await;
 
-        self.pacer
-            .report_success_scoped(tenant_id, account_idx, result.len())
-            .await;
-        self.cache.insert(key, result.clone()).await;
-        Ok(result)
+        {
+            let mut map = self.in_flight.lock().await;
+            map.remove(&sf_key);
+        }
+        guard.completed = true;
+        let _ = guard.tx.send(fetch_res.clone());
+        fetch_res
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -615,6 +702,7 @@ impl StreamEngine {
             pacer: Arc::clone(&self.pacer),
             authed_dcs: Arc::clone(&self.authed_dcs),
             auth_locks: Arc::clone(&self.auth_locks),
+            in_flight: Arc::clone(&self.in_flight),
         }
     }
 }

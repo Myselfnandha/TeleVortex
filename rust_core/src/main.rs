@@ -316,14 +316,28 @@ async fn fetch_chunk_handler(
         ));
     }
 
+    let mut healthy_accounts = 0usize;
+    for &idx in &indices {
+        if !state.pacer.is_account_cooling_scoped(&tenant_id, idx).await {
+            healthy_accounts += 1;
+        }
+    }
+
     let prio = match payload.priority.as_deref() {
         Some("high") | Some("player") => StreamPriority::High,
         _ => StreamPriority::Bulk,
     };
+    // When only 1 account is active/healthy, keep all transfers (including seeked Chunk 0)
+    // on a single socket per DC instead of opening an extra express socket.
+    let effective_prio = if healthy_accounts <= 1 {
+        StreamPriority::Bulk
+    } else {
+        prio
+    };
 
     let client = state
         .pool
-        .get_scoped_lane_client(&tenant_id, selected_idx, prio == StreamPriority::High)
+        .get_scoped_lane_client(&tenant_id, selected_idx, effective_prio == StreamPriority::High)
         .await
         .ok_or((
             StatusCode::BAD_REQUEST,
@@ -349,7 +363,7 @@ async fn fetch_chunk_handler(
             file_ref,
             payload.offset,
             payload.limit,
-            prio,
+            effective_prio,
             selected_idx,
         )
         .await;

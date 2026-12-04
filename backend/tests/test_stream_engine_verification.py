@@ -64,8 +64,10 @@ async def test_stream_engine_full_delivery_without_data_loss():
         res = MagicMock()
         offset = getattr(req, "offset", 0)
         limit = getattr(req, "limit", chunk_size)
-        data = chunk_dict.get(offset, b"X" * limit)
-        res.bytes = data[:limit]
+        data = expected_payload[offset : offset + limit]
+        if len(data) < limit:
+            data = data + (b"X" * (limit - len(data)))
+        res.bytes = data
         return res
 
     mock_client._call = mock_call

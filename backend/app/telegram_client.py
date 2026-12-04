@@ -2612,10 +2612,31 @@ class MTProtoSenderPool:
         self._auth_keys: Dict[Any, Any] = {}
         self._last_active: Dict[Any, float] = {}
         self._export_auth_cooldowns: Dict[Tuple[int, int], float] = {}
+        self._dc_circuits: Dict[Tuple[int, int], float] = {}
+        self._dc_failures: Dict[Tuple[int, int], int] = {}
         self._prewarming_keys: Set[Any] = set()
         self._keepalive_task: Optional[asyncio.Task] = None
         self._lock = asyncio.Lock()
         self._create_lock = asyncio.Lock()
+
+    def _is_dc_circuit_open(self, client: Any, dc_id: int) -> bool:
+        key = (id(client), dc_id)
+        until = self._dc_circuits.get(key, 0.0)
+        return time.monotonic() < until
+
+    def _record_dc_failure(self, client: Any, dc_id: int) -> None:
+        key = (id(client), dc_id)
+        fails = self._dc_failures.get(key, 0) + 1
+        self._dc_failures[key] = fails
+        if fails >= 3:
+            backoff_s = min(60.0, 15.0 * (2 ** min(2, fails - 3)))
+            self._dc_circuits[key] = time.monotonic() + backoff_s
+            logger.warning(f"MTProtoPool: Tripped DC {dc_id} circuit breaker for {backoff_s:.0f}s after {fails} consecutive failures")
+
+    def _record_dc_success(self, client: Any, dc_id: int) -> None:
+        key = (id(client), dc_id)
+        self._dc_failures[key] = 0
+        self._dc_circuits.pop(key, None)
 
     def _get_key(self, client: Any, dc_id: int):
         slot = getattr(client, "_turbo_slot", None)
@@ -2711,16 +2732,33 @@ class MTProtoSenderPool:
                 pass
 
     async def _keepalive_loop(self, client):
+        """Pings active idle senders on demand, reaps >120s stale senders, and exits when pool is idle."""
         while True:
             try:
                 await asyncio.sleep(20.0)
                 now = time.time()
                 senders_to_ping = []
+                stale_senders = []
                 async with self._lock:
-                    for key, idles in self._idle_senders.items():
+                    has_senders = any(self._idle_senders.values()) or any(self._active_senders.values())
+                    if not has_senders:
+                        break
+                    for key, idles in list(self._idle_senders.items()):
                         for s in list(idles):
-                            if (now - self._last_active.get(s, 0)) >= 18.0:
+                            idle_for = now - self._last_active.get(s, 0)
+                            if idle_for >= 120.0:
+                                stale_senders.append((key, s))
+                                idles.remove(s)
+                                self._last_active.pop(s, None)
+                            elif idle_for >= 18.0:
                                 senders_to_ping.append((key, s))
+
+                for key, s in stale_senders:
+                    logger.debug(f"MTProtoPool: Reaped >120s idle sender on {key}")
+                    try:
+                        await s.disconnect()
+                    except Exception:
+                        pass
 
                 for key, s in senders_to_ping:
                     base_key = key
@@ -2928,6 +2966,8 @@ class MTProtoSenderPool:
                         client._borrowed_senders.pop(dc_id, None)
 
             if sender is None:
+                if self._is_dc_circuit_open(client, dc_id):
+                    raise RuntimeError(f"DC {dc_id} circuit breaker open; skipping Telethon sender creation")
                 current_dc = getattr(getattr(client, "session", None), "dc_id", None)
                 # Foreign DC fast-path: Check Telethon's borrowed exported sender first ONLY if not already actively leased
                 if current_dc and current_dc != dc_id:
@@ -2939,11 +2979,13 @@ class MTProtoSenderPool:
                         if b_sender and b_sender.is_connected() and not is_in_use:
                             sender = b_sender
                             self._last_active[sender] = time.time()
+                            self._record_dc_success(client, dc_id)
                             logger.debug(f"MTProtoPool: Fast-reused Telethon exported sender for DC {dc_id} (0ms TTFB)")
                     if sender is None and len(self._active_senders.get(key, set())) == 0:
                         try:
                             sender = await asyncio.wait_for(client._borrow_exported_sender(dc_id), timeout=8.0)
                             self._last_active[sender] = time.time()
+                            self._record_dc_success(client, dc_id)
                             logger.info(f"MTProtoPool: Borrowed exported MTProto sender for DC {dc_id}")
                         except Exception as fe:
                             logger.debug(f"Borrow fallback: {fe}")
@@ -2953,6 +2995,7 @@ class MTProtoSenderPool:
             if sender is None:
                 try:
                     sender = await self._create_sender(client, dc_id)
+                    self._record_dc_success(client, dc_id)
                     logger.info(f"MTProtoPool: Connected new parallel MTProto sender for DC {dc_id}")
                 except Exception as ce:
                     err_msg = f"{type(ce).__name__}: {ce}" if str(ce) else type(ce).__name__
@@ -2960,6 +3003,8 @@ class MTProtoSenderPool:
                     current_dc = getattr(getattr(client, "session", None), "dc_id", None)
                     if current_dc and current_dc == dc_id:
                         sender = getattr(client, "_sender", None)
+                        if sender is None:
+                            self._record_dc_failure(client, dc_id)
                     else:
                         try:
                             if hasattr(client, "is_connected") and not client.is_connected():
@@ -2969,8 +3014,10 @@ class MTProtoSenderPool:
                                     pass
                             sender = await asyncio.wait_for(client._borrow_exported_sender(dc_id), timeout=10.0)
                             self._last_active[sender] = time.time()
+                            self._record_dc_success(client, dc_id)
                             logger.info(f"MTProtoPool: Borrowed exported MTProto sender for DC {dc_id}")
                         except Exception as fe:
+                            self._record_dc_failure(client, dc_id)
                             err_f = f"{type(fe).__name__}: {fe}" if str(fe) else type(fe).__name__
                             logger.warning(f"Fallback borrow sender for DC {dc_id} failed: {err_f}")
                             if hasattr(client, "_borrowed_senders") and isinstance(client._borrowed_senders, dict):

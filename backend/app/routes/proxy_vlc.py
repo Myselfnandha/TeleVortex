@@ -116,11 +116,7 @@ def _resolve_vlc_resume_seconds(
     eff_dur = int(stored_dur) if isinstance(stored_dur, (int, float)) and stored_dur > 0 else duration_sec
     raw_pct = prog.get("percent", 0.0) if prog else 0.0
     prog_pct = float(raw_pct) if isinstance(raw_pct, (int, float)) else 0.0
-    raw_byte_off = prog.get("last_byte_offset", 0) if prog else 0
-    byte_off = int(raw_byte_off) if isinstance(raw_byte_off, (int, float)) else 0
 
-    if start_sec <= 0 and byte_off > 0 and eff_dur > 0 and file_size > 0:
-        start_sec = int((byte_off / file_size) * eff_dur)
     near_eof = (eff_dur > 300 and start_sec >= (eff_dur - 90)) or (0 < eff_dur <= 300 and start_sec >= (eff_dur - 15))
     is_finished = bool(prog.get("finished", False)) if prog else False
     if is_finished or prog_pct >= 98.0 or near_eof:
@@ -130,7 +126,7 @@ def _resolve_vlc_resume_seconds(
     return start_sec, resume_sec
 
 
-_DL_URI_RE = re.compile(r"/dl/([^/]+)/(\d+)/([^?]+)")
+_DL_URI_RE = re.compile(r"/dl/([^/]+)/(\d+)(?:/([^?]+))?")
 
 
 def _parse_dl_target_from_uri(uri: str) -> Optional[Tuple[str, int, str]]:
@@ -139,7 +135,7 @@ def _parse_dl_target_from_uri(uri: str) -> Optional[Tuple[str, int, str]]:
     m = _DL_URI_RE.search(uri)
     if not m:
         return None
-    return urllib.parse.unquote(m.group(1)), int(m.group(2)), urllib.parse.unquote(m.group(3))
+    return urllib.parse.unquote(m.group(1)), int(m.group(2)), (urllib.parse.unquote(m.group(3)) if m.group(3) else "")
 
 
 def _extract_playlist_uri_map(node: Any, out: Dict[str, str]) -> Optional[str]:
@@ -214,10 +210,14 @@ async def _persist_vlc_sample(
     sample: Dict[str, Any],
     items_meta: Dict[Tuple[str, int], Dict[str, Any]],
     user_id: Optional[str] = None,
+    allow_backward: bool = False,
+    session_id: Optional[str] = None,
 ) -> None:
     pos_sec = float(sample.get("pos", 0.0))
     dur_sec = float(sample.get("dur", 0.0))
-    if pos_sec < 2.0 or dur_sec <= 0.0:
+    if dur_sec <= 0.0:
+        return
+    if not allow_backward and pos_sec < 2.0:
         return
     meta = items_meta.get(target) or {}
     cid, mid = target
@@ -230,8 +230,28 @@ async def _persist_vlc_sample(
         last_position_seconds=pos_sec,
         duration_seconds=dur_sec,
         file_size=fsize,
+        is_reset=(allow_backward and pos_sec < 1.0),
         user_id=user_id,
+        allow_backward=allow_backward,
+        session_id=session_id,
     )
+
+
+async def _seek_vlc_http(
+    http_client: httpx.AsyncClient,
+    base_url: str,
+    http_password: str,
+    target_sec: int,
+) -> bool:
+    try:
+        resp = await http_client.get(
+            f"{base_url}/requests/status.json",
+            params={"command": "seek", "val": str(int(max(0, target_sec)))},
+            auth=("", http_password),
+        )
+        return resp.status_code == 200
+    except Exception:
+        return False
 
 
 async def _poll_vlc_http_once(
@@ -253,8 +273,8 @@ async def _poll_vlc_http_once(
     pos_sec = round(max(time_val, pos_ratio * length) if (length > 0 and pos_ratio > 0) else time_val, 1)
 
     pl_id = str(st.get("currentplid") or "")
-    uri = playlist_uris.get(pl_id)
-    if not uri:
+    uri = playlist_uris.get(pl_id) if (pl_id and pl_id != "-1") else None
+    if not uri and pl_id != "-1":
         try:
             pl_resp = await http_client.get(f"{base_url}/requests/playlist.json", auth=auth)
             if pl_resp.status_code == 200:
@@ -274,83 +294,179 @@ async def _wait_and_notify_vlc_exit(
     http_port: Optional[int] = None,
     http_password: str = "",
     items_meta: Optional[Dict[Tuple[str, int], Dict[str, Any]]] = None,
+    resume_targets: Optional[Dict[Tuple[str, int], int]] = None,
+    session_id: Optional[str] = None,
 ):
+    import uuid as _uuid_mod
     items_meta = items_meta or {}
+    resume_targets = resume_targets or {}
+    session_id = session_id or f"vlc_{_uuid_mod.uuid4().hex[:10]}"
     default_target = (str(chat_id), int(message_id))
     touched_targets = {default_target}
     last_samples: Dict[Tuple[str, int], Dict[str, Any]] = {}
     last_persisted_at: Dict[Tuple[str, int], float] = {}
     last_persisted_pos: Dict[Tuple[str, int], float] = {}
+    last_seen_pos: Dict[Tuple[str, int], float] = {}
+    last_seen_at: Dict[Tuple[str, int], float] = {}
+    last_states: Dict[Tuple[str, int], str] = {}
+    restored_targets: set[Tuple[str, int]] = set()
+    restore_attempts: Dict[Tuple[str, int], Tuple[int, float]] = {}
     playlist_uris: Dict[str, str] = {}
     active_target: Optional[Tuple[str, int]] = None
     last_emit_at = 0.0
     loop = asyncio.get_running_loop()
 
+    playback_tracker.register_playback_session(default_target[0], default_target[1], session_id, user_id=user_id)
+
     is_live_process = callable(getattr(proc, "poll", None)) and proc.poll() is None
-    if is_live_process and http_port:
-        base_url = f"http://127.0.0.1:{http_port}"
-        async with httpx.AsyncClient(timeout=1.0) as http_client:
-            while proc.poll() is None:
-                await asyncio.sleep(2.5)
-                if proc.poll() is not None:
-                    break
-                try:
-                    polled = await _poll_vlc_http_once(http_client, base_url, http_password, playlist_uris)
-                    if not polled:
-                        continue
-                    state, pos_sec, length, parsed = polled
-                    target = (parsed[0], parsed[1]) if parsed else active_target or default_target
-                    if parsed and parsed[2]:
-                        items_meta.setdefault(target, {})["filename"] = items_meta.get(target, {}).get("filename") or parsed[2]
-                    touched_targets.add(target)
-
-                    # Switching playlist item in batch VLC -> flush prior episode first
-                    if active_target and target != active_target and active_target in last_samples:
-                        await _persist_vlc_sample(active_target, last_samples[active_target], items_meta, user_id=user_id)
-                        await _emit_continue_watching_update(active_target[0], active_target[1], user_id=user_id)
-                        last_persisted_at[active_target] = loop.time()
-
-                    active_target = target
-                    if state in ("playing", "paused") and length > 0:
-                        playback_tracker.mark_player_heartbeat(target[0], target[1], user_id=user_id)
-                        if pos_sec >= 2.0:
-                            last_samples[target] = {
-                                "pos": pos_sec,
-                                "dur": length,
-                                "filename": (items_meta.get(target) or {}).get("filename"),
-                            }
-                            now_t = loop.time()
-                            prev_pos = last_persisted_pos.get(target, -1.0)
-                            prev_t = last_persisted_at.get(target, 0.0)
-                            if state == "paused" or abs(pos_sec - prev_pos) >= 5.0 or (now_t - prev_t) >= 10.0:
-                                await _persist_vlc_sample(target, last_samples[target], items_meta, user_id=user_id)
-                                last_persisted_pos[target] = pos_sec
-                                last_persisted_at[target] = now_t
-                                if (now_t - last_emit_at) >= 15.0:
-                                    await _emit_continue_watching_update(target[0], target[1], user_id=user_id)
-                                    last_emit_at = now_t
-                    elif state == "stopped" and target in last_samples:
-                        sample = last_samples[target]
-                        if sample["dur"] > 0 and (sample["dur"] - sample["pos"]) <= 10.0:
-                            sample["pos"] = sample["dur"]
-                        await _persist_vlc_sample(target, sample, items_meta, user_id=user_id)
-                        last_persisted_at[target] = loop.time()
-                except (httpx.HTTPError, ValueError, OSError):
-                    continue
-
     try:
-        if hasattr(proc, "wait"):
-            await asyncio.to_thread(proc.wait)
-    except Exception:
-        pass
+        if is_live_process and http_port:
+            base_url = f"http://127.0.0.1:{http_port}"
+            async with httpx.AsyncClient(timeout=1.0) as http_client:
+                while proc.poll() is None:
+                    await asyncio.sleep(1.5)
+                    if proc.poll() is not None:
+                        break
+                    try:
+                        polled = await _poll_vlc_http_once(http_client, base_url, http_password, playlist_uris)
+                        if not polled:
+                            continue
+                        state, pos_sec, length, parsed = polled
+                        target = (parsed[0], parsed[1]) if parsed else active_target or default_target
+                        if parsed and parsed[2]:
+                            items_meta.setdefault(target, {})["filename"] = items_meta.get(target, {}).get("filename") or parsed[2]
+                        if target not in touched_targets:
+                            playback_tracker.register_playback_session(target[0], target[1], session_id, user_id=user_id)
+                        touched_targets.add(target)
 
-    for t_key, sample in last_samples.items():
+                        # Switching playlist item in batch VLC -> flush prior episode first
+                        if active_target and target != active_target and active_target in last_samples:
+                            await _persist_vlc_sample(
+                                active_target,
+                                last_samples[active_target],
+                                items_meta,
+                                user_id=user_id,
+                                allow_backward=(active_target in restored_targets),
+                                session_id=session_id,
+                            )
+                            await _emit_continue_watching_update(active_target[0], active_target[1], user_id=user_id)
+                            last_persisted_at[active_target] = loop.time()
+
+                        active_target = target
+                        now_t = loop.time()
+                        prev_state = last_states.get(target, "")
+
+                        if state in ("playing", "paused") and length > 0:
+                            playback_tracker.mark_player_heartbeat(target[0], target[1], user_id=user_id)
+
+                            # Restore last confirmed timestamp after VLC initializes the media
+                            desired_resume = int(resume_targets.get(target, 0) or 0)
+                            if desired_resume > 2 and target not in restored_targets:
+                                if abs(pos_sec - desired_resume) <= 4.0:
+                                    restored_targets.add(target)
+                                else:
+                                    att_cnt, first_att_t = restore_attempts.get(target, (0, now_t))
+                                    if att_cnt < 3 and (att_cnt == 0 or (now_t - first_att_t) >= 1.5 * att_cnt):
+                                        await _seek_vlc_http(http_client, base_url, http_password, desired_resume)
+                                        restore_attempts[target] = (att_cnt + 1, first_att_t)
+                                    if (now_t - first_att_t) < 6.0:
+                                        last_states[target] = state
+                                        continue
+                                    restored_targets.add(target)
+                            else:
+                                restored_targets.add(target)
+
+                            prev_seen_pos = last_seen_pos.get(target)
+                            prev_seen_t = last_seen_at.get(target, now_t)
+                            expected_pos = (
+                                prev_seen_pos + (now_t - prev_seen_t if prev_state == "playing" else 0.0)
+                                if prev_seen_pos is not None
+                                else pos_sec
+                            )
+                            seek_completed = prev_seen_pos is not None and abs(pos_sec - expected_pos) >= 4.0
+
+                            last_seen_pos[target] = pos_sec
+                            last_seen_at[target] = now_t
+                            last_states[target] = state
+
+                            if pos_sec >= 2.0 or (target in restored_targets and seek_completed):
+                                last_samples[target] = {
+                                    "pos": pos_sec,
+                                    "dur": length,
+                                    "filename": (items_meta.get(target) or {}).get("filename"),
+                                }
+                                prev_pos = last_persisted_pos.get(target, -1.0)
+                                prev_t = last_persisted_at.get(target, 0.0)
+                                state_paused_now = (state == "paused" and (prev_state != "paused" or abs(pos_sec - prev_pos) >= 1.0))
+                                if state_paused_now or seek_completed or abs(pos_sec - prev_pos) >= 5.0 or (now_t - prev_t) >= 5.0:
+                                    await _persist_vlc_sample(
+                                        target,
+                                        last_samples[target],
+                                        items_meta,
+                                        user_id=user_id,
+                                        allow_backward=(target in restored_targets),
+                                        session_id=session_id,
+                                    )
+                                    last_persisted_pos[target] = pos_sec
+                                    last_persisted_at[target] = now_t
+                                    if state_paused_now or seek_completed or (now_t - last_emit_at) >= 10.0:
+                                        await _emit_continue_watching_update(target[0], target[1], user_id=user_id)
+                                        last_emit_at = now_t
+                        elif state == "stopped" and target in last_samples:
+                            sample = last_samples[target]
+                            if sample["dur"] > 0 and ((sample["dur"] - sample["pos"]) <= 15.0 or (sample["pos"] / sample["dur"]) >= 0.98):
+                                sample["pos"] = sample["dur"]
+                            await _persist_vlc_sample(
+                                target,
+                                sample,
+                                items_meta,
+                                user_id=user_id,
+                                allow_backward=(target in restored_targets),
+                                session_id=session_id,
+                            )
+                            last_persisted_at[target] = now_t
+                            last_states[target] = state
+                            await _emit_continue_watching_update(target[0], target[1], user_id=user_id)
+                            last_emit_at = now_t
+                        else:
+                            # Buffering / opening / transient state: preserve last confirmed timestamp
+                            last_states[target] = state
+                    except (httpx.HTTPError, ValueError, OSError):
+                        continue
+
         try:
-            await _persist_vlc_sample(t_key, sample, items_meta, user_id=user_id)
+            if hasattr(proc, "wait"):
+                await asyncio.to_thread(proc.wait)
         except Exception:
             pass
-    for cid, mid in touched_targets:
-        await _emit_continue_watching_update(cid, mid, user_id=user_id)
+    finally:
+        for t_key, sample in last_samples.items():
+            try:
+                pos_sec = float(sample.get("pos", 0.0))
+                dur_sec = float(sample.get("dur", 0.0))
+                if dur_sec > 0.0 and ((t_key in restored_targets) or pos_sec >= 2.0):
+                    meta = items_meta.get(t_key) or {}
+                    fname = sample.get("filename") or meta.get("filename") or f"video_{t_key[1]}.mp4"
+                    fsize = int(meta.get("file_size") or 0)
+                    playback_tracker.update_progress(
+                        chat_id=t_key[0],
+                        message_id=t_key[1],
+                        filename=fname,
+                        last_position_seconds=pos_sec,
+                        duration_seconds=dur_sec,
+                        file_size=fsize,
+                        is_reset=((t_key in restored_targets) and pos_sec < 1.0),
+                        user_id=user_id,
+                        allow_backward=(t_key in restored_targets),
+                        session_id=session_id,
+                    )
+            except Exception:
+                pass
+        for cid, mid in touched_targets:
+            try:
+                await _emit_continue_watching_update(cid, mid, user_id=user_id)
+            except Exception:
+                pass
 
 
 def _assert_local_desktop_request(request: Request) -> None:
@@ -448,6 +564,10 @@ async def launch_desktop_vlc(chat_id: str, message_id: int, request: Request, fi
             close_fds=True,
         )
         if hasattr(proc, "wait"):
+            resume_targets = {
+                (str(clean_chat_id), int(message_id)): int(resume_sec),
+                (str(chat_id), int(message_id)): int(resume_sec),
+            }
             spawn_background_task(
                 _wait_and_notify_vlc_exit(
                     proc,
@@ -457,6 +577,7 @@ async def launch_desktop_vlc(chat_id: str, message_id: int, request: Request, fi
                     http_port=http_port,
                     http_password=http_password,
                     items_meta=items_meta,
+                    resume_targets=resume_targets,
                 ),
                 name="vlc_exit_wait",
                 task_logger=logger,
@@ -495,6 +616,7 @@ async def launch_vlc_batch(payload: Dict[str, Any], request: Request):
 
     last_batch_target = None
     items_meta: Dict[Tuple[str, int], Dict[str, Any]] = {}
+    resume_targets: Dict[Tuple[str, int], int] = {}
     queued_count = 0
     for item in items:
         cid = item.get("chat_id")
@@ -527,6 +649,7 @@ async def launch_vlc_batch(payload: Dict[str, Any], request: Request):
 
         prog = await playback_tracker.aget_playback_progress(str(cid), mid_int, user_id=tenant_user_id)
         _, ep_resume_sec = _resolve_vlc_resume_seconds(prog, item_dur, item_size)
+        resume_targets[(str(cid), mid_int)] = int(ep_resume_sec)
         if ep_resume_sec > 2:
             vlc_args.append(f":start-time={ep_resume_sec}")
 
@@ -556,6 +679,7 @@ async def launch_vlc_batch(payload: Dict[str, Any], request: Request):
                     http_port=http_port,
                     http_password=http_password,
                     items_meta=items_meta,
+                    resume_targets=resume_targets,
                 ),
                 name="vlc_batch_exit_wait",
                 task_logger=logger,

@@ -324,6 +324,13 @@ class StreamEngine:
             stream_buffer.retain_chunks(norm_cid, int(message_id), retained_offsets, ttl=30.0, tenant_id=t_uid)
 
         self._active_read_positions[key] = new_offset
+        try:
+            loop = asyncio.get_running_loop()
+            from app.services.rust_bridge import rust_bridge
+            t_cancel = loop.create_task(rust_bridge.cancel_session(str(session_id), gen, tenant_id=t_uid))
+            t_cancel.add_done_callback(lambda t: t.exception() if not t.cancelled() else None)
+        except Exception:
+            pass
         return gen
 
     def abort_message_stream(self, chat_id: Union[str, int], message_id: int, cancel_retained: bool = True, tenant_id: Optional[str] = None):
@@ -758,6 +765,8 @@ class StreamEngine:
                                     priority="high" if (is_emergency or is_head_chunk) else "bulk",
                                     account_idx=cand_idx,
                                     tenant_id=t_uid,
+                                    session_id=str(session_id),
+                                    generation=seek_generation,
                                 ),
                                 timeout=min(rust_timeout, remaining_budget),
                             )
@@ -919,8 +928,12 @@ class StreamEngine:
                     if rec_state == ConnectionState.AUTH_REQUIRED:
                         raise RuntimeError(f"Telegram session revoked on DC {dc_id}")
                     if rec_state == ConnectionState.COOLDOWN:
+                        if stop_event.is_set() or gen_stop_event.is_set():
+                            raise asyncio.CancelledError("Stream aborted")
                         continue
 
+                    if stop_event.is_set() or gen_stop_event.is_set():
+                        raise asyncio.CancelledError("Stream aborted")
                     backoff = min(2.0, 0.2 * (1.5 ** attempt))
                     await asyncio.sleep(backoff)
                     continue
@@ -944,6 +957,8 @@ class StreamEngine:
                         req = GetFileRequest(target_loc, offset=target_offset, limit=target_size)
                         logger.info(f"STREAM [{clean_name}] Switched chunk to healthy alternate client.")
                         continue
+                    if stop_event.is_set() or gen_stop_event.is_set():
+                        raise asyncio.CancelledError("Stream aborted")
                     await asyncio.sleep(wait_time + 0.5)
                     continue
 
@@ -974,6 +989,8 @@ class StreamEngine:
                                 worker_file_locs[id(worker_client)] = ref_info.location
                                 target_loc = ref_info.location
                                 req = GetFileRequest(target_loc, offset=target_offset, limit=target_size)
+                    if stop_event.is_set() or gen_stop_event.is_set():
+                        raise asyncio.CancelledError("Stream aborted")
                     await asyncio.sleep(0.3)
                     continue
 
@@ -1004,6 +1021,8 @@ class StreamEngine:
                         raise
                     else:
                         logger.debug(f"STREAM [{clean_name}] Chunk at {target_offset:,} retry {attempt+1}: {err_str}")
+                    if stop_event.is_set() or gen_stop_event.is_set():
+                        raise asyncio.CancelledError("Stream aborted")
                     await asyncio.sleep(0.4)
 
             raise RuntimeError(f"STREAM [{clean_name}] Chunk at {target_offset:,} failed after 6 attempts")
@@ -1134,10 +1153,10 @@ class StreamEngine:
             except asyncio.CancelledError:
                 task_obj.subscribers.discard(request_id)
                 if not task_obj.subscribers:
-                    is_cand = self.seek_episode_manager.is_candidate_window(norm_cid, message_id, c_offset, chunk_size, tenant_id=str(tenant_id or "default"))
                     is_retained = stream_buffer.is_chunk_retained(norm_cid, message_id, c_offset, tenant_id=t_uid)
                     is_stale = (self.get_seek_generation(norm_cid, message_id, tenant_id=tenant_id, account_id=account_id, session_id=session_id) > getattr(task_obj, "generation", 0))
-                    if not is_retained and (is_stale or (time.time() - task_obj.created_at) > 1.0):
+                    is_head = getattr(task_obj, "priority", 3) == 0
+                    if gen_stop_event.is_set() or is_stale or not (is_retained and is_head):
                         if task_obj.wire_task and not task_obj.wire_task.done():
                             task_obj.wire_task.cancel()
                             self._retained_cleanup_tasks.add(task_obj.wire_task)
@@ -1592,19 +1611,6 @@ class StreamEngine:
                         f"| Wire: Rust={wire_telemetry['chunks_served']} ({wire_telemetry['bytes_delivered_mb']}MB, avg {wire_telemetry['avg_latency_ms']}ms) "
                         f"/ PyFallback={wire_telemetry['python_fallback_chunks']}"
                     )
-                    if is_media_player and bytes_sent >= 2 * 1024 * 1024:
-                        try:
-                            from app.services.playback_tracker import playback_tracker
-                            from app.task_utils import spawn_background_task
-                            spawn_background_task(
-                                playback_tracker.aupdate_byte_progress(
-                                    str(chat_id), message_id, clean_name, start + bytes_sent, file_size, chunk_size=chunk_size, user_id=t_uid
-                                ),
-                                name="byte_progress_tick",
-                                task_logger=logger,
-                            )
-                        except Exception:
-                            pass
 
             elapsed = max(0.01, time.time() - t0)
             avg_speed = (bytes_sent / (1024 * 1024)) / elapsed
@@ -1612,19 +1618,6 @@ class StreamEngine:
                 f"STREAM [{clean_name}] Complete: sent {bytes_sent:,}/{length:,}B "
                 f"in {elapsed:.2f}s ({avg_speed:.2f} MB/s)"
             )
-            if is_media_player and bytes_sent >= 2 * 1024 * 1024:
-                try:
-                    from app.services.playback_tracker import playback_tracker
-                    from app.task_utils import spawn_background_task
-                    spawn_background_task(
-                        playback_tracker.aupdate_byte_progress(
-                            str(chat_id), message_id, clean_name, start + bytes_sent, file_size, chunk_size=chunk_size, user_id=t_uid
-                        ),
-                        name="byte_progress_complete",
-                        task_logger=logger,
-                    )
-                except Exception:
-                    pass
 
         except (ConnectionResetError, BrokenPipeError) as ce:
             elapsed = max(0.01, time.time() - t0)
@@ -1632,19 +1625,6 @@ class StreamEngine:
                 f"STREAM [{clean_name}] Client seek/disconnect at byte {start + bytes_sent:,} "
                 f"(delivered {bytes_sent:,}/{length:,}B in {elapsed:.2f}s)"
             )
-            if is_media_player and bytes_sent >= 2 * 1024 * 1024:
-                try:
-                    from app.services.playback_tracker import playback_tracker
-                    from app.task_utils import spawn_background_task
-                    spawn_background_task(
-                        playback_tracker.aupdate_byte_progress(
-                            str(chat_id), message_id, clean_name, start + bytes_sent, file_size, chunk_size=chunk_size, user_id=t_uid
-                        ),
-                        name="byte_progress_reset",
-                        task_logger=logger,
-                    )
-                except Exception:
-                    pass
             raise
         except asyncio.CancelledError:
             elapsed = max(0.01, time.time() - t0)
@@ -1652,19 +1632,6 @@ class StreamEngine:
                 f"STREAM [{clean_name}] Stream cancelled at byte {start + bytes_sent:,} "
                 f"(delivered {bytes_sent:,}/{length:,}B in {elapsed:.2f}s)"
             )
-            if is_media_player and bytes_sent >= 2 * 1024 * 1024:
-                try:
-                    from app.services.playback_tracker import playback_tracker
-                    from app.task_utils import spawn_background_task
-                    spawn_background_task(
-                        playback_tracker.aupdate_byte_progress(
-                            str(chat_id), message_id, clean_name, start + bytes_sent, file_size, chunk_size=chunk_size, user_id=t_uid
-                        ),
-                        name="byte_progress_cancel",
-                        task_logger=logger,
-                    )
-                except Exception:
-                    pass
             raise
         finally:
             episode.active_subscribers.discard(request_id)
@@ -1693,12 +1660,14 @@ class StreamEngine:
                     p_exc = producer_task.exception()
                     if p_exc:
                         logger.debug(f"STREAM [{clean_name}] Producer task error: {p_exc}")
+            is_superseded = gen_stop_event.is_set() or (
+                self.get_seek_generation(norm_cid, orig_mid, tenant_id=tenant_id, account_id=account_id, session_id=session_id) > seek_generation
+            )
             for wt in list(stream_wire_tasks):
-                if getattr(wt, "_chunk_idx", 1) > 0 and not wt.done():
+                if not wt.done():
                     task_off = getattr(wt, "_chunk_offset", None)
-                    is_cand = self.seek_episode_manager.is_candidate_window(norm_cid, message_id, task_off, chunk_size, tenant_id=str(tenant_id or "default")) if task_off is not None else False
                     is_retained = stream_buffer.is_chunk_retained(norm_cid, message_id, task_off, tenant_id=t_uid) if task_off is not None else False
-                    if not is_cand and not is_retained:
+                    if is_superseded or getattr(wt, "_chunk_idx", 1) > 0 or not is_retained:
                         wt.cancel()
             if media_key in self._active_stream_wire_tasks:
                 for wt in list(stream_wire_tasks):

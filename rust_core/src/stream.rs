@@ -160,6 +160,7 @@ impl ChunkRingCache {
 type AuthedDcKey = (String, usize, i32, bool);
 type AccountSemaphoreMap = HashMap<(String, usize), Arc<Semaphore>>;
 type AuthLockMap = HashMap<AuthedDcKey, Arc<tokio::sync::Mutex<()>>>;
+type SessionGenMap = HashMap<(String, String), (u64, Arc<tokio::sync::Notify>)>;
 type InFlightKey = (ChunkKey, Option<usize>);
 #[derive(Clone)]
 struct InFlightEntry {
@@ -215,6 +216,7 @@ pub struct StreamEngine {
     authed_dcs: Arc<RwLock<std::collections::HashSet<AuthedDcKey>>>,
     auth_locks: Arc<RwLock<AuthLockMap>>,
     in_flight: Arc<tokio::sync::Mutex<InFlightMap>>,
+    session_generations: Arc<RwLock<SessionGenMap>>,
 }
 
 impl StreamEngine {
@@ -239,6 +241,7 @@ impl StreamEngine {
             authed_dcs: Arc::new(RwLock::new(std::collections::HashSet::new())),
             auth_locks: Arc::new(RwLock::new(HashMap::new())),
             in_flight: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+            session_generations: Arc::new(RwLock::new(HashMap::new())),
         }
     }
 
@@ -792,6 +795,70 @@ impl StreamEngine {
         }
     }
 
+    pub async fn register_session_generation(
+        &self,
+        tenant_id: &str,
+        session_id: &str,
+        generation: u64,
+    ) -> Option<Arc<tokio::sync::Notify>> {
+        let key = (tenant_id.to_string(), session_id.to_string());
+        {
+            let map = self.session_generations.read().await;
+            if let Some((cur_gen, notify)) = map.get(&key) {
+                if generation < *cur_gen {
+                    return None;
+                }
+                if generation == *cur_gen {
+                    return Some(Arc::clone(notify));
+                }
+            }
+        }
+        let mut map = self.session_generations.write().await;
+        if map.len() > 512 && !map.contains_key(&key) {
+            map.retain(|_, (_, n)| Arc::strong_count(n) > 1);
+        }
+        if let Some((cur_gen, old_notify)) = map.get(&key) {
+            if generation < *cur_gen {
+                return None;
+            }
+            if generation == *cur_gen {
+                return Some(Arc::clone(old_notify));
+            }
+            old_notify.notify_waiters();
+        }
+        let fresh_notify = Arc::new(tokio::sync::Notify::new());
+        map.insert(key, (generation, Arc::clone(&fresh_notify)));
+        Some(fresh_notify)
+    }
+
+    pub async fn cancel_session_before(
+        &self,
+        tenant_id: &str,
+        session_id: &str,
+        min_generation: u64,
+    ) {
+        let key = (tenant_id.to_string(), session_id.to_string());
+        let mut map = self.session_generations.write().await;
+        if let Some((cur_gen, old_notify)) = map.get(&key) {
+            if min_generation <= *cur_gen {
+                return;
+            }
+            old_notify.notify_waiters();
+        }
+        map.insert(key, (min_generation, Arc::new(tokio::sync::Notify::new())));
+    }
+
+    pub async fn is_session_generation_obsolete(
+        &self,
+        tenant_id: &str,
+        session_id: &str,
+        generation: u64,
+    ) -> bool {
+        let key = (tenant_id.to_string(), session_id.to_string());
+        let map = self.session_generations.read().await;
+        matches!(map.get(&key), Some((cur_gen, _)) if generation < *cur_gen)
+    }
+
     fn clone_ref(&self) -> Self {
         Self {
             cache: Arc::clone(&self.cache),
@@ -803,6 +870,7 @@ impl StreamEngine {
             authed_dcs: Arc::clone(&self.authed_dcs),
             auth_locks: Arc::clone(&self.auth_locks),
             in_flight: Arc::clone(&self.in_flight),
+            session_generations: Arc::clone(&self.session_generations),
         }
     }
 }
@@ -850,5 +918,43 @@ mod tests {
             .expect("64KB probe inside page 1 must hit cache");
         assert_eq!(sub.len(), 65536);
         assert!(sub.iter().all(|&b| b == 2));
+    }
+
+    #[tokio::test]
+    async fn test_session_generation_cancellation_notifies_and_rejects_stale() {
+        let pacer = Arc::new(AntiBanPacer::new(10.0, 20.0));
+        let engine = StreamEngine::new(pacer, 8);
+        let notify_gen1 = engine
+            .register_session_generation("default", "sess_a", 1)
+            .await
+            .expect("gen 1 must register");
+        let notified = notify_gen1.notified();
+        tokio::pin!(notified);
+
+        // Registering gen 2 must wake gen 1 waiter and mark gen 1 obsolete
+        let _notify_gen2 = engine
+            .register_session_generation("default", "sess_a", 2)
+            .await
+            .expect("gen 2 must register");
+        notified.await;
+        assert!(
+            engine
+                .is_session_generation_obsolete("default", "sess_a", 1)
+                .await
+        );
+        assert!(
+            engine
+                .register_session_generation("default", "sess_a", 1)
+                .await
+                .is_none()
+        );
+
+        // Explicit cancel_session_before(3) must mark gen 2 obsolete
+        engine.cancel_session_before("default", "sess_a", 3).await;
+        assert!(
+            engine
+                .is_session_generation_obsolete("default", "sess_a", 2)
+                .await
+        );
     }
 }

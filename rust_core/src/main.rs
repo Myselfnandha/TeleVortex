@@ -101,6 +101,17 @@ struct FetchChunkRequest {
     priority: Option<String>,
     account_idx: Option<usize>,
     tenant_id: Option<String>,
+    #[serde(default)]
+    session_id: Option<String>,
+    #[serde(default)]
+    generation: Option<u64>,
+}
+
+#[derive(Deserialize)]
+struct CancelStreamRequest {
+    session_id: String,
+    min_generation: u64,
+    tenant_id: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -407,6 +418,25 @@ async fn fetch_chunk_handler(
             format!("Client unavailable for account index {selected_idx}"),
         ))?;
 
+    let cancel_notify = if let (Some(ref sess_id), Some(req_gen)) = (&payload.session_id, payload.generation) {
+        match state
+            .stream_engine
+            .register_session_generation(&tenant_id, sess_id, req_gen)
+            .await
+        {
+            Some(notify) => Some((sess_id.clone(), req_gen, notify)),
+            None => {
+                state.chunks_cancelled.fetch_add(1, Ordering::Relaxed);
+                return Err((
+                    StatusCode::CONFLICT,
+                    format!("Stream request superseded (session={sess_id}, gen={req_gen})"),
+                ));
+            }
+        }
+    } else {
+        None
+    };
+
     state.chunks_requested.fetch_add(1, Ordering::Relaxed);
     state.chunks_in_flight.fetch_add(1, Ordering::Relaxed);
     let mut guard = InFlightGuard {
@@ -415,21 +445,35 @@ async fn fetch_chunk_handler(
     };
 
     let t0 = std::time::Instant::now();
-    let res = state
-        .stream_engine
-        .fetch_chunk(
-            &client,
-            &tenant_id,
-            payload.dc_id,
-            payload.doc_id,
-            payload.access_hash,
-            file_ref,
-            payload.offset,
-            payload.limit,
-            effective_prio,
-            selected_idx,
-        )
-        .await;
+    let fetch_fut = state.stream_engine.fetch_chunk(
+        &client,
+        &tenant_id,
+        payload.dc_id,
+        payload.doc_id,
+        payload.access_hash,
+        file_ref,
+        payload.offset,
+        payload.limit,
+        effective_prio,
+        selected_idx,
+    );
+    let res = if let Some((sess_id, req_gen, notify)) = cancel_notify {
+        tokio::pin!(fetch_fut);
+        loop {
+            tokio::select! {
+                r = &mut fetch_fut => break r,
+                _ = notify.notified() => {
+                    if state.stream_engine.is_session_generation_obsolete(&tenant_id, &sess_id, req_gen).await {
+                        state.chunks_cancelled.fetch_add(1, Ordering::Relaxed);
+                        guard.finished = true;
+                        return Err((StatusCode::CONFLICT, "Stream request cancelled by newer seek".to_string()));
+                    }
+                }
+            }
+        }
+    } else {
+        fetch_fut.await
+    };
     guard.finished = true;
 
     let bytes = match res {
@@ -473,6 +517,18 @@ async fn fetch_chunk_handler(
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
 
     Ok(resp)
+}
+
+async fn cancel_stream_handler(
+    State(state): State<Arc<AppState>>,
+    Json(payload): Json<CancelStreamRequest>,
+) -> impl IntoResponse {
+    let tenant_id = normalize_tenant_id(payload.tenant_id.as_deref());
+    state
+        .stream_engine
+        .cancel_session_before(&tenant_id, &payload.session_id, payload.min_generation)
+        .await;
+    Json(serde_json::json!({ "success": true }))
 }
 
 async fn prewarm_handler(
@@ -738,6 +794,7 @@ pub fn build_router(app_state: Arc<AppState>) -> Router {
         .route("/session/register", post(register_session_handler))
         .route("/session/unregister", post(unregister_session_handler))
         .route("/stream/chunk", post(fetch_chunk_handler))
+        .route("/stream/cancel", post(cancel_stream_handler))
         .route("/stream/prewarm", post(prewarm_handler))
         .route("/upload/part", post(upload_part_handler))
         .route("/safety/report_flood", post(report_flood_handler))
@@ -832,6 +889,8 @@ mod tests {
                 priority: None,
                 account_idx: None,
                 tenant_id: Some("tenant_1".to_string()),
+                session_id: None,
+                generation: None,
             }),
         )
         .await;
@@ -849,6 +908,8 @@ mod tests {
                 priority: None,
                 account_idx: None,
                 tenant_id: Some("tenant_1".to_string()),
+                session_id: None,
+                generation: None,
             }),
         )
         .await;

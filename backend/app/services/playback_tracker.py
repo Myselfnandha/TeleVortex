@@ -105,6 +105,7 @@ def _format_record(row_dict: Dict[str, Any]) -> Dict[str, Any]:
 class PlaybackTracker:
     def __init__(self):
         self._player_heartbeats: Dict[Tuple[str, str, int], float] = {}
+        self._session_watermarks: Dict[Tuple[str, str, int], Tuple[str, float]] = {}
         self._init_db()
 
     def _get_connection(self) -> sqlite3.Connection:
@@ -112,6 +113,35 @@ class PlaybackTracker:
         conn.execute("PRAGMA busy_timeout=10000;")
         conn.row_factory = sqlite3.Row
         return conn
+
+    def register_playback_session(
+        self,
+        chat_id: str,
+        message_id: int,
+        session_id: str,
+        started_at: Optional[float] = None,
+        user_id: Optional[Any] = None,
+    ) -> float:
+        """Registers the active playback session for a media item to reject stale updates from older sessions."""
+        ts = float(started_at if started_at is not None else time.monotonic())
+        key = (_norm_user_id(user_id), _canonicalize_chat_id(chat_id), int(message_id))
+        cur = self._session_watermarks.get(key)
+        if cur is None or ts >= cur[1]:
+            self._session_watermarks[key] = (str(session_id), ts)
+        return self._session_watermarks[key][1]
+
+    def is_stale_session(
+        self,
+        chat_id: str,
+        message_id: int,
+        session_id: Optional[str],
+        user_id: Optional[Any] = None,
+    ) -> bool:
+        if not session_id:
+            return False
+        key = (_norm_user_id(user_id), _canonicalize_chat_id(chat_id), int(message_id))
+        cur = self._session_watermarks.get(key)
+        return cur is not None and cur[0] != str(session_id)
 
     def mark_player_heartbeat(self, chat_id: str, message_id: int, user_id: Optional[Any] = None) -> None:
         """Records an active exact-time player heartbeat so background byte-inference does not clobber it."""
@@ -211,12 +241,16 @@ class PlaybackTracker:
         last_byte_offset: int = 0,
         is_reset: bool = False,
         user_id: Optional[Any] = None,
+        allow_backward: bool = False,
+        session_id: Optional[str] = None,
     ):
         """Updates playback position, chunk index, and calculates progress percentage."""
         if not filename or filename == "thumb":
             return
 
         uid = _norm_user_id(user_id)
+        if self.is_stale_session(chat_id, message_id, session_id, user_id=uid):
+            return
         prefix = _record_prefix(uid)
         canonical_cid = _canonicalize_chat_id(chat_id)
         record_id = f"{prefix}{canonical_cid}_{message_id}"
@@ -263,12 +297,14 @@ class PlaybackTracker:
                     file_size = CASE WHEN excluded.file_size > 0 THEN excluded.file_size ELSE playback_history.file_size END,
                     last_position_seconds = CASE
                         WHEN ? THEN 0.0
+                        WHEN ? THEN excluded.last_position_seconds
                         WHEN excluded.last_position_seconds > 0 AND NOT (excluded.last_position_seconds <= 10.0 AND playback_history.last_position_seconds >= 30.0) THEN excluded.last_position_seconds
                         ELSE playback_history.last_position_seconds
                     END,
                     duration_seconds = CASE WHEN excluded.duration_seconds > 0 THEN excluded.duration_seconds ELSE playback_history.duration_seconds END,
                     progress_percent = CASE
                         WHEN ? THEN 0.0
+                        WHEN ? THEN excluded.progress_percent
                         WHEN excluded.progress_percent > 0 AND NOT (excluded.last_position_seconds <= 10.0 AND playback_history.last_position_seconds >= 30.0) THEN excluded.progress_percent
                         ELSE playback_history.progress_percent
                     END,
@@ -283,7 +319,9 @@ class PlaybackTracker:
                 series_title, season_num, episode_num, thumbnail_url,
                 last_chunk_index, last_byte_offset,
                 1 if is_reset else 0,
-                1 if is_reset else 0
+                1 if allow_backward else 0,
+                1 if is_reset else 0,
+                1 if allow_backward else 0,
             ))
             conn.commit()
 
@@ -500,11 +538,15 @@ class PlaybackTracker:
         last_byte_offset: int = 0,
         is_reset: bool = False,
         user_id: Optional[Any] = None,
+        allow_backward: bool = False,
+        session_id: Optional[str] = None,
     ):
         if not filename or filename == "thumb":
             return
 
         uid = _norm_user_id(user_id)
+        if self.is_stale_session(chat_id, message_id, session_id, user_id=uid):
+            return
         prefix = _record_prefix(uid)
         canonical_cid = _canonicalize_chat_id(chat_id)
         record_id = f"{prefix}{canonical_cid}_{message_id}"
@@ -550,12 +592,14 @@ class PlaybackTracker:
                     file_size = CASE WHEN excluded.file_size > 0 THEN excluded.file_size ELSE playback_history.file_size END,
                     last_position_seconds = CASE
                         WHEN ? THEN 0.0
+                        WHEN ? THEN excluded.last_position_seconds
                         WHEN excluded.last_position_seconds > 0 AND NOT (excluded.last_position_seconds <= 10.0 AND playback_history.last_position_seconds >= 30.0) THEN excluded.last_position_seconds
                         ELSE playback_history.last_position_seconds
                     END,
                     duration_seconds = CASE WHEN excluded.duration_seconds > 0 THEN excluded.duration_seconds ELSE playback_history.duration_seconds END,
                     progress_percent = CASE
                         WHEN ? THEN 0.0
+                        WHEN ? THEN excluded.progress_percent
                         WHEN excluded.progress_percent > 0 AND NOT (excluded.last_position_seconds <= 10.0 AND playback_history.last_position_seconds >= 30.0) THEN excluded.progress_percent
                         ELSE playback_history.progress_percent
                     END,
@@ -570,7 +614,9 @@ class PlaybackTracker:
                 series_title, season_num, episode_num, thumbnail_url,
                 last_chunk_index, last_byte_offset,
                 1 if is_reset else 0,
-                1 if is_reset else 0
+                1 if allow_backward else 0,
+                1 if is_reset else 0,
+                1 if allow_backward else 0,
             ))
             await db.commit()
 

@@ -806,7 +806,8 @@ async def handle_proxy_download(
     if not playback_session_id:
         req_client_host = getattr(getattr(request, "client", None), "host", "127.0.0.1") or "127.0.0.1"
         norm_client_host = "127.0.0.1" if req_client_host in ("::1", "localhost", "testclient", "testserver") else req_client_host
-        ua_fingerprint = hashlib.sha256(f"{user_agent}_{norm_client_host}_{tenant_id}".encode("utf-8")).hexdigest()[:16]
+        grant_scope = hashlib.sha256(grant_token.encode("utf-8")).hexdigest()[:8] if grant_token else ""
+        ua_fingerprint = hashlib.sha256(f"{user_agent}_{norm_client_host}_{tenant_id}_{grant_scope}".encode("utf-8")).hexdigest()[:16]
         playback_session_id = f"sess_{ua_fingerprint}"
 
     req_id = f"req_{uuid.uuid4().hex[:8]}"
@@ -826,6 +827,7 @@ async def handle_proxy_download(
     if curr_task and is_media_player and is_playback_stream:
         # RC-001: Only cancel genuinely superseded PLAYBACK streams within this tenant/account/session.
         # Concurrent metadata probes and independent players must coexist independently.
+        superseded_any = False
         for sk, old_h in list(_ACTIVE_STREAM_ITERS.items()):
             if (
                 len(sk) >= 6
@@ -837,6 +839,7 @@ async def handle_proxy_download(
                 and sk[5] != req_id
             ):
                 if getattr(old_h, "is_playback_stream", False):
+                    superseded_any = True
                     logger.info(
                         f"STREAM [{clean_name}] Cancelling superseded playback stream at offset {getattr(old_h, 'start', 0):,} "
                         f"(superseded by request at {start:,}, tenant={tenant_id}, session={playback_session_id}, req={req_id})"
@@ -848,7 +851,7 @@ async def handle_proxy_download(
                         from app.task_utils import spawn_background_task
                         spawn_background_task(_safe_drain_task(old_h.task), name="drain_superseded_stream", task_logger=logger)
                     _ACTIVE_STREAM_TASKS.pop(sk, None)
-        if start > 0:
+        if start > 0 or superseded_any:
             stream_engine.advance_seek_generation(
                 norm_chat_id, message_id, start,
                 tenant_id=tenant_id, account_id=account_id, session_id=playback_session_id
@@ -916,6 +919,7 @@ async def handle_proxy_download(
             logger.debug(f"Stream wrapper notice for {clean_name}: {e}")
             return
         finally:
+            stop_event.set()
             # RC-004 Safe & Complete Teardown:
             # - AGEN_CREATED: instantiated but never entered
             # - AGEN_SUSPENDED: suspended at yield (e.g. after loop break or external task cancellation)

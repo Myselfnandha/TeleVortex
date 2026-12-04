@@ -596,6 +596,8 @@ class RustBridge:
         priority: str = "high",
         account_idx: Optional[int] = None,
         tenant_id: Optional[str] = None,
+        session_id: Optional[str] = None,
+        generation: Optional[int] = None,
     ) -> Optional[bytes]:
         if self._is_account_circuit_open(tenant_id, account_idx):
             return None
@@ -618,6 +620,10 @@ class RustBridge:
             payload["account_idx"] = account_idx
         if tenant_id and str(tenant_id).strip() not in ("", "default", "None"):
             payload["tenant_id"] = str(tenant_id).strip()
+        if session_id:
+            payload["session_id"] = str(session_id)
+        if generation is not None:
+            payload["generation"] = int(generation)
 
         self.chunks_requested += 1
         t0 = time.time()
@@ -636,6 +642,9 @@ class RustBridge:
                 self.last_latency_ms = duration_ms
                 self.total_latency_ms += duration_ms
                 return data
+            if resp.status_code == 409:
+                self.chunks_cancelled += 1
+                return None
             self.chunks_failed += 1
             err_text = resp.text
             if resp.status_code == 401:
@@ -684,6 +693,9 @@ class RustBridge:
                 self.trip_circuit(3.0)
             logger.warning("Rust stream_chunk timeout")
         except Exception as e:
+            if resp.status_code == 409:
+                self.chunks_cancelled += 1
+                return None
             self.chunks_failed += 1
             if "FILE_REFERENCE_EXPIRED" in str(e):
                 raise
@@ -697,6 +709,29 @@ class RustBridge:
                         self._schedule_session_registration()
             logger.warning(f"Rust stream_chunk error: {type(e).__name__} ({e or 'timeout'})")
         return None
+
+    async def cancel_session(
+        self,
+        session_id: str,
+        min_generation: int,
+        tenant_id: Optional[str] = None,
+    ) -> bool:
+        if not session_id or getattr(self, "_token_mismatch", False):
+            return False
+        if time.monotonic() < getattr(self, "_circuit_broken_until", 0.0):
+            return False
+        payload: Dict[str, Any] = {
+            "session_id": str(session_id),
+            "min_generation": int(min_generation),
+        }
+        if tenant_id and str(tenant_id).strip() not in ("", "default", "None"):
+            payload["tenant_id"] = str(tenant_id).strip()
+        try:
+            client = self._get_client()
+            resp = await client.post("/api/stream/cancel", json=payload, timeout=1.0)
+            return resp.status_code == 200
+        except Exception:
+            return False
 
     async def prewarm(
         self,
@@ -723,6 +758,10 @@ class RustBridge:
         }
         if tenant_id and str(tenant_id).strip() not in ("", "default", "None"):
             payload["tenant_id"] = str(tenant_id).strip()
+        if session_id:
+            payload["session_id"] = str(session_id)
+        if generation is not None:
+            payload["generation"] = int(generation)
 
         try:
             client = self._get_client()

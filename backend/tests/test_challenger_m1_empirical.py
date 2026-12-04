@@ -5,7 +5,7 @@ import asyncio
 import uuid
 import pytest
 from pathlib import Path
-from playwright.sync_api import sync_playwright
+sync_playwright = pytest.importorskip("playwright.sync_api").sync_playwright
 from sqlalchemy import select
 from app.db.session import get_sessionmaker
 from app.db.models.user import AppUser

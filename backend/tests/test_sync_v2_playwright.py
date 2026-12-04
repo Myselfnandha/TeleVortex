@@ -19,7 +19,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
-from playwright.sync_api import sync_playwright
+sync_playwright = pytest.importorskip("playwright.sync_api").sync_playwright
 from telethon import events, utils as tg_utils
 from telethon.tl.types import Channel, PeerChannel, PeerUser, User
 import uvicorn

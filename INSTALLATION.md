@@ -35,10 +35,9 @@ Download the package for your platform from [GitHub Releases](https://github.com
 - **VLC Detection**: Automatically locates `vlc.exe` on `PATH` or in standard `Program Files\VideoLAN\VLC` directories.
 - *Note*: Native Windows ARM64 PyInstaller bundles are not currently built in CI due to upstream native Python dependency wheel constraints; x86_64 builds run on Windows 11 ARM64 via emulation.
 
-### macOS (`x86_64` Intel / Apple Silicon via Rosetta 2, native `arm64` build script)
+### macOS (`arm64` Apple Silicon & `x86_64` Intel)
 
-- Download `TeleVortex-*-macos-x86_64.dmg` and drag `TeleVortex.app` to **Applications** (runs on Intel Macs and on Apple Silicon Macs via Rosetta 2).
-- *Note*: Prebuilt native Apple Silicon (`arm64`) DMGs are omitted when GitHub-hosted ARM64 macOS runners (`macos-15` / `macos-latest`) lack runner capacity. On Apple Silicon hardware, you can build a native `.dmg` directly via `./packaging/macos/build_macos_bundle.sh 1.1.0 arm64 aarch64-apple-darwin` or run the `linux/arm64` Docker image.
+- Open `TeleVortex-*-macos-arm64.dmg` (Apple Silicon) or `TeleVortex-*-macos-x86_64.dmg` (Intel) and drag `TeleVortex.app` to **Applications**.
 - **Unsigned Build Notice**: Release `.app`/`.dmg` packages are not notarized with an Apple Developer ID certificate. On first launch, right-click `TeleVortex.app` -> **Open**, or run:
   ```bash
   xattr -dr com.apple.quarantine /Applications/TeleVortex.app

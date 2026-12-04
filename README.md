@@ -16,7 +16,7 @@
   - Optional LAN device pairing via short-lived 6-digit codes in Settings.
   - No subscriptions, telemetry, ads, or artificial speed/feature locks.
 - **Telegram Cinema, Uploader & Sniffer**: Browse channels and Saved Messages, stream with subtitles and multi-stage thumbnails, queue multi-account turbo uploads, and recover automatically from transient MTProto drops (`ACRM`).
-- **Cross-Platform**: Linux (`.AppImage`, `.deb`, `PKGBUILD`, portable `.tar.gz`, systemd user unit), Windows (`.exe` installer & portable `.zip`), macOS (`.dmg`/`.app` for Intel / Rosetta 2 + native Apple Silicon build script), Android (`.apk`), and multi-arch Docker (`linux/amd64`, `linux/arm64`).
+- **Cross-Platform**: Linux (`.AppImage`, `.deb`, `PKGBUILD`, portable `.tar.gz`, systemd user unit), Windows (`.exe` installer & portable `.zip`), macOS (`.dmg`/`.app` for Apple Silicon & Intel), Android (`.apk`), and multi-arch Docker (`linux/amd64`, `linux/arm64`).
 
 ## Quick Start
 

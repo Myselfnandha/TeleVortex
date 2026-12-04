@@ -3,6 +3,7 @@ import uuid
 import time
 import asyncio
 import hashlib
+from typing import Tuple
 import pytest
 from unittest.mock import MagicMock, AsyncMock, patch
 from telethon import errors

@@ -638,14 +638,14 @@ async def launch_vlc_batch(payload: Dict[str, Any], request: Request):
     """
     _assert_local_desktop_request(request)
 
-    vlc_bin = _find_vlc_binary()
-    if not vlc_bin:
-        raise HTTPException(status_code=503, detail="VLC is not installed or not available on PATH.")
-
     items = payload.get("items", [])
     title = payload.get("title", "Season Binge")
     if not items:
         raise HTTPException(status_code=400, detail="No video items provided for batch playback.")
+
+    vlc_bin = _find_vlc_binary()
+    if not vlc_bin:
+        raise HTTPException(status_code=503, detail="VLC is not installed or not available on PATH.")
 
     principal = getattr(getattr(request, "state", None), "principal", None)
     tenant_user_id = str(principal.user_id) if principal else None

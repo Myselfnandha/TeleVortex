@@ -10,7 +10,7 @@ import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
-from typing import List, Optional, Union, Any, Dict, NoReturn, Tuple
+from typing import List, Optional, Union, Any, Dict, NoReturn, Tuple, Iterable
 from urllib.parse import parse_qs, urlparse
 from pydantic import BaseModel, Field
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Request, UploadFile

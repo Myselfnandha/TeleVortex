@@ -42,15 +42,21 @@ class LanPairRequest(BaseModel):
     code: str
 
 
-def _set_app_auth_cookie(response: Response, request: Request, token_value: str) -> None:
+def _set_app_auth_cookie(
+    response: Response,
+    request: Request,
+    token_value: str,
+    cookie_name: str = "tg_api_token",
+    max_age: int = 31536000,
+) -> None:
     is_https = (
         request.url.scheme == "https"
         or request.headers.get("x-forwarded-proto", "").lower() == "https"
     )
     response.set_cookie(
-        key="tg_api_token",
+        key=cookie_name,
         value=token_value,
-        max_age=31536000,
+        max_age=max_age,
         path="/",
         httponly=True,
         samesite="lax",
@@ -102,8 +108,9 @@ async def create_lan_pair_code(request: Request, _auth: bool = Depends(verify_ad
 
 @router.post("/lan/pair")
 async def pair_lan_device(body: LanPairRequest, request: Request, response: Response):
-    """Exchanges a one-time 6-digit LAN pairing code for an HttpOnly session cookie."""
+    """Exchanges a one-time 6-digit LAN pairing code for an individually scoped, revocable HttpOnly device cookie."""
     from app.auth import API_AUTH_TOKEN
+    from app.services.lan_devices import issue_device_token, DEFAULT_DEVICE_TTL_SECS
     client_ip = _get_client_ip(request)
     now = time.time()
 
@@ -135,8 +142,34 @@ async def pair_lan_device(body: LanPairRequest, request: Request, response: Resp
     _lan_pair_codes.pop(matched_code, None)
     _failed_attempts.pop(client_ip, None)
     await asyncio.sleep(0.25)
-    _set_app_auth_cookie(response, request, API_AUTH_TOKEN)
-    return {"success": True, "message": "LAN device paired successfully."}
+
+    ua = (request.headers.get("user-agent") or "LAN Browser").split("(")[0].strip()
+    label = f"{ua} ({client_ip})"
+    device_token, device_meta = issue_device_token(label=label, ip=client_ip)
+    _set_app_auth_cookie(
+        response,
+        request,
+        device_token,
+        cookie_name="tg_lan_device",
+        max_age=DEFAULT_DEVICE_TTL_SECS,
+    )
+    return {"success": True, "message": "LAN device paired successfully.", "device": device_meta}
+
+
+@router.get("/lan/devices")
+async def get_lan_devices(_auth: bool = Depends(verify_admin_auth)):
+    """Lists paired LAN devices and their revocation status."""
+    from app.services.lan_devices import list_devices
+    return {"devices": list_devices()}
+
+
+@router.post("/lan/devices/{device_id}/revoke")
+async def revoke_lan_device(device_id: str, _auth: bool = Depends(verify_admin_auth)):
+    """Immediately revokes a specific paired LAN device credential."""
+    from app.services.lan_devices import revoke_device
+    if not revoke_device(device_id):
+        raise HTTPException(status_code=404, detail="LAN device not found.")
+    return {"success": True, "device_id": device_id}
 
 
 @router.post("/device/login")

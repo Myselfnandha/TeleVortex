@@ -248,6 +248,18 @@ class ApiService {
     });
   }
 
+  async listLanDevices(): Promise<{
+    devices: Array<{ device_id: string; label: string; ip: string; created_at: number; expires_at: number; revoked: boolean }>;
+  }> {
+    return this.request('/api/auth/lan/devices');
+  }
+
+  async revokeLanDevice(deviceId: string): Promise<{ success: boolean; device_id: string }> {
+    return this.request(`/api/auth/lan/devices/${encodeURIComponent(deviceId)}/revoke`, {
+      method: 'POST',
+    });
+  }
+
   // Auth endpoints
   async getAuthStatus(): Promise<AuthStatus> {
     return this.request<AuthStatus>('/api/auth/status');

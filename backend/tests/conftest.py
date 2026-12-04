@@ -8,26 +8,30 @@ import pytest
 
 @pytest.fixture(scope="session", autouse=True)
 def _isolate_test_settings_store(tmp_path_factory: pytest.TempPathFactory):
-    """Redirect app.config DB_PATH and ENV_FILE into a temporary pytest directory."""
+    """Redirect app.config DB_PATH, DATA_DIR and ENV_FILE into a temporary pytest directory."""
     import app.config as cfg
+    import app.auth as auth_mod
 
     orig_db = getattr(cfg, "DB_PATH", None)
     orig_env = getattr(cfg, "ENV_FILE", None)
+    orig_data = getattr(cfg, "DATA_DIR", None)
 
     tmp_dir: Path = tmp_path_factory.mktemp("tg_suite_test_state")
     test_db = tmp_dir / "history.db"
     test_env = tmp_dir / ".env"
-
-    if orig_env and Path(orig_env).exists():
-        shutil.copy2(orig_env, test_env)
-    else:
-        test_env.write_text("", encoding="utf-8")
+    test_env.write_text("", encoding="utf-8")
 
     cfg.DB_PATH = test_db
     cfg.ENV_FILE = test_env
+    cfg.DATA_DIR = tmp_dir
+    cfg.ENABLE_LEGACY_LOOPBACK = True
+    cfg.MULTI_TENANT_STREAMING_ENABLED = False
+    auth_mod.API_AUTH_TOKEN = ""
+    auth_mod.ENABLE_API_AUTH = False
     # Reset module-level env mutations from collection-time test files (e.g. test_milestone_3_suite.py)
     os.environ["MULTI_TENANT_STREAMING_ENABLED"] = "false"
     os.environ["ENABLE_LEGACY_LOOPBACK"] = "true"
+    os.environ.pop("API_AUTH_TOKEN", None)
     try:
         yield
     finally:
@@ -35,17 +39,22 @@ def _isolate_test_settings_store(tmp_path_factory: pytest.TempPathFactory):
             cfg.DB_PATH = orig_db
         if orig_env is not None:
             cfg.ENV_FILE = orig_env
+        if orig_data is not None:
+            cfg.DATA_DIR = orig_data
 
 
 @pytest.fixture(autouse=True)
 def _restore_runtime_config_defaults():
     """Restore runtime boolean feature flags and env vars mutated inside individual tests."""
     import app.config as cfg
+    import app.auth as auth_mod
 
     prev_turbo = cfg.ENABLE_MULTI_ACCOUNT_TURBO
     prev_adaptive = cfg.ADAPTIVE_MULTI_TURBO_ENABLED
     prev_mt = cfg.MULTI_TENANT_STREAMING_ENABLED
     prev_loopback = cfg.ENABLE_LEGACY_LOOPBACK
+    prev_tok = auth_mod.API_AUTH_TOKEN
+    prev_enable_auth = auth_mod.ENABLE_API_AUTH
     prev_env_mt = os.environ.get("MULTI_TENANT_STREAMING_ENABLED")
     prev_env_lb = os.environ.get("ENABLE_LEGACY_LOOPBACK")
     try:
@@ -55,6 +64,8 @@ def _restore_runtime_config_defaults():
         cfg.ADAPTIVE_MULTI_TURBO_ENABLED = prev_adaptive
         cfg.MULTI_TENANT_STREAMING_ENABLED = prev_mt
         cfg.ENABLE_LEGACY_LOOPBACK = prev_loopback
+        auth_mod.API_AUTH_TOKEN = prev_tok
+        auth_mod.ENABLE_API_AUTH = prev_enable_auth
         if prev_env_mt is None:
             os.environ.pop("MULTI_TENANT_STREAMING_ENABLED", None)
         else:

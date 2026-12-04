@@ -122,25 +122,27 @@ def verify_socket_auth(environ: dict, auth: Any = None) -> bool:
 
     # 1. Socket.IO auth dict
     import hmac
+    from app.services.lan_devices import verify_device_token
     if isinstance(auth, dict):
         tok = str(auth.get("token") or auth.get("apiKey") or "")
-        if tok and hmac.compare_digest(tok, API_AUTH_TOKEN):
+        if tok and (hmac.compare_digest(tok, API_AUTH_TOKEN) or verify_device_token(tok) is not None):
             return True
 
     # 2. Query parameter
     qs = parse_qs(environ.get("QUERY_STRING", ""))
     tokens = qs.get("token", [])
     for tok in tokens:
-        if hmac.compare_digest(tok, API_AUTH_TOKEN):
+        if hmac.compare_digest(tok, API_AUTH_TOKEN) or verify_device_token(tok) is not None:
             return True
 
     # 3. HTTP headers
     auth_header = environ.get("HTTP_AUTHORIZATION", "")
     if auth_header.startswith("Bearer "):
-        if hmac.compare_digest(auth_header[7:].strip(), API_AUTH_TOKEN):
+        tok = auth_header[7:].strip()
+        if hmac.compare_digest(tok, API_AUTH_TOKEN) or verify_device_token(tok) is not None:
             return True
     x_key = environ.get("HTTP_X_API_KEY", "").strip()
-    if x_key and hmac.compare_digest(x_key, API_AUTH_TOKEN):
+    if x_key and (hmac.compare_digest(x_key, API_AUTH_TOKEN) or verify_device_token(x_key) is not None):
         return True
 
     # 4. HTTP Cookie
@@ -150,6 +152,8 @@ def verify_socket_auth(environ: dict, auth: Any = None) -> bool:
             cookie = SimpleCookie()
             cookie.load(cookie_str)
             if "tg_api_token" in cookie and hmac.compare_digest(cookie["tg_api_token"].value, API_AUTH_TOKEN):
+                return True
+            if "tg_lan_device" in cookie and verify_device_token(cookie["tg_lan_device"].value) is not None:
                 return True
             if "tg_device_token" in cookie and hmac.compare_digest(cookie["tg_device_token"].value, API_AUTH_TOKEN):
                 return True

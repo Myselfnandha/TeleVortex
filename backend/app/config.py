@@ -11,25 +11,55 @@ from dotenv import load_dotenv
 logger = logging.getLogger("config")
 _ENV_FILE_LOCK = threading.Lock()
 
-# Base paths
-APP_DIR = Path(__file__).resolve().parent
-BACKEND_DIR = APP_DIR.parent
-ROOT_DIR = BACKEND_DIR.parent
+# Base paths (supports PyInstaller frozen bundles and read-only system installs)
+IS_FROZEN = bool(getattr(sys, "frozen", False))
+if IS_FROZEN:
+    BUNDLE_DIR = Path(getattr(sys, "_MEIPASS", Path(sys.executable).resolve().parent))
+    APP_DIR = BUNDLE_DIR / "app"
+    BACKEND_DIR = BUNDLE_DIR
+    ROOT_DIR = BUNDLE_DIR
+else:
+    APP_DIR = Path(__file__).resolve().parent
+    BACKEND_DIR = APP_DIR.parent
+    ROOT_DIR = BACKEND_DIR.parent
+
+
+def _resolve_user_data_root() -> Path:
+    explicit = os.getenv("TELEVORTEX_DATA_DIR", "").strip()
+    if explicit:
+        return Path(explicit).expanduser().resolve()
+    # Keep local git checkout / writable dev workspace backward compatible
+    if not IS_FROZEN and os.access(BACKEND_DIR, os.W_OK):
+        return BACKEND_DIR
+    if sys.platform == "win32":
+        base = Path(os.getenv("LOCALAPPDATA") or (Path.home() / "AppData" / "Local"))
+        return base / "TeleVortex"
+    if sys.platform == "darwin":
+        return Path.home() / "Library" / "Application Support" / "TeleVortex"
+    xdg_data = os.getenv("XDG_DATA_HOME", "").strip()
+    base = Path(xdg_data).expanduser() if xdg_data else (Path.home() / ".local" / "share")
+    return base / "televortex"
+
+
+USER_DATA_ROOT = _resolve_user_data_root()
 
 # Load environment variables
-ENV_FILE = ROOT_DIR / ".env"
+ENV_FILE = USER_DATA_ROOT / ".env"
+if not ENV_FILE.exists():
+    ENV_FILE = ROOT_DIR / ".env"
 if not ENV_FILE.exists():
     ENV_FILE = BACKEND_DIR / ".env"
 
+load_dotenv(USER_DATA_ROOT / ".env")
 load_dotenv(BACKEND_DIR / ".env")
 load_dotenv(ROOT_DIR / ".env")
 load_dotenv("/etc/secrets/.env")
 
-# Directories
-TEMP_UPLOAD_DIR = BACKEND_DIR / "temp_uploads"
-SESSION_DIR = BACKEND_DIR / "sessions"
-DATA_DIR = BACKEND_DIR / "data"
-DOWNLOADS_DIR = BACKEND_DIR / "downloads"
+# Directories (all mutable state in writable USER_DATA_ROOT)
+TEMP_UPLOAD_DIR = USER_DATA_ROOT / "temp_uploads"
+SESSION_DIR = USER_DATA_ROOT / "sessions"
+DATA_DIR = USER_DATA_ROOT / "data"
+DOWNLOADS_DIR = USER_DATA_ROOT / "downloads"
 REUI_DIST = ROOT_DIR / "frontend-reui" / "dist"
 FRONTEND_DIR = REUI_DIST if (REUI_DIST / "index.html").exists() else (ROOT_DIR / "frontend")
 ASSETS_DIR = ROOT_DIR / "assets"

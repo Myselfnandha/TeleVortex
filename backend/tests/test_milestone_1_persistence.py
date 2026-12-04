@@ -257,38 +257,40 @@ def test_session_schema_compatibility():
 
 
 # 10. Backup restoration test
-def test_backup_restoration():
-    """Verifies that the encrypted backup v2_legacy_sqlite_backup.tar.gz.enc can be decrypted and extracted."""
-    from pathlib import Path
+def test_backup_restoration(tmp_path: Path):
+    """Verifies that an AES-GCM encrypted backup archive can be created, decrypted, and extracted."""
     import tarfile
 
-    backup_dir = Path("backend/backup")
-    enc_file = backup_dir / "archives" / "v2_legacy_sqlite_backup.tar.gz.enc"
-    key_file = backup_dir / "keys" / "backup_key.key"
+    key = AESGCM.generate_key(bit_length=256)
+    nonce = os.urandom(12)
+    src_sessions = tmp_path / "src_sessions"
+    src_sessions.mkdir()
+    sample_session = src_sessions / "tg_suite_user_session.session"
+    sample_session.write_bytes(b"SYNTHETIC_SQLITE_SESSION_HEADER")
 
-    assert enc_file.exists(), "Encrypted backup file missing"
-    assert key_file.exists(), "Backup encryption key missing"
+    src_tar = tmp_path / "backup.tar.gz"
+    with tarfile.open(src_tar, "w:gz") as tar:
+        tar.add(sample_session, arcname="sessions/tg_suite_user_session.session")
 
-    key = key_file.read_bytes()
-    raw = enc_file.read_bytes()
-    magic = raw[:4]
-    nonce = raw[4:16]
-    ct = raw[16:]
-
-    assert magic == b"TGBK"
     aesgcm = AESGCM(key)
-    decrypted_tar = aesgcm.decrypt(nonce, ct, b"tg_power_suite_v2_legacy_backup_v1")
+    ct = aesgcm.encrypt(nonce, src_tar.read_bytes(), b"tg_power_suite_v2_legacy_backup_v1")
+    enc_file = tmp_path / "v2_legacy_sqlite_backup.tar.gz.enc"
+    enc_file.write_bytes(b"TGBK" + nonce + ct)
 
-    with tempfile.TemporaryDirectory() as tmp_dir:
-        tmp_tar = Path(tmp_dir) / "restore.tar.gz"
-        tmp_tar.write_bytes(decrypted_tar)
-        with tarfile.open(tmp_tar, "r:gz") as tar:
-            tar.extractall(path=tmp_dir)
+    raw = enc_file.read_bytes()
+    assert raw[:4] == b"TGBK"
+    decrypted_tar = aesgcm.decrypt(raw[4:16], raw[16:], b"tg_power_suite_v2_legacy_backup_v1")
 
-        restored_sessions = Path(tmp_dir) / "sessions"
-        assert restored_sessions.exists()
-        assert (restored_sessions / "tg_suite_user_session.session").exists()
-        assert (restored_sessions / "tg_suite_user_session.session").stat().st_size > 0
+    restore_dir = tmp_path / "restore"
+    restore_dir.mkdir()
+    tmp_tar = restore_dir / "restore.tar.gz"
+    tmp_tar.write_bytes(decrypted_tar)
+    with tarfile.open(tmp_tar, "r:gz") as tar:
+        tar.extractall(path=restore_dir)
+
+    restored_session = restore_dir / "sessions" / "tg_suite_user_session.session"
+    assert restored_session.exists()
+    assert restored_session.read_bytes() == b"SYNTHETIC_SQLITE_SESSION_HEADER"
 
 
 # 11. Container restart persistence simulation

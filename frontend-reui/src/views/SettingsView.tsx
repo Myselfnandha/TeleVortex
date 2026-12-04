@@ -31,6 +31,13 @@ export const SettingsView: React.FC = () => {
   const showLegacyGlobalCards = true;
   const [lanPairCode, setLanPairCode] = useState<string | null>(null);
   const [lanPairLoading, setLanPairLoading] = useState(false);
+  const [lanDevices, setLanDevices] = useState<
+    Array<{ device_id: string; label: string; ip: string; created_at: number; expires_at: number; revoked: boolean }>
+  >([]);
+
+  useEffect(() => {
+    api.listLanDevices().then((r) => setLanDevices(r.devices || [])).catch(() => {});
+  }, [lanPairCode]);
   const [preferredPlayer, setPreferredPlayer] = useState<'vlc' | 'web'>(() => {
     const val = readStorage('tg_player_pref', 'vlc');
     return val === 'web' ? 'web' : 'vlc';
@@ -934,6 +941,36 @@ export const SettingsView: React.FC = () => {
             <span className="text-xs text-muted-foreground">Active 6-Digit Code:</span>
             <code className="font-mono text-lg font-bold tracking-[0.35em] text-primary">{lanPairCode}</code>
             <span className="text-[11px] text-muted-foreground ml-auto">Expires in 5 min (one-time use)</span>
+          </div>
+        )}
+        {lanDevices.filter((d) => !d.revoked).length > 0 && (
+          <div className="space-y-1.5 pt-2 border-t border-border/60">
+            <div className="text-[11px] font-medium text-muted-foreground">Paired LAN Devices</div>
+            {lanDevices
+              .filter((d) => !d.revoked)
+              .map((dev) => (
+                <div
+                  key={dev.device_id}
+                  className="flex items-center justify-between gap-2 text-xs px-3 py-2 rounded-lg bg-muted/40 border border-border/50"
+                >
+                  <div className="truncate">
+                    <span className="font-medium text-foreground">{dev.label}</span>
+                    <span className="text-muted-foreground ml-2 font-mono text-[11px]">{dev.device_id}</span>
+                  </div>
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    className="h-7 text-xs text-destructive hover:text-destructive cursor-pointer"
+                    onClick={async () => {
+                      await api.revokeLanDevice(dev.device_id);
+                      setLanDevices((prev) => prev.map((d) => (d.device_id === dev.device_id ? { ...d, revoked: true } : d)));
+                      addToast({ type: 'info', title: 'LAN Device Revoked', message: `Revoked access for ${dev.label}.` });
+                    }}
+                  >
+                    Revoke
+                  </Button>
+                </div>
+              ))}
           </div>
         )}
       </div>

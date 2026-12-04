@@ -13,6 +13,9 @@ on:
       - '**.md'
       - '.gitignore'
 
+permissions:
+  contents: read
+
 jobs:
   lint-and-test:
     name: Pytest & Validation (Python 3.12)
@@ -38,12 +41,12 @@ jobs:
         run: |
           python -m compileall -q backend/app
 
-      - name: Run Unit Test Suite
+      - name: Run Complete Python Regression Suite
         env:
           TG_TEST_MODE: "1"
         run: |
           cd backend
-          python -m pytest tests/test_zero_config_auth.py tests/test_security_http_hardening.py tests/test_vlc_playback_grants.py tests/test_code_review_remediation.py -q --tb=short
+          python -m pytest tests -m "not playwright" -q --tb=short
 
   rust-core:
     name: Rust Core Build & Verify
@@ -82,7 +85,7 @@ jobs:
         run: cargo build --release
 
   frontend-reui:
-    name: React Frontend Typecheck, Lint & Build
+    name: React Frontend Typecheck & Build
     runs-on: ubuntu-latest
     steps:
       - name: Checkout Code

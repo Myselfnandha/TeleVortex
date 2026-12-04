@@ -201,25 +201,35 @@ def is_authenticated(request: Request) -> bool:
         return False
 
     # 1. Bearer Header (constant-time check against character-by-character timing leak)
+    from app.services.lan_devices import verify_device_token
     auth_header = request.headers.get("Authorization", "")
     if auth_header.startswith("Bearer "):
         client_token = auth_header[7:].strip()
         if hmac.compare_digest(client_token, token_to_check):
             return True
+        if client_token.startswith("tvlan_") and verify_device_token(client_token) is not None:
+            return True
 
     # 2. X-API-Key Header
     api_key_header = request.headers.get("X-API-Key", "").strip()
-    if api_key_header and hmac.compare_digest(api_key_header, token_to_check):
-        return True
+    if api_key_header:
+        if hmac.compare_digest(api_key_header, token_to_check):
+            return True
+        if api_key_header.startswith("tvlan_") and verify_device_token(api_key_header) is not None:
+            return True
 
     # 3. Query Parameter
     query_token = request.query_params.get("token", "").strip()
     if query_token and hmac.compare_digest(query_token, token_to_check):
         return True
 
-    # 4. Cookie tg_api_token or tg_device_token
+    # 4. Cookie tg_api_token, tg_lan_device, or tg_device_token
     cookie_token = request.cookies.get("tg_api_token", "").strip()
     if cookie_token and hmac.compare_digest(cookie_token, token_to_check):
+        return True
+
+    cookie_lan = request.cookies.get("tg_lan_device", "").strip()
+    if cookie_lan and verify_device_token(cookie_lan) is not None:
         return True
 
     cookie_dev = request.cookies.get("tg_device_token", "").strip()

@@ -29,7 +29,8 @@ def _get_or_create_auth_token() -> str:
     env_token = os.getenv("TG_RUST_CORE_AUTH_TOKEN", "").strip()
     if env_token:
         return env_token
-    token_file = ROOT_DIR / "backend" / "data" / ".rust_core_token"
+    from app.config import DATA_DIR
+    token_file = DATA_DIR / ".rust_core_token"
     try:
         if token_file.exists():
             content = token_file.read_text().strip()
@@ -170,13 +171,29 @@ class RustBridge:
         return self._client
 
     def find_binary(self) -> Optional[Path]:
-        candidates = [
-            ROOT_DIR / "rust_core" / "target" / "release" / "tg-rust-core",
-            ROOT_DIR / "rust_core" / "target" / "debug" / "tg-rust-core",
-            Path("/usr/local/bin/tg-rust-core")
-        ]
+        import shutil
+        import sys
+        exe_name = "tg-rust-core.exe" if sys.platform == "win32" else "tg-rust-core"
+        candidates = []
+        if getattr(sys, "frozen", False):
+            meipass = Path(getattr(sys, "_MEIPASS", Path(sys.executable).resolve().parent))
+            exe_dir = Path(sys.executable).resolve().parent
+            candidates.extend([
+                exe_dir / exe_name,
+                exe_dir / "rust_core" / "target" / "release" / exe_name,
+                meipass / exe_name,
+                meipass / "rust_core" / "target" / "release" / exe_name,
+            ])
+        candidates.extend([
+            ROOT_DIR / "rust_core" / "target" / "release" / exe_name,
+            ROOT_DIR / "rust_core" / "target" / "debug" / exe_name,
+            Path("/usr/local/bin") / exe_name,
+        ])
+        which_bin = shutil.which(exe_name)
+        if which_bin:
+            candidates.append(Path(which_bin))
         for c in candidates:
-            if c.exists() and os.access(c, os.X_OK):
+            if c.exists() and (sys.platform == "win32" or os.access(c, os.X_OK)):
                 return c
         return None
 

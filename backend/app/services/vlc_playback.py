@@ -234,7 +234,7 @@ class PlaybackGrantStore:
                 norm_grant = self._norm_chat(grant.chat_id)
                 if norm_grant == norm_target and grant.message_id == target_mid:
                     # Enforce tenant isolation if grant is bound to a specific tenant
-                    if grant.tenant_id and expected_tid and grant.tenant_id != expected_tid:
+                    if grant.tenant_id and grant.tenant_id != expected_tid:
                         return None
                     return grant
                 return None
@@ -259,7 +259,7 @@ class PlaybackGrantStore:
                 return None
             if t_chat != norm_target or t_mid != target_mid:
                 return None
-            if t_tid and expected_tid and t_tid != expected_tid:
+            if t_tid and t_tid != expected_tid:
                 return None
 
             if t_tid:

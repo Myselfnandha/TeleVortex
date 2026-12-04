@@ -60,13 +60,102 @@ class PlaybackGrantService:
     Manages cryptographic, revocable, tenant-scoped Playback Grants for VLC,
     mobile players, and external streaming consumers.
     """
-    def __init__(self, default_ttl_seconds: int = 14400, max_grants: int = 10000):
+    def __init__(self, default_ttl_seconds: int = 14400, max_grants: int = 10000, db_path: Optional[Any] = None):
         self.default_ttl = default_ttl_seconds
         self.max_grants = max_grants
+        self._db_path = db_path
         self._grants: Dict[str, TenantPlaybackGrant] = {}
-        # Maps revoked grant_id -> (owner_user_id, expires_at) to prevent cross-tenant DoS & bound growth
+        # Maps revoked grant_id -> (owner_user_id, expires_at); backed by SQLite for crash/restart durability
         self._revoked_grants: Dict[str, tuple[uuid.UUID, float]] = {}
+        self._loaded_revocations_db: Optional[str] = None
         self._lock = threading.Lock()
+
+    def _get_revocation_db_path(self):
+        from app.services.app_settings_store import resolve_db_path
+        return resolve_db_path(self._db_path)
+
+    def _connect_revocation_db(self):
+        import sqlite3
+        db_p = self._get_revocation_db_path()
+        db_p.parent.mkdir(parents=True, exist_ok=True)
+        conn = sqlite3.connect(str(db_p), timeout=10.0, isolation_level=None)
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS v3_revoked_grants (
+                grant_id TEXT PRIMARY KEY,
+                user_id TEXT NOT NULL,
+                expires_at REAL NOT NULL
+            )
+            """
+        )
+        return conn, str(db_p.resolve())
+
+    def _ensure_revocations_loaded_locked(self, now: float) -> bool:
+        db_key = str(self._get_revocation_db_path().resolve())
+        if self._loaded_revocations_db == db_key:
+            return True
+        conn = None
+        try:
+            conn, resolved_key = self._connect_revocation_db()
+            conn.execute("BEGIN IMMEDIATE")
+            conn.execute("DELETE FROM v3_revoked_grants WHERE expires_at <= ?", (now,))
+            rows = conn.execute("SELECT grant_id, user_id, expires_at FROM v3_revoked_grants").fetchall()
+            conn.execute("COMMIT")
+            loaded: Dict[str, tuple[uuid.UUID, float]] = {}
+            for gid, uid_s, exp_f in rows:
+                try:
+                    loaded[str(gid)] = (uuid.UUID(str(uid_s)), float(exp_f))
+                except Exception:
+                    continue
+            # Merge any already in-memory entries (for tests/pre-load)
+            loaded.update(self._revoked_grants)
+            self._revoked_grants = loaded
+            self._loaded_revocations_db = resolved_key
+            return True
+        except Exception as e:
+            logger.error(f"Failed to load durable v3 grant revocations (fail-closed): {e}")
+            if conn is not None:
+                try:
+                    conn.execute("ROLLBACK")
+                except Exception:
+                    pass
+            return False
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+
+    def _persist_revocations_locked(self, items: List[tuple[str, uuid.UUID, float]], now: float) -> bool:
+        conn = None
+        try:
+            conn, resolved_key = self._connect_revocation_db()
+            conn.execute("BEGIN IMMEDIATE")
+            conn.execute("DELETE FROM v3_revoked_grants WHERE expires_at <= ?", (now,))
+            if items:
+                conn.executemany(
+                    "INSERT OR REPLACE INTO v3_revoked_grants (grant_id, user_id, expires_at) VALUES (?, ?, ?)",
+                    [(gid, str(uid), float(exp)) for gid, uid, exp in items],
+                )
+            conn.execute("COMMIT")
+            self._loaded_revocations_db = resolved_key
+            return True
+        except Exception as e:
+            logger.error(f"Failed to persist durable v3 grant revocation: {e}")
+            if conn is not None:
+                try:
+                    conn.execute("ROLLBACK")
+                except Exception:
+                    pass
+            return False
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
 
     def _sign(self, data: bytes) -> str:
         return hmac.new(SIGNING_KEY, data, hashlib.sha256).hexdigest()
@@ -106,6 +195,7 @@ class PlaybackGrantService:
             "mid": int(message_id),
             "op": operation,
             "aid": str(account_id) if account_id else None,
+            "iat": int(now),
             "exp": int(expires_at)
         }
         payload_bytes = json.dumps(payload_dict, separators=(",", ":")).encode("utf-8")
@@ -175,6 +265,8 @@ class PlaybackGrantService:
             return None
 
         with self._lock:
+            if not self._ensure_revocations_loaded_locked(now):
+                return None
             self._prune(now)
             rev_entry = self._revoked_grants.get(grant_id)
             if rev_entry is not None and rev_entry[0] == user_uuid and rev_entry[1] > now:
@@ -205,41 +297,53 @@ class PlaybackGrantService:
             message_id=mid,
             operation=op,
             account_id=acc_uuid,
-            created_at=float(exp - self.default_ttl),
+            created_at=float(payload.get("iat", exp - self.default_ttl)),
             expires_at=exp,
             revoked=False
         )
 
     def revoke_grant(self, user_id: uuid.UUID, grant_id: str) -> bool:
-        """Revokes an active grant by ID strictly for the authorized owner."""
+        """Revokes an active grant by ID strictly for the authorized owner (durable across restarts)."""
         now = time.time()
         with self._lock:
+            if not self._ensure_revocations_loaded_locked(now):
+                return False
             self._prune(now)
             if grant_id in self._grants:
                 grant = self._grants[grant_id]
                 if grant.user_id != user_id:
                     return False
+                exp_ts = grant.expires_at
+                if not self._persist_revocations_locked([(grant_id, user_id, exp_ts)], now):
+                    return False
                 grant.revoked = True
-                self._revoked_grants[grant_id] = (user_id, grant.expires_at)
+                self._revoked_grants[grant_id] = (user_id, exp_ts)
                 return True
-            # For post-restart grants not in memory, scope revocation strictly to caller's user_id
-            if len(self._revoked_grants) >= self.max_grants:
-                oldest_rev = min(self._revoked_grants, key=lambda k: self._revoked_grants[k][1])
-                self._revoked_grants.pop(oldest_rev, None)
-            self._revoked_grants[grant_id] = (user_id, now + max(self.default_ttl, 86400 * 7))
+            # For post-restart grants not in memory, never evict unexpired revocations
+            exp_ts = now + max(self.default_ttl, 86400 * 7)
+            if not self._persist_revocations_locked([(grant_id, user_id, exp_ts)], now):
+                return False
+            self._revoked_grants[grant_id] = (user_id, exp_ts)
             return True
 
     def revoke_all_user_grants(self, user_id: uuid.UUID) -> int:
-        """Revokes all active grants belonging to a user."""
+        """Revokes all active grants belonging to a user (durable across restarts)."""
         count = 0
         now = time.time()
         with self._lock:
+            if not self._ensure_revocations_loaded_locked(now):
+                return 0
             self._prune(now)
+            to_persist: List[tuple[str, uuid.UUID, float]] = []
             for gid, grant in list(self._grants.items()):
                 if grant.user_id == user_id:
-                    grant.revoked = True
-                    self._revoked_grants[gid] = (user_id, grant.expires_at)
-                    count += 1
+                    to_persist.append((gid, user_id, grant.expires_at))
+            if to_persist and not self._persist_revocations_locked(to_persist, now):
+                return 0
+            for gid, uid, exp_ts in to_persist:
+                self._grants[gid].revoked = True
+                self._revoked_grants[gid] = (uid, exp_ts)
+                count += 1
         return count
 
     def list_user_grants(self, user_id: uuid.UUID) -> List[Dict[str, Any]]:

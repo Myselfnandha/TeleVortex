@@ -165,7 +165,7 @@ def parse_http_range(range_header: str, file_size: int) -> Tuple[int, int, int, 
     """
     if not range_header:
         if file_size <= 0:
-            return 0, 0, 200, None
+            return 0, -1, 200, None
         return 0, file_size - 1, 200, None
 
     if file_size <= 0:
@@ -179,7 +179,7 @@ def parse_http_range(range_header: str, file_size: int) -> Tuple[int, int, int, 
         )
 
     range_str = range_header.strip()
-    if not range_str.startswith("bytes="):
+    if not range_str.lower().startswith("bytes="):
         return 0, file_size - 1, 416, Response(
             status_code=416,
             headers={
@@ -521,9 +521,9 @@ async def handle_proxy_download(
     if err_resp:
         return err_resp
 
-    length = int(end - start + 1)
+    length = max(0, int(end - start + 1))
     norm_chat_id = StreamSlidingBuffer._canonical_cid(clean_chat_id)
-    media_key = (norm_chat_id, message_id)
+    media_key = (str(tenant_user_id or "default"), norm_chat_id, message_id)
     user_agent = request.headers.get("User-Agent", "")
     ua_lower = user_agent.lower()
 
@@ -591,12 +591,12 @@ async def handle_proxy_download(
         "Content-Disposition": content_disp,
         "Accept-Ranges": "bytes",
         "Content-Length": str(length),
-        "ETag": f'"{norm_chat_id}_{message_id}_{file_size}"',
+        "ETag": f'"{str(tenant_user_id or "default")}_{norm_chat_id}_{message_id}_{file_size}"',
         "X-Accel-Buffering": "no",
         "X-Content-Type-Options": "nosniff",
         "Access-Control-Allow-Origin": "*",
         "Access-Control-Expose-Headers": "Content-Range, Content-Length, Accept-Ranges, Content-Disposition, ETag",
-        "Cache-Control": "public, max-age=3600",
+        "Cache-Control": "private, no-store",
         "Connection": "keep-alive",
         "Keep-Alive": "timeout=60, max=1000",
     }
@@ -618,10 +618,19 @@ async def handle_proxy_download(
     if if_range:
         etag_val = headers["ETag"].strip('"')
         clean_if_range = if_range.strip('"')
-        if clean_if_range != etag_val and clean_if_range != headers.get("ETag", ""):
+        etag_match = (clean_if_range == etag_val or clean_if_range == headers.get("ETag", ""))
+        date_match = False
+        if not etag_match and "Last-Modified" in headers:
+            try:
+                req_dt = email.utils.parsedate_to_datetime(if_range)
+                cur_dt = email.utils.parsedate_to_datetime(headers["Last-Modified"])
+                date_match = int(req_dt.timestamp()) == int(cur_dt.timestamp())
+            except Exception:
+                date_match = False
+        if not (etag_match or date_match):
             start = 0
-            end = file_size - 1
-            length = file_size
+            end = file_size - 1 if file_size > 0 else -1
+            length = max(0, file_size)
             status_code = 200
             headers["Content-Length"] = str(length)
             headers.pop("Content-Range", None)
@@ -629,25 +638,25 @@ async def handle_proxy_download(
     if request.method == "HEAD":
         return Response(status_code=status_code, headers=headers)
 
+    if file_size <= 0:
+        return Response(content=b"", status_code=status_code, headers=headers)
+
     # 1. Check if complete media file is in local cache -> Instant <1ms serve
     cached_file = stream_cache_service.get_cached_file(str(chat_id), message_id, user_id=tenant_user_id)
     if cached_file and cached_file.exists() and cached_file.stat().st_size == file_size:
         logger.info(f"STREAM [{clean_name}] Local disk cache hit: {cached_file.name} (serving {length:,}B from offset {start:,})")
         async def cached_streamer():
-            try:
-                with open(cached_file, "rb") as f:
-                    f.seek(start)
-                    rem = length
-                    while rem > 0:
-                        read_sz = min(rem, 1024 * 1024)
-                        chunk = f.read(read_sz)
-                        if not chunk:
-                            break
-                        yield chunk
-                        rem -= len(chunk)
-                        await asyncio.sleep(0)
-            except Exception as ce:
-                logger.debug(f"Cached stream read notice: {ce}")
+            with open(cached_file, "rb") as f:
+                f.seek(start)
+                rem = length
+                while rem > 0:
+                    read_sz = min(rem, 1024 * 1024)
+                    chunk = f.read(read_sz)
+                    if not chunk:
+                        raise RuntimeError(f"Cached file {cached_file.name} truncated mid-stream ({rem} bytes remaining)")
+                    yield chunk
+                    rem -= len(chunk)
+                    await asyncio.sleep(0)
 
         return StreamingResponse(
             cached_streamer(),
@@ -954,7 +963,7 @@ async def handle_transmux_stream(
     If cached on local disk, runs FFmpeg directly against local file (<10ms start & instant seeks).
     """
     # Resolve Tenant Context if v3 session or Playback Grant is present
-    client, principal, grant, tenant_user_id = await _resolve_streaming_client(request, chat_id, message_id)
+    client, principal, grant, tenant_user_id = await _resolve_streaming_client(request, chat_id, message_id, enforce_mt_guard=True)
     t_uid_str = str(tenant_user_id) if tenant_user_id else None
 
     clean_chat_id: Union[int, str] = chat_id
@@ -1003,7 +1012,8 @@ async def handle_transmux_stream(
 
     # Check local cache
     cached_file = stream_cache_service.get_cached_file(str(chat_id), message_id, user_id=tenant_user_id)
-    input_target = str(cached_file) if (cached_file and cached_file.exists()) else "pipe:0"
+    has_valid_cache = bool(cached_file and cached_file.exists() and (file_size <= 0 or cached_file.stat().st_size == file_size))
+    input_target = str(cached_file) if has_valid_cache else "pipe:0"
     logged_target = input_target
 
     cmd = [
@@ -1217,7 +1227,7 @@ async def probe_media_streams(chat_id: str, message_id: int, request: Request):
         except ValueError:
             clean_chat_id = chat_id
 
-    client, principal, grant, tenant_user_id = await _resolve_streaming_client(request, chat_id, message_id)
+    client, principal, grant, tenant_user_id = await _resolve_streaming_client(request, chat_id, message_id, enforce_mt_guard=True)
     cache_key = (str(tenant_user_id or "default"), clean_chat_id, message_id)
     if cache_key in _STREAM_PROBE_CACHE:
         _STREAM_PROBE_CACHE.move_to_end(cache_key)
@@ -1255,7 +1265,7 @@ async def probe_media_streams(chat_id: str, message_id: int, request: Request):
     probe_target = "pipe:0"
     probe_buffer = bytearray()
 
-    if cached_file and cached_file.exists():
+    if cached_file and cached_file.exists() and (file_size <= 0 or cached_file.stat().st_size == file_size):
         probe_target = str(cached_file)
     else:
         ram_head = _SLIDING_STREAM_BUFFER.get_slice(norm_chat_id, message_id, 0, min(probe_limit, 1500 * 1024), tenant_id=t_uid_str)
@@ -1559,7 +1569,7 @@ async def get_mobile_playback_info(chat_id: str, message_id: int, request: Reque
     """Returns scoped, expiring playback URLs and an embedded QR image for VLC/mobile clients."""
     from app.config import PROXY_PORT
     from app.security_utils import sanitize_safe_id
-    client, _principal, _grant, tenant_user_id = await _resolve_streaming_client(request, chat_id, message_id)
+    client, _principal, _grant, tenant_user_id = await _resolve_streaming_client(request, chat_id, message_id, enforce_mt_guard=True)
     t_uid_str = str(tenant_user_id) if tenant_user_id else None
     host = request.headers.get("host", f"127.0.0.1:{PROXY_PORT}")
     scheme = request.url.scheme or "http"
@@ -1622,7 +1632,7 @@ async def get_mobile_playback_info(chat_id: str, message_id: int, request: Reque
 @router.get("/api/media/prewarm/{chat_id}/{message_id}", dependencies=[Depends(verify_auth)])
 @router.post("/api/media/prewarm/{chat_id}/{message_id}", dependencies=[Depends(verify_auth)])
 async def prewarm_media_endpoint(chat_id: str, message_id: int, request: Request):
-    client, _principal, _grant, tenant_user_id = await _resolve_streaming_client(request, chat_id, message_id)
+    client, _principal, _grant, tenant_user_id = await _resolve_streaming_client(request, chat_id, message_id, enforce_mt_guard=True)
     t_uid_str = str(tenant_user_id) if tenant_user_id else None
     clean_chat_id: Union[int, str] = chat_id
     if clean_chat_id != "me":

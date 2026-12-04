@@ -197,12 +197,24 @@ async fn register_session_handler(
         Some(idx) => idx,
         None => state.pool.next_available_index(&tenant_id).await,
     };
+    if payload.api_id <= 0 {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            format!("Invalid api_id: {}", payload.api_id),
+        ));
+    }
     let info = session::decode_telethon_string_session(&payload.session_string)
         .map_err(|e| {
             tracing::error!("register_session_handler: failed to decode session string: {e}");
             (StatusCode::BAD_REQUEST, e)
         })?;
     let home_dc = info.dc_id;
+    if !(1..=5).contains(&home_dc) {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            format!("Invalid Telegram DC ID: {home_dc}"),
+        ));
+    }
 
     let (bulk_client, bulk_abort, express_client, express_abort) =
         session::create_dual_lane_clients_with_runner_scoped(
@@ -479,6 +491,16 @@ async fn upload_part_handler(
         ));
     }
 
+    if payload.file_part < 0 || payload.file_total_parts <= 0 {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            format!(
+                "INVALID_PART_METADATA: file_part={} file_total_parts={}",
+                payload.file_part, payload.file_total_parts
+            ),
+        ));
+    }
+
     let indices = state.pool.scoped_indices(&tenant_id).await;
     if indices.is_empty() {
         return Err((
@@ -543,6 +565,10 @@ async fn report_flood_handler(
     Json(payload): Json<ReportFloodRequest>,
 ) -> StatusCode {
     let tenant_id = normalize_tenant_id(payload.tenant_id.as_deref());
+    let indices = state.pool.scoped_indices(&tenant_id).await;
+    if !indices.contains(&payload.account_idx) {
+        return StatusCode::BAD_REQUEST;
+    }
     state
         .pacer
         .report_flood_wait_scoped(&tenant_id, payload.account_idx, payload.seconds)
@@ -551,14 +577,15 @@ async fn report_flood_handler(
 }
 
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
+    let len_diff = a.len() ^ b.len();
+    let max_len = a.len().max(b.len());
     let mut diff = 0u8;
-    for (&x, &y) in a.iter().zip(b.iter()) {
+    for i in 0..max_len {
+        let x = if i < a.len() { a[i] } else { 0 };
+        let y = if i < b.len() { b[i] } else { 0 };
         diff |= x ^ y;
     }
-    diff == 0
+    len_diff == 0 && diff == 0
 }
 
 async fn auth_middleware(

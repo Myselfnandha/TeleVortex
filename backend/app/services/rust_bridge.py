@@ -291,14 +291,18 @@ class RustBridge:
                         pass
                 self._log_file = open(log_path, "a")
 
-                self._process = subprocess.Popen(
-                    [str(path)],
-                    env=env,
-                    stdout=self._log_file,
-                    stderr=subprocess.STDOUT,
-                    start_new_session=True,
-                    close_fds=True
-                )
+                popen_kwargs: Dict[str, Any] = {
+                    "env": env,
+                    "stdout": self._log_file,
+                    "stderr": subprocess.STDOUT,
+                }
+                if os.name == "nt":
+                    popen_kwargs["close_fds"] = False
+                    popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+                else:
+                    popen_kwargs["start_new_session"] = True
+                    popen_kwargs["close_fds"] = True
+                self._process = subprocess.Popen([str(path)], **popen_kwargs)
             except Exception as e:
                 logger.error(f"Failed to spawn tg-rust-core: {e}")
                 if self._log_file and not self._log_file.closed:

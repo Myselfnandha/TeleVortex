@@ -14,19 +14,20 @@ RUN npm run build
 
 # --- Stage 2: Build Rust Core Accelerator (Tokio + Grammers) ---
 FROM rust:slim AS rust-builder
+ARG TARGETARCH
 WORKDIR /app/rust_core
 RUN apt-get update && apt-get install -y --no-install-recommends pkg-config libssl-dev && rm -rf /var/lib/apt/lists/*
 COPY rust_core/Cargo.* ./
-# Pre-compile crate dependencies with persistent cargo cache
+# Pre-compile crate dependencies with persistent arch-scoped cargo cache
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/usr/local/cargo/git \
-    --mount=type=cache,target=/app/rust_core/target \
+    --mount=type=cache,id=rust-target-${TARGETARCH},target=/app/rust_core/target \
     mkdir src && echo "fn main() {}" > src/main.rs && \
     cargo build --release && rm -rf src
 COPY rust_core/src ./src
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/usr/local/cargo/git \
-    --mount=type=cache,target=/app/rust_core/target \
+    --mount=type=cache,id=rust-target-${TARGETARCH},target=/app/rust_core/target \
     touch src/main.rs && cargo build --release && \
     cp /app/rust_core/target/release/tg-rust-core /usr/local/bin/tg-rust-core
 
@@ -85,6 +86,7 @@ RUN mkdir -p /app/backend/data /app/backend/sessions /app/backend/temp_uploads /
 USER nonroot
 
 EXPOSE 8088
+STOPSIGNAL SIGTERM
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
     CMD curl -f http://localhost:${PORT:-8088}/api/system/health || exit 1

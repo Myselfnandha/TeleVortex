@@ -59,6 +59,12 @@ backend/downloads/*
 backend/stream_cache
 backend/stream_cache/*
 docs
+backups
+scratch
+android
+dist
+packaging
+backend/tests
 
 # Logs and temporary files
 *.log

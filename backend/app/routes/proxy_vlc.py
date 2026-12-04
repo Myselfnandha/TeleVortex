@@ -4,6 +4,7 @@ import secrets
 import shutil
 import socket
 import subprocess
+import sys
 import urllib.parse
 import asyncio
 import logging
@@ -59,6 +60,49 @@ _VLC_PLAYLIST_EXTVLCOPTS = (
     "#EXTVLCOPT:network-caching=2000",
     "#EXTVLCOPT:file-caching=2000",
 )
+
+
+def _find_vlc_binary() -> Optional[str]:
+    """Locate VLC across Linux, macOS, and Windows (PATH plus standard OS install bundles)."""
+    found = shutil.which("vlc")
+    if found:
+        return found
+    candidates: list[str] = []
+    if sys.platform == "win32":
+        for env_var in ("ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA"):
+            base = os.getenv(env_var, "").strip()
+            if base:
+                candidates.append(os.path.join(base, "VideoLAN", "VLC", "vlc.exe"))
+                candidates.append(os.path.join(base, "Programs", "VideoLAN", "VLC", "vlc.exe"))
+    elif sys.platform == "darwin":
+        candidates.extend([
+            "/Applications/VLC.app/Contents/MacOS/VLC",
+            os.path.expanduser("~/Applications/VLC.app/Contents/MacOS/VLC"),
+            "/opt/homebrew/bin/vlc",
+            "/usr/local/bin/vlc",
+        ])
+    else:
+        candidates.extend(["/usr/bin/vlc", "/usr/local/bin/vlc", "/snap/bin/vlc"])
+    for cand in candidates:
+        if os.path.isfile(cand) and (sys.platform == "win32" or os.access(cand, os.X_OK)):
+            return cand
+    return None
+
+
+def _vlc_popen_kwargs(desktop_env: Dict[str, str]) -> Dict[str, Any]:
+    kwargs: Dict[str, Any] = {
+        "stdin": subprocess.DEVNULL,
+        "stdout": subprocess.DEVNULL,
+        "stderr": subprocess.DEVNULL,
+        "env": desktop_env,
+    }
+    if sys.platform == "win32":
+        kwargs["close_fds"] = False
+        kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+    else:
+        kwargs["start_new_session"] = True
+        kwargs["close_fds"] = True
+    return kwargs
 
 
 def _reserve_vlc_control_endpoint() -> Tuple[Optional[int], str]:
@@ -490,9 +534,9 @@ async def launch_desktop_vlc(chat_id: str, message_id: int, request: Request, fi
     """Launch VLC on the TG Power Suite host; deliberately restricted to direct loopback clients."""
     _assert_local_desktop_request(request)
 
-    vlc_bin = shutil.which("vlc")
+    vlc_bin = _find_vlc_binary()
     if not vlc_bin:
-        raise HTTPException(status_code=503, detail="VLC is not installed or not available on PATH. On Arch Linux, install it with: sudo pacman -S vlc.")
+        raise HTTPException(status_code=503, detail="VLC is not installed or not available on PATH. Install VLC Media Player to enable native playback.")
 
     clean_chat_id: Union[int, str] = chat_id
     my_info = TelegramClientManager.get_cached_me() or {}
@@ -556,12 +600,7 @@ async def launch_desktop_vlc(chat_id: str, message_id: int, request: Request, fi
         proc = await asyncio.to_thread(
             subprocess.Popen,
             vlc_args,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            env=desktop_env,
-            start_new_session=True,
-            close_fds=True,
+            **_vlc_popen_kwargs(desktop_env),
         )
         if hasattr(proc, "wait"):
             resume_targets = {
@@ -599,7 +638,7 @@ async def launch_vlc_batch(payload: Dict[str, Any], request: Request):
     """
     _assert_local_desktop_request(request)
 
-    vlc_bin = shutil.which("vlc")
+    vlc_bin = _find_vlc_binary()
     if not vlc_bin:
         raise HTTPException(status_code=503, detail="VLC is not installed or not available on PATH.")
 
@@ -662,12 +701,7 @@ async def launch_vlc_batch(payload: Dict[str, Any], request: Request):
         proc = await asyncio.to_thread(
             subprocess.Popen,
             vlc_args,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            env=desktop_env,
-            start_new_session=True,
-            close_fds=True,
+            **_vlc_popen_kwargs(desktop_env),
         )
         if hasattr(proc, "wait") and last_batch_target is not None:
             spawn_background_task(

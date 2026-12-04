@@ -156,10 +156,9 @@ except ValueError:
 def get_env_dict() -> Dict[str, str]:
     """Reads .env file into key-value dictionary."""
     config: Dict[str, str] = {}
-    target = ROOT_DIR / ".env"
-    if not target.exists():
-        target = BACKEND_DIR / ".env"
-    if not target.exists():
+    candidates = [USER_DATA_ROOT / ".env", ROOT_DIR / ".env", BACKEND_DIR / ".env"]
+    target = next((p for p in candidates if p.exists()), None)
+    if target is None:
         return config
     
     with open(target, "r", encoding="utf-8", errors="replace") as f:
@@ -212,14 +211,20 @@ def save_env_dict(updates: Dict[str, Any]) -> None:
     if not filtered_updates:
         return
 
-    targets = [ROOT_DIR / ".env", BACKEND_DIR / ".env"]
+    if IS_FROZEN or not os.access(BACKEND_DIR, os.W_OK):
+        targets = [USER_DATA_ROOT / ".env"]
+    else:
+        targets = [ROOT_DIR / ".env", BACKEND_DIR / ".env"]
+        if USER_DATA_ROOT != BACKEND_DIR and (USER_DATA_ROOT / ".env").exists():
+            targets.append(USER_DATA_ROOT / ".env")
     etc_env = Path("/etc/secrets/.env")
     if etc_env.exists() and os.access(etc_env, os.W_OK):
         targets.append(etc_env)
 
+    primary_target = targets[0]
     with _ENV_FILE_LOCK:
         for target in targets:
-            if not target.exists() and target != BACKEND_DIR / ".env":
+            if not target.exists() and target != primary_target:
                 continue
             try:
                 existing_lines: List[str] = []
@@ -279,7 +284,7 @@ def _purge_keys_from_env_files(keys_to_purge: set[str]) -> None:
         return
 
     upper_purge = {k.upper() for k in keys_to_purge}
-    targets = [ROOT_DIR / ".env", BACKEND_DIR / ".env"]
+    targets = [USER_DATA_ROOT / ".env", ROOT_DIR / ".env", BACKEND_DIR / ".env"]
     etc_env = Path("/etc/secrets/.env")
     if etc_env.exists() and os.access(etc_env, os.W_OK):
         targets.append(etc_env)

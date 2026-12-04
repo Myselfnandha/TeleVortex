@@ -1,25 +1,32 @@
 services:
-  tg-power-suite:
+  televortex:
+    image: ghcr.io/myselfnandha/televortex:latest
     build:
       context: .
       dockerfile: Dockerfile
-    container_name: tg-power-suite
+    container_name: televortex
     restart: unless-stopped
     ports:
       - "127.0.0.1:8088:8088"
     volumes:
-      - ./backend/data:/app/backend/data
-      - ./backend/sessions:/app/backend/sessions
-      - ./backend/downloads:/app/backend/downloads
-      - ./backend/.env:/app/backend/.env
+      - televortex_data:/app/backend/data
+      - televortex_sessions:/app/backend/sessions
+      - televortex_downloads:/app/backend/downloads
     environment:
       - HOST=0.0.0.0
       - PORT=8088
       - TG_HOST=0.0.0.0
       - TG_PORT=8088
+      - TG_API_ID=${TG_API_ID:-}
+      - TG_API_HASH=${TG_API_HASH:-}
     healthcheck:
       test: ["CMD", "curl", "-f", "http://localhost:8088/api/system/health"]
       interval: 30s
       timeout: 5s
       retries: 3
       start_period: 15s
+
+volumes:
+  televortex_data:
+  televortex_sessions:
+  televortex_downloads:

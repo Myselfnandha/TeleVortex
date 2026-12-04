@@ -5,7 +5,7 @@ import tempfile
 import threading
 import logging
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Union
 from dotenv import load_dotenv
 
 logger = logging.getLogger("config")

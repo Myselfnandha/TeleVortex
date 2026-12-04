@@ -26,41 +26,64 @@ pub struct ChunkKey {
 pub const CACHE_PAGE_SIZE: i64 = 512 * 1024;
 pub const MAX_CHUNK_SIZE_BYTES: i32 = 4 * 1024 * 1024;
 
+struct CacheState {
+    entries: HashMap<ChunkKey, Bytes>,
+    keys: VecDeque<ChunkKey>,
+    total_bytes: usize,
+}
+
 pub struct ChunkRingCache {
-    entries: RwLock<HashMap<ChunkKey, Bytes>>,
-    keys: RwLock<VecDeque<ChunkKey>>,
+    state: RwLock<CacheState>,
     max_entries: usize,
+    max_bytes: usize,
 }
 
 impl ChunkRingCache {
     pub fn new(max_entries: usize) -> Self {
+        let max_bytes = max_entries
+            .saturating_mul(CACHE_PAGE_SIZE as usize)
+            .max(4 * 1024 * 1024);
         Self {
-            entries: RwLock::new(HashMap::with_capacity(max_entries)),
-            keys: RwLock::new(VecDeque::with_capacity(max_entries)),
+            state: RwLock::new(CacheState {
+                entries: HashMap::with_capacity(max_entries),
+                keys: VecDeque::with_capacity(max_entries),
+                total_bytes: 0,
+            }),
             max_entries,
+            max_bytes,
         }
     }
 
-    async fn insert_single(
-        map: &mut HashMap<ChunkKey, Bytes>,
-        keys: &mut VecDeque<ChunkKey>,
+    fn insert_single(
+        st: &mut CacheState,
         max_entries: usize,
+        max_bytes: usize,
         key: ChunkKey,
         data: Bytes,
     ) {
-        if !map.contains_key(&key) {
-            if map.len() >= max_entries {
-                if let Some(oldest) = keys.pop_front() {
-                    map.remove(&oldest);
-                }
-            }
-            keys.push_back(key.clone());
+        if let Some(prev) = st.entries.get(&key) {
+            st.total_bytes = st.total_bytes.saturating_sub(prev.len());
+        } else {
+            st.keys.push_back(key.clone());
         }
-        map.insert(key, data);
+        st.total_bytes = st.total_bytes.saturating_add(data.len());
+        st.entries.insert(key, data);
+
+        while st.entries.len() > max_entries || (st.total_bytes > max_bytes && st.entries.len() > 1)
+        {
+            if let Some(oldest) = st.keys.pop_front() {
+                if let Some(removed) = st.entries.remove(&oldest) {
+                    st.total_bytes = st.total_bytes.saturating_sub(removed.len());
+                }
+            } else {
+                break;
+            }
+        }
     }
 
     pub async fn get(&self, key: &ChunkKey) -> Option<Bytes> {
-        let map = self.entries.read().await;
+        let st = self.state.read().await;
+        let map = &st.entries;
         if let Some(exact) = map.get(key) {
             return Some(exact.clone());
         }
@@ -107,8 +130,7 @@ impl ChunkRingCache {
         if data.is_empty() {
             return;
         }
-        let mut map = self.entries.write().await;
-        let mut keys = self.keys.write().await;
+        let mut st = self.state.write().await;
 
         let page_sz = CACHE_PAGE_SIZE as usize;
         if key.offset % CACHE_PAGE_SIZE == 0
@@ -127,11 +149,11 @@ impl ChunkRingCache {
                     limit: page_sz as i32,
                 };
                 let slice = data.slice((p_idx * page_sz)..((p_idx + 1) * page_sz));
-                Self::insert_single(&mut map, &mut keys, self.max_entries, p_key, slice).await;
+                Self::insert_single(&mut st, self.max_entries, self.max_bytes, p_key, slice);
             }
             return;
         }
-        Self::insert_single(&mut map, &mut keys, self.max_entries, key, data).await;
+        Self::insert_single(&mut st, self.max_entries, self.max_bytes, key, data);
     }
 }
 

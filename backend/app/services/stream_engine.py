@@ -710,6 +710,8 @@ class StreamEngine:
                         stream_buffer.push_tail(norm_cid, message_id, target_offset, chunk_bytes, tenant_id=t_uid)
 
                 rust_timeout = 12.0 if is_head_chunk else (22.0 if is_media_player else 30.0)
+                rust_total_budget = 14.0 if is_head_chunk else (24.0 if is_media_player else 35.0)
+                rust_budget_deadline = time.monotonic() + rust_total_budget
                 worker_pos = active_clients.index(worker_client) if worker_client in active_clients else 0
                 rust_candidates = [worker_client]
                 if len(active_clients) > 1 and not is_saved_messages:
@@ -733,6 +735,10 @@ class StreamEngine:
                     cand_idx = _client_account_idx(cand_client, cand_pos) if id(cand_client) in worker_file_locs else 0
 
                     for rust_attempt in range(2):
+                        remaining_budget = rust_budget_deadline - time.monotonic()
+                        if remaining_budget <= 0.5:
+                            last_rust_err = f"total Rust budget exhausted ({rust_total_budget:.0f}s)"
+                            break
                         t_wire_start = time.monotonic()
                         try:
                             if not (rust_healthy or await rust_bridge.is_healthy()):
@@ -753,7 +759,7 @@ class StreamEngine:
                                     account_idx=cand_idx,
                                     tenant_id=t_uid,
                                 ),
-                                timeout=rust_timeout,
+                                timeout=min(rust_timeout, remaining_budget),
                             )
                             if rust_data and len(rust_data) > 0:
                                 t_wire_ms = (time.monotonic() - t_wire_start) * 1000.0

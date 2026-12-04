@@ -149,6 +149,7 @@ async def test_stream_engine_hedges_slow_chunk0_onto_fast_secondary_and_rejects_
 
     with patch("app.services.rust_bridge.rust_bridge.is_healthy", AsyncMock(return_value=True)), \
          patch("app.services.rust_bridge.rust_bridge.stream_chunk", side_effect=fake_rust_chunk), \
+         patch("app.telegram_client.TelegramClientManager.get_relay_channel_id", return_value=0), \
          patch("app.telegram_client.TelegramClientManager.get_active_streaming_clients", AsyncMock(return_value=[primary_client, secondary_client])):
         t0 = time.monotonic()
         gen = engine.stream_media(

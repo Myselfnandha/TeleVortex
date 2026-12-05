@@ -36,6 +36,7 @@ class ChatsFragment : Fragment() {
     private val threadMessages = mutableListOf<CoreMessage>()
     private var hasMoreOlder = false
     private var isLoadingMessages = false
+    private var isServerSearchActive = false
 
     override fun onCreateView(
         inflater: LayoutInflater,
@@ -135,6 +136,9 @@ class ChatsFragment : Fragment() {
     }
 
     private fun applyDialogFilters() {
+        // Don't clobber an active server search result with the full dialog list.
+        if (isServerSearchActive) return@applyDialogFilters
+
         val b = _binding ?: return
         val all = sessionVm.dialogs.value
         val q = b.etChatSearch.text?.toString()?.trim().orEmpty()
@@ -165,6 +169,8 @@ class ChatsFragment : Fragment() {
             return
         }
         binding.swipeDialogs.isRefreshing = true
+        // Mark this as an active server search so observeViewModel won't clobber the results.
+        isServerSearchActive = true
         viewLifecycleOwner.lifecycleScope.launch {
             val res = runCatching {
                 val api = TgPowerApp.instance.ensureCoreReady(restoreSavedSlots = false).getOrThrow()
@@ -175,7 +181,10 @@ class ChatsFragment : Fragment() {
             res.onSuccess { matches ->
                 dialogAdapter.submitList(matches)
                 b.tvDialogsEmpty.visibility = if (matches.isEmpty()) View.VISIBLE else View.GONE
-            }.onFailure { err ->
+                isServerSearchActive = false
+            }
+            res.onFailure { err ->
+                isServerSearchActive = false
                 Snackbar.make(b.root, err.message ?: "Dialog search failed", Snackbar.LENGTH_SHORT).show()
             }
         }
@@ -298,12 +307,21 @@ class ChatsFragment : Fragment() {
             val b = _binding ?: return@launch
             b.btnQuickSend.isEnabled = true
 
-            res.onSuccess { (_, latest) ->
+            res.onSuccess { (sent, _) ->
                 b.etQuickMessage.setText("")
+                val newMsgId = sent.messageId
                 val existingIds = threadMessages.mapTo(HashSet()) { it.messageId }
-                val newlyAdded = latest.sortedBy { it.messageId }.filter { existingIds.add(it.messageId) }
-                if (newlyAdded.isNotEmpty()) {
-                    threadMessages.addAll(newlyAdded)
+                if (existingIds.add(newMsgId)) {
+                    val newMsg = CoreMessage(
+                        messageId = newMsgId,
+                        chatId = chat.chatId,
+                        date = System.currentTimeMillis() / 1000,
+                        senderName = "",
+                        text = text,
+                        links = emptyList(),
+                        media = null,
+                    )
+                    threadMessages.add(newMsg)
                     messageAdapter.submitList(threadMessages.toList()) {
                         b.rvThreadMessages.scrollToPosition(threadMessages.lastIndex)
                     }

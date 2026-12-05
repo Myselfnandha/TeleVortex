@@ -129,6 +129,22 @@ class MainActivity : AppCompatActivity(), MainPlaybackHost {
         if (savedInstanceState != null) {
             activeTabId = savedInstanceState.getInt(STATE_ACTIVE_TAB, R.id.nav_cinema)
             askedNotificationPermission = savedInstanceState.getBoolean(STATE_ASKED_NOTIF, false)
+            // Restore auth-gate login state.
+            gateLoginStep = GateLoginStep.values()[savedInstanceState.getInt(STATE_GATE_STEP, GateLoginStep.PHONE.ordinal)]
+            gatePhone = savedInstanceState.getString(STATE_GATE_PHONE).orEmpty()
+            gateLoginTokenId = savedInstanceState.getString(STATE_GATE_TOKEN_ID).orEmpty()
+            gate2faHint = savedInstanceState.getString(STATE_GATE_2FA_HINT)?.takeIf { it.isNotEmpty() }
+            gateLoginBusy = savedInstanceState.getBoolean(STATE_GATE_BUSY, false)
+            // Restore pending download.
+            pendingDownload = if (savedInstanceState.containsKey(STATE_PD_CHAT_ID)) {
+                PendingDownload(
+                    chatId = savedInstanceState.getLong(STATE_PD_CHAT_ID),
+                    messageId = savedInstanceState.getLong(STATE_PD_MSG_ID),
+                    filename = savedInstanceState.getString(STATE_PD_FILENAME).orEmpty(),
+                    mimeType = savedInstanceState.getString(STATE_PD_MIME).orEmpty(),
+                    sizeBytes = savedInstanceState.getLong(STATE_PD_SIZE),
+                )
+            } else null
             restorePendingPlayback(savedInstanceState)
         }
 
@@ -190,6 +206,20 @@ class MainActivity : AppCompatActivity(), MainPlaybackHost {
         super.onSaveInstanceState(outState)
         outState.putInt(STATE_ACTIVE_TAB, activeTabId)
         outState.putBoolean(STATE_ASKED_NOTIF, askedNotificationPermission)
+        // Auth-gate login state — survives configuration changes.
+        outState.putInt(STATE_GATE_STEP, gateLoginStep.ordinal)
+        outState.putString(STATE_GATE_PHONE, gatePhone)
+        outState.putString(STATE_GATE_TOKEN_ID, gateLoginTokenId)
+        outState.putString(STATE_GATE_2FA_HINT, gate2faHint.orEmpty())
+        outState.putBoolean(STATE_GATE_BUSY, gateLoginBusy)
+        // Pending download — survives configuration changes.
+        pendingDownload?.let { p ->
+            outState.putLong(STATE_PD_CHAT_ID, p.chatId)
+            outState.putLong(STATE_PD_MSG_ID, p.messageId)
+            outState.putString(STATE_PD_FILENAME, p.filename)
+            outState.putString(STATE_PD_MIME, p.mimeType)
+            outState.putLong(STATE_PD_SIZE, p.sizeBytes)
+        }
         pendingPlayback?.let { p ->
             outState.putLong(STATE_PB_CHAT_ID, p.chatId)
             outState.putLong(STATE_PB_MSG_ID, p.messageId)
@@ -268,7 +298,7 @@ class MainActivity : AppCompatActivity(), MainPlaybackHost {
         for (frag in all) {
             if (frag === target) tx.show(frag) else tx.hide(frag)
         }
-        tx.commitAllowingStateLoss()
+        tx.commit()
     }
 
     private fun setupTopBarActions() {
@@ -804,5 +834,19 @@ class MainActivity : AppCompatActivity(), MainPlaybackHost {
         const val STATE_PB_TITLE = "state_pb_title"
         const val STATE_PB_FILENAME = "state_pb_filename"
         const val STATE_PB_DURATION = "state_pb_duration"
+
+        // Auth-gate login state — survives configuration changes.
+        const val STATE_GATE_STEP = "state_gate_step"
+        const val STATE_GATE_PHONE = "state_gate_phone"
+        const val STATE_GATE_TOKEN_ID = "state_gate_token_id"
+        const val STATE_GATE_2FA_HINT = "state_gate_2fa_hint"
+        const val STATE_GATE_BUSY = "state_gate_busy"
+
+        // Pending download — survives configuration changes.
+        const val STATE_PD_CHAT_ID = "state_pd_chat_id"
+        const val STATE_PD_MSG_ID = "state_pd_msg_id"
+        const val STATE_PD_FILENAME = "state_pd_filename"
+        const val STATE_PD_MIME = "state_pd_mime"
+        const val STATE_PD_SIZE = "state_pd_size"
     }
 }

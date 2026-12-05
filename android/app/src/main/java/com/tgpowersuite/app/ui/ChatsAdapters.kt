@@ -208,6 +208,7 @@ class ChatMessageAdapter(
                 ThumbnailCache.loadInto(
                     imageView = binding.ivMsgMediaThumb,
                     scope = scope,
+                    context = binding.root.context,
                     chatId = msg.chatId,
                     messageId = msg.messageId,
                     hasThumb = media.hasThumb,

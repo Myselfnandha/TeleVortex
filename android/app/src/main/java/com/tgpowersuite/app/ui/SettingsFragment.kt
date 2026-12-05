@@ -450,7 +450,7 @@ class SettingsFragment : Fragment() {
         val disk = UiFormatters.formatBytes(health.diskCacheBytes)
         val throughput = String.format(java.util.Locale.US, "%.2f MB/s", health.throughputMbs)
         b.tvCacheHealthUsage.text =
-            "RAM: $ram / 32 MB  •  Disk: $disk / ${health.diskCacheMaxMb} MB  •  $throughput"
+            "RAM cache: $ram  •  Disk: $disk / ${health.diskCacheMaxMb} MB  •  $throughput"
     }
 
     private fun setupSnifferPolling() {

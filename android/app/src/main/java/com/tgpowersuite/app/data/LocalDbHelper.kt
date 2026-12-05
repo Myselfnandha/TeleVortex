@@ -140,7 +140,19 @@ class LocalDbHelper(context: Context) :
     }
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
-        // Future schema migrations go here.
+        if (oldVersion < newVersion) {
+            // Migration path for future schema changes.
+            // Example pattern for bumping DATABASE_VERSION:
+            // if (oldVersion < 2) { db.execSQL("ALTER TABLE ...") }
+            //
+            // Never drop tables here without a data-preserving migration, as
+            // existing user data (continue-watching, transfers, watchlist, detections)
+            // would be silently destroyed.
+            android.util.Log.w(
+                "LocalDbHelper",
+                "Upgrading DB from v$oldVersion to v$newVersion — no migration defined.",
+            )
+        }
     }
 
     // --- Continue Watching ---

@@ -215,7 +215,10 @@ class CinemaFragment : Fragment() {
                 val existingIds = loadedMessages.mapTo(HashSet()) { it.messageId }
                 val fresh = mediaOnly.filter { existingIds.add(it.messageId) }
                 loadedMessages.addAll(fresh)
-                hasMoreMessages = batch.size >= PAGE_SIZE
+                // Only show "Load Older Media" when a fresh page returned more than zero new items
+                // AND we actually consumed new content. A page equal to PAGE_SIZE with zero fresh
+                // items means we've reached the end.
+                hasMoreMessages = fresh.isNotEmpty() && batch.size >= PAGE_SIZE
                 rebuildFeed()
             }.onFailure { err ->
                 Snackbar.make(b.root, err.message ?: "Failed to load media", Snackbar.LENGTH_LONG).show()

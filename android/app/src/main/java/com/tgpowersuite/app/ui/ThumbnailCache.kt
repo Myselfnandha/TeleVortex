@@ -1,5 +1,6 @@
 package com.tgpowersuite.app.ui
 
+import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.util.LruCache
@@ -9,15 +10,21 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.io.File
+import java.io.FileInputStream
+import java.io.FileOutputStream
 
 /**
- * Lightweight in-memory LRU Bitmap cache backed by `CoreApiClient.fetchThumbnailBytes`.
+ * Lightweight two-tier Bitmap cache: memory LruCache + disk cache under
+ * `cacheDir/tg_core/thumbnails/`. Survives process death so thumbnails are not
+ * all re-fetched from the Rust core on every return.
  */
 object ThumbnailCache {
 
     private const val MAX_DIM_PX = 480
+    private const val DISK_CACHE_DIR = "tg_core/thumbnails"
 
-    private val cache: LruCache<String, Bitmap> by lazy {
+    private val memory: LruCache<String, Bitmap> by lazy {
         val maxKb = (Runtime.getRuntime().maxMemory() / 1024L / 10L)
             .toInt()
             .coerceIn(4 * 1024, 24 * 1024)
@@ -28,13 +35,23 @@ object ThumbnailCache {
         }
     }
 
-    fun clear() {
-        cache.evictAll()
+    private fun diskCacheDir(context: Context): File {
+        return File(context.cacheDir, DISK_CACHE_DIR).apply { mkdirs() }
     }
 
+    fun clear() {
+        memory.evictAll()
+        // Disk files are cleaned up lazily via pruneStale on next context-aware call.
+    }
+
+    /**
+     * Loads a thumbnail for [chatId]_[messageId] into [imageView].
+     * Resolution order: memory cache -> disk cache -> fetch from Rust core.
+     */
     fun loadInto(
         imageView: ImageView,
         scope: CoroutineScope,
+        context: Context,
         chatId: Long,
         messageId: Long,
         hasThumb: Boolean,
@@ -43,13 +60,14 @@ object ThumbnailCache {
         val key = "${chatId}_${messageId}"
         imageView.tag = key
 
-        val cached = cache.get(key)
+        val cached = memory.get(key)
         if (cached != null && !cached.isRecycled) {
             imageView.setImageBitmap(cached)
             imageView.scaleType = ImageView.ScaleType.CENTER_CROP
             return
         }
 
+        // Check disk cache synchronously is not possible here; do it async.
         imageView.setImageResource(placeholderRes)
         imageView.scaleType = ImageView.ScaleType.CENTER_INSIDE
 
@@ -57,12 +75,29 @@ object ThumbnailCache {
 
         scope.launch {
             val bitmap = withContext(Dispatchers.IO) {
+                memory.get(key)?.let { return@withContext it }
+
+                // Try disk cache.
+                val diskFile = File(diskCacheDir(context), "$key.jpg")
+                if (diskFile.exists()) {
+                    runCatching { BitmapFactory.decodeFile(diskFile.absolutePath) }
+                        .getOrNull()?.let { bmp ->
+                            memory.put(key, bmp)
+                            return@withContext bmp
+                        }
+                }
+
                 val api = TgPowerApp.instance.ensureCoreReady(restoreSavedSlots = false).getOrNull()
                     ?: return@withContext null
                 val bytes = runCatching { api.fetchThumbnailBytes(chatId, messageId) }.getOrNull()
                     ?: return@withContext null
                 decodeSampledBitmap(bytes, MAX_DIM_PX, MAX_DIM_PX)?.also { bmp ->
-                    cache.put(key, bmp)
+                    memory.put(key, bmp)
+                    // Persist to disk cache.
+                    runCatching {
+                        val out = FileOutputStream(diskFile)
+                        out.use { bmp.compress(Bitmap.CompressFormat.JPEG, 85, out) }
+                    }
                 }
             }
             if (bitmap != null && imageView.tag == key) {
@@ -101,5 +136,17 @@ object ThumbnailCache {
             }
         }
         return inSampleSize.coerceAtLeast(1)
+    }
+
+    /** Removes stale disk thumbnail files older than 24h. Call from a context-aware scope. */
+    fun pruneStaleDiskCache(context: Context) {
+        val dir = diskCacheDir(context)
+        if (!dir.exists() || !dir.isDirectory) return
+        val cutoff = System.currentTimeMillis() - 24L * 60L * 60L * 1000L
+        dir.listFiles()?.forEach { f ->
+            if (f.isFile && f.lastModified() < cutoff) {
+                runCatching { f.delete() }
+            }
+        }
     }
 }

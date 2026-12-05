@@ -1,6 +1,9 @@
 package com.tgpowersuite.app.ui
 
 import android.content.Context
+import android.content.Intent
+import android.net.Uri
+import android.text.TextUtils
 import android.view.LayoutInflater
 import android.view.View
 import androidx.core.widget.doAfterTextChanged
@@ -38,6 +41,14 @@ object AuthDialogs {
             binding.etDialogApiHash.setText(initialApiHash)
         }
 
+        // Inline validation: clear error as user types
+        binding.etDialogApiId.doAfterTextChanged {
+            binding.tvDialogApiError.visibility = View.GONE
+        }
+        binding.etDialogApiHash.doAfterTextChanged {
+            binding.tvDialogApiError.visibility = View.GONE
+        }
+
         val dialog = MaterialAlertDialogBuilder(context, R.style.ThemeOverlay_TGPowerSuite_AlertDialog)
             .setTitle("Telegram API Credentials")
             .setView(binding.root)
@@ -64,6 +75,11 @@ object AuthDialogs {
                 binding.tvDialogApiError.visibility = View.GONE
                 onSaved(parsedId, hashText)
                 dialog.dismiss()
+            }
+
+            // Make my.telegram.org link clickable
+            binding.root.findViewById<android.widget.TextView>(R.id.tvDialogApiDesc)?.let { desc ->
+                desc.movementMethod = android.text.method.LinkMovementMethod.getInstance()
             }
         }
         dialog.show()

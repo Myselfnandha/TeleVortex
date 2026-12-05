@@ -146,6 +146,18 @@
                         android:text="Select a channel or chat to browse streamable videos."
                         android:textColor="?attr/suiteTextSecondary"
                         android:textSize="13sp" />
+
+                    <com.google.android.material.button.MaterialButton
+                        android:id="@+id/btnCinemaBrowsePopular"
+                        style="@style/Widget.TGPowerSuite.Button.Secondary"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="12dp"
+                        android:insetTop="0dp"
+                        android:insetBottom="0dp"
+                        android:text="Browse Popular Channels"
+                        android:textSize="12sp"
+                        android:visibility="gone" />
                 </LinearLayout>
             </com.google.android.material.card.MaterialCardView>
         </FrameLayout>

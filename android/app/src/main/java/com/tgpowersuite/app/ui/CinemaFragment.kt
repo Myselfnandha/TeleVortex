@@ -133,6 +133,7 @@ class CinemaFragment : Fragment() {
 
         observeSessionState()
         refreshContinueWatching()
+        setupBrowsePopular()
     }
 
     override fun onResume() {
@@ -245,6 +246,29 @@ class CinemaFragment : Fragment() {
             "Select a channel or chat to browse streamable videos."
         } else {
             "No matching media found in ${selectedDialog?.title}."
+        }
+        // Show "Browse Popular Channels" only when no dialog has been chosen yet.
+        b.btnCinemaBrowsePopular.visibility =
+            if (selectedDialog == null && noVideos) View.VISIBLE else View.GONE
+    }
+
+    private fun setupBrowsePopular() {
+        binding.btnCinemaBrowsePopular.setOnClickListener {
+            val dialogs = sessionVm.dialogs.value
+            if (dialogs.isEmpty()) {
+                sessionVm.refreshDialogs(force = true)
+                Snackbar.make(binding.root, "Loading chats...", Snackbar.LENGTH_SHORT).show()
+                return@setOnClickListener
+            }
+            // Prefer channels, then groups, then users.
+            val popular = dialogs.firstOrNull { it.kind == "channel" }
+                ?: dialogs.firstOrNull { it.kind == "group" }
+                ?: dialogs.firstOrNull()
+            if (popular != null) {
+                selectedDialog = popular
+                binding.btnCinemaSelectChat.text = "${popular.title} ▾"
+                loadMediaFeed(reset = true)
+            }
         }
     }
 

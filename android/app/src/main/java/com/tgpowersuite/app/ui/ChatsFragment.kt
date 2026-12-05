@@ -1,10 +1,13 @@
 package com.tgpowersuite.app.ui
 
 import android.os.Bundle
+import android.text.TextUtils
 import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewGroup
 import android.view.inputmethod.EditorInfo
+import android.widget.EditText
+import androidx.appcompat.app.AlertDialog
 import androidx.core.widget.doAfterTextChanged
 import androidx.fragment.app.Fragment
 import androidx.fragment.app.activityViewModels
@@ -37,6 +40,7 @@ class ChatsFragment : Fragment() {
     private var hasMoreOlder = false
     private var isLoadingMessages = false
     private var isServerSearchActive = false
+    private var threadSearchQuery: String? = null
 
     override fun onCreateView(
         inflater: LayoutInflater,
@@ -96,6 +100,7 @@ class ChatsFragment : Fragment() {
                 loadMessages(reset = true)
             }
         }
+        binding.btnThreadSearch.setOnClickListener { showThreadSearchDialog() }
         binding.btnThreadLoadOlder.setOnClickListener {
             loadMessages(reset = false)
         }
@@ -289,6 +294,46 @@ class ChatsFragment : Fragment() {
                 Snackbar.make(b.root, err.message ?: "Failed to load messages", Snackbar.LENGTH_LONG).show()
             }
         }
+    }
+
+    private fun showThreadSearchDialog() {
+        val input = EditText(requireContext()).apply {
+            hint = "Search messages..."
+            inputType = android.text.InputType.TYPE_CLASS_TEXT
+            setSingleLine(true)
+        }
+        val dialog = AlertDialog.Builder(requireContext(), R.style.ThemeOverlay_TGPowerSuite_AlertDialog)
+            .setTitle("Search Messages")
+            .setView(input)
+            .setPositiveButton("Search") { _, _ ->
+                val q = input.text.toString().trim()
+                threadSearchQuery = if (q.isEmpty()) null else q
+                applyThreadMessageFilter()
+            }
+            .setNegativeButton("Clear") { _, _ ->
+                threadSearchQuery = null
+                input.setText("")
+                applyThreadMessageFilter()
+            }
+            .setNeutralButton("Cancel", null)
+            .create()
+        dialog.show()
+    }
+
+    private fun applyThreadMessageFilter() {
+        val b = _binding ?: return
+        val q = threadSearchQuery
+        if (q == null || q.isEmpty()) {
+            messageAdapter.submitList(threadMessages)
+            b.tvThreadEmpty.visibility = if (threadMessages.isEmpty()) View.VISIBLE else View.GONE
+            return
+        }
+        val filtered = threadMessages.filter {
+            it.text.contains(q, ignoreCase = true) ||
+                it.senderName.contains(q, ignoreCase = true)
+        }
+        messageAdapter.submitList(filtered)
+        b.tvThreadEmpty.visibility = if (filtered.isEmpty()) View.VISIBLE else View.GONE
     }
 
     private fun sendQuickMessage() {

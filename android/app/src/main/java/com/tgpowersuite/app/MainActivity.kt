@@ -7,6 +7,7 @@ import android.content.res.ColorStateList
 import android.os.Build
 import android.os.Bundle
 import android.view.View
+import android.view.WindowManager
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
@@ -600,6 +601,7 @@ class MainActivity : AppCompatActivity(), MainPlaybackHost {
                     "Booting embedded Rust MTProto engine..."
                 }
                 clearGateError()
+                window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
             }
 
             GateState.NeedsApiCreds -> {
@@ -617,6 +619,7 @@ class MainActivity : AppCompatActivity(), MainPlaybackHost {
                 if (creds.apiHash.isNotBlank() && gate.etGateApiHash.text.isNullOrBlank()) {
                     gate.etGateApiHash.setText(creds.apiHash)
                 }
+                window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
             }
 
             GateState.NeedsSlot0Login -> {
@@ -627,6 +630,7 @@ class MainActivity : AppCompatActivity(), MainPlaybackHost {
                 gate.gateRetryRow.visibility = View.GONE
                 renderGateStepPills(step2Active = true)
                 renderGateLoginSubStep()
+                window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
             }
 
             is GateState.Error -> {
@@ -637,10 +641,12 @@ class MainActivity : AppCompatActivity(), MainPlaybackHost {
                 gate.gateRetryRow.visibility = View.VISIBLE
                 renderGateStepPills(step2Active = TgPowerApp.instance.credentialStore.hasApiCredentials())
                 showGateError(state.message)
+                window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
             }
 
             GateState.Ready -> {
                 gate.root.visibility = View.GONE
+                window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
                 requestNotificationPermissionIfNeeded()
             }
         }

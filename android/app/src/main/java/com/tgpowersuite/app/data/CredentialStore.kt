@@ -95,6 +95,10 @@ class CredentialStore(context: Context) {
             .remove(KEY_API_ID)
             .remove(KEY_API_HASH)
             .apply()
+        // Also clear account metadata so no partial auth state lingers.
+        for (slot in 0..MAX_SLOT) {
+            clearAccountMetadata(slot)
+        }
     }
 
     fun saveAccountMetadata(account: CoreAccount) {

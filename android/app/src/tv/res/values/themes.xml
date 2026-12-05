@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- TV Theme - Dark first, optimized for 10-foot UI -->
+    <style name="Theme.TGPowerSuite.TV" parent="Theme.Leanback">
+        <item name="colorPrimary">@color/suite_accent_primary</item>
+        <item name="colorPrimaryDark">@color/suite_bg</item>
+        <item name="colorAccent">@color/suite_accent_secondary</item>
+        <item name="android:windowBackground">@color/suite_bg</item>
+        <item name="android:textColorPrimary">@color/suite_text_primary</item>
+        <item name="android:textColorSecondary">@color/suite_text_secondary</item>
+    </style>
+
+    <style name="Theme.TGPowerSuite.TV.ShareDialog" parent="Theme.Leanback">
+        <item name="android:windowBackground">@color/suite_bg</item>
+    </style>
+
+    <!-- Colors -->
+    <color name="suite_bg">#0A0A0A</color>
+    <color name="suite_surface">#1A1A1A</color>
+    <color name="suite_accent_primary">#00D9A5</color>
+    <color name="suite_accent_secondary">#FF0055</color>
+    <color name="suite_accent_tertiary">#6366F1</color>
+    <color name="suite_text_primary">#FFFFFF</color>
+    <color name="suite_text_secondary">#A0A0A0</color>
+    <color name="suite_text_muted">#666666</color>
+    <color name="suite_error">#FF0055</color>
+    <color name="suite_success">#00D9A5</color>
+    <color name="suite_warning">#FFB800</color>
+    <color name="suite_outline">#333333</color>
+    <color name="suite_divider">#2A2A2A</color>
+</resources>

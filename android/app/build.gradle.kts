@@ -28,6 +28,16 @@ android {
     namespace = "com.tgpowersuite.app"
     compileSdk = 35
 
+    flavorDimensions += "platform"
+    productFlavors {
+        create("phone") {
+            dimension = "platform"
+        }
+        create("tv") {
+            dimension = "platform"
+        }
+    }
+
     defaultConfig {
         applicationId = "com.tgpowersuite.app"
         minSdk = 26
@@ -117,6 +127,7 @@ dependencies {
     implementation("androidx.security:security-crypto:1.1.0-alpha06")
     implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.8.7")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
+    implementation("androidx.leanback:leanback:1.0.0")
 
     testImplementation("junit:junit:4.13.2")
 }

@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- TV-specific dimensions for 10-foot UI -->
+    <dimen name="tv_browse_header_height">56dp</dimen>
+    <dimen name="tv_row_height">200dp</dimen>
+    <dimen name="tv_item_height">180dp</dimen>
+    <dimen name="tv_item_width">270dp</dimen>
+    <dimen name="tv_padding_horizontal">32dp</dimen>
+    <dimen name="tv_padding_vertical">24dp</dimen>
+    <dimen name="tv_text_large">24sp</dimen>
+    <dimen name="tv_text_medium">18sp</dimen>
+    <dimen name="tv_text_small">16sp</dimen>
+</resources>

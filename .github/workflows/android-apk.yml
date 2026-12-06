@@ -173,7 +173,7 @@ jobs:
         run: |
           set -euo pipefail
           test -s android/app/src/main/jniLibs/arm64-v8a/libtg_core.so
-          chmod +x android/gradlew
+          chmod +x android/gradlew || true
 
       - name: Run Android Unit Tests
         working-directory: android

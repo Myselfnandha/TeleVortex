@@ -226,12 +226,14 @@ jobs:
 
       - name: Build Release APK (arm64-v8a)
         working-directory: android
-        run: ./gradlew :app:assembleRelease --no-daemon
+        run: |
+          ./gradlew :app:assemblePhoneRelease --no-daemon
+          ./gradlew :app:assembleTvRelease --no-daemon
 
       - name: Verify, Package & Summarize Release APK
         run: |
           set -euo pipefail
-          APK_PATH="android/app/build/outputs/apk/release/app-release.apk"
+          APK_PATH="android/app/build/outputs/apk/phone/release/app-phone-release.apk"
           if [ ! -s "${APK_PATH}" ]; then
             echo "Missing or empty APK at ${APK_PATH}" >&2
             exit 1

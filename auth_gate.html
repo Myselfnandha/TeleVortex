@@ -1,0 +1,351 @@
+<!DOCTYPE html><html lang="en"><head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Auth Gate — TG Power Suite</title>
+  <script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
+  <script id="tailwind-config">/** @type {import('tailwindcss').Config} */
+globalThis.tailwind = globalThis.tailwind || {};
+globalThis.tailwind.config = {
+  darkMode: 'class',
+  theme: {
+    extend: {
+      colors: {
+        'accent': '#E11D48',
+        'success': '#15803D',
+        'on-success': '#FFFFFF',
+        'warning': '#B45309',
+        'on-warning': '#FFFFFF',
+        'light-primary': '#0037B0',
+        'light-on-primary': '#FFFFFF',
+        'light-primary-container': '#1D4ED8',
+        'light-on-primary-container': '#CAD3FF',
+        'light-secondary': '#BA0035',
+        'light-on-secondary': '#FFFFFF',
+        'light-secondary-container': '#E21E49',
+        'light-on-secondary-container': '#FFFBFF',
+        'light-tertiary': '#7F2500',
+        'light-on-tertiary': '#FFFFFF',
+        'light-tertiary-container': '#A73400',
+        'light-on-tertiary-container': '#FFC9B7',
+        'light-error': '#BA1A1A',
+        'light-on-error': '#FFFFFF',
+        'light-error-container': '#FFDAD6',
+        'light-on-error-container': '#93000A',
+        'light-background': '#F7F9FB',
+        'light-on-background': '#191C1E',
+        'light-surface': '#F7F9FB',
+        'light-surface-dim': '#D8DADC',
+        'light-surface-bright': '#F7F9FB',
+        'light-surface-container-lowest': '#FFFFFF',
+        'light-surface-container-low': '#F2F4F6',
+        'light-surface-container': '#ECEEF0',
+        'light-surface-container-high': '#E6E8EA',
+        'light-surface-container-highest': '#E0E3E5',
+        'light-on-surface': '#191C1E',
+        'light-surface-variant': '#E0E1F4',
+        'light-on-surface-variant': '#434655',
+        'light-outline': '#747686',
+        'light-outline-variant': '#C4C5D7',
+        'light-inverse-surface': '#2D3133',
+        'light-inverse-on-surface': '#EFF1F3',
+        'light-inverse-primary': '#B7C4FF',
+        'dark-primary': '#B7C4FF',
+        'dark-on-primary': '#002682',
+        'dark-primary-container': '#1D4ED8',
+        'dark-on-primary-container': '#CAD3FF',
+        'dark-secondary': '#FFB3B6',
+        'dark-on-secondary': '#68001A',
+        'dark-secondary-container': '#CC003C',
+        'dark-on-secondary-container': '#FFDCDC',
+        'dark-tertiary': '#FFB59C',
+        'dark-on-tertiary': '#5C1900',
+        'dark-tertiary-container': '#A73400',
+        'dark-on-tertiary-container': '#FFC9B7',
+        'dark-error': '#FFB4AB',
+        'dark-on-error': '#690005',
+        'dark-error-container': '#93000A',
+        'dark-on-error-container': '#FFDAD6',
+        'dark-background': '#101415',
+        'dark-on-background': '#E0E3E5',
+        'dark-surface': '#101415',
+        'dark-surface-dim': '#101415',
+        'dark-surface-bright': '#363A3B',
+        'dark-surface-container-lowest': '#0B0F10',
+        'dark-surface-container-low': '#191C1E',
+        'dark-surface-container': '#1D2022',
+        'dark-surface-container-high': '#272A2C',
+        'dark-surface-container-highest': '#323537',
+        'dark-on-surface': '#E0E3E5',
+        'dark-surface-variant': '#434655',
+        'dark-on-surface-variant': '#C4C5D7',
+        'dark-outline': '#8E90A0',
+        'dark-outline-variant': '#434655',
+        'dark-inverse-surface': '#E0E3E5',
+        'dark-inverse-on-surface': '#2D3133',
+        'dark-inverse-primary': '#2151DA',
+      },
+      borderRadius: {
+        'sm': '8px',
+        'DEFAULT': '12px',
+        'md': '12px',
+        'lg': '24px',
+        'xl': '28px',
+        'full': '9999px',
+      },
+      spacing: {
+        'gutter-xs': '4px',
+        'gutter-sm': '8px',
+        'gutter-md': '12px',
+        'gutter-lg': '20px',
+        'gutter-xl': '28px',
+        'section': '32px',
+        'page-margin': '20px',
+      },
+      fontFamily: {
+        'display': ['"Plus Jakarta Sans"', 'sans-serif'],
+        'headline': ['"Plus Jakarta Sans"', 'sans-serif'],
+        'title': ['"Plus Jakarta Sans"', 'sans-serif'],
+        'body': ['"Instrument Sans"', 'sans-serif'],
+        'label': ['"Instrument Sans"', 'sans-serif'],
+        'mono': ['"Source Code Pro"', 'monospace'],
+      },
+      fontSize: {
+        'display-lg': ['36px', { lineHeight: '42px', letterSpacing: '-0.5px', fontWeight: '700' }],
+        'display-lg-mobile': ['28px', { lineHeight: '34px', letterSpacing: '-0.25px', fontWeight: '700' }],
+        'headline-lg': ['24px', { lineHeight: '30px', letterSpacing: '-0.2px', fontWeight: '700' }],
+        'headline-md': ['20px', { lineHeight: '26px', letterSpacing: '-0.1px', fontWeight: '600' }],
+        'title-md': ['16px', { lineHeight: '22px', letterSpacing: '0px', fontWeight: '600' }],
+        'body-lg': ['16px', { lineHeight: '24px', letterSpacing: '0px', fontWeight: '400' }],
+        'body-md': ['14px', { lineHeight: '20px', letterSpacing: '0px', fontWeight: '400' }],
+        'label-lg': ['14px', { lineHeight: '18px', letterSpacing: '0.1px', fontWeight: '600' }],
+        'label-md': ['12px', { lineHeight: '16px', letterSpacing: '0.2px', fontWeight: '500' }],
+        'label-sm': ['11px', { lineHeight: '14px', letterSpacing: '0.3px', fontWeight: '500' }],
+        'mono-md': ['13px', { lineHeight: '18px', letterSpacing: '0px', fontWeight: '500' }],
+        'mono-sm': ['11px', { lineHeight: '14px', letterSpacing: '0.2px', fontWeight: '500' }],
+      },
+      transitionDuration: {
+        'state-change': '120ms',
+        'surface-enter': '240ms',
+        'surface-exit': '160ms',
+      },
+      transitionDelay: {
+        'state-change': '0ms',
+        'surface-enter': '0ms',
+        'surface-exit': '0ms',
+      },
+      transitionTimingFunction: {
+        'state-change': 'ease-out',
+        'surface-enter': 'cubic-bezier(0.2, 0, 0, 1)',
+        'surface-exit': 'cubic-bezier(0.3, 0, 1, 1)',
+      },
+    },
+  },
+};
+if (typeof module !== 'undefined') module.exports = globalThis.tailwind.config;
+</script>
+  <link href="https://fonts.googleapis.com/css2?family=Instrument+Sans:wght@400;500;600;700&amp;family=Plus+Jakarta+Sans:wght@600;700&amp;family=Source+Code+Pro:wght@500&amp;display=swap" rel="stylesheet">
+  <link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=block" rel="stylesheet">
+  <style>.material-symbols-outlined, .material-symbols-rounded, .material-symbols-sharp, .material-icons { display: inline-block; width: 1em; height: 1em; line-height: 1 !important; box-sizing: content-box; overflow: hidden; white-space: nowrap; direction: ltr; vertical-align: middle; }</style>
+</head>
+<body class="bg-light-surface text-light-on-surface font-body antialiased">
+  <div class="min-h-[884px] w-full max-w-[390px] mx-auto bg-light-surface flex flex-col justify-center gap-4 p-page-margin" data-stitch-vh="min-h-[884px]===min-h-screen">
+    
+    <!-- Header: App emblem, title, subtitle -->
+    <header class="flex flex-col items-center text-center gap-2">
+      <div class="w-11 h-11 rounded-lg bg-light-primary text-light-on-primary flex items-center justify-center shadow-sm">
+        <span class="material-symbols-outlined text-[24px]" aria-hidden="true">bolt</span>
+      </div>
+      <div class="flex flex-col gap-0.5">
+        <h1 data-component-id="typography-display" data-component-type="typography" data-component-variant="display" data-design-text-token="display-lg-mobile" class="font-display text-display-lg-mobile text-light-on-surface leading-tight">
+          TG Power Suite
+        </h1>
+        <p data-design-text-token="body-md" class="font-body text-body-md text-light-on-surface-variant text-balance">
+          Standalone MTProto client &amp; encrypted vault
+        </p>
+      </div>
+
+      <!-- Compact Unified Mode Toggle: Auto Login | Manual -->
+      <div role="group" aria-label="Sign-in mode" class="w-full rounded-full bg-light-surface-container-high p-0.5 grid grid-cols-2 gap-0.5 mt-1">
+        <button id="mode-auto-btn" type="button" aria-pressed="true" class="inline-flex items-center justify-center gap-1.5 py-1.5 px-3 rounded-full bg-light-primary text-light-on-primary transition-colors duration-state-change ease-state-change">
+          <span class="material-symbols-outlined text-[15px]" aria-hidden="true">bolt</span>
+          <span data-design-text-token="label-md" class="font-label text-label-md">Auto Login</span>
+        </button>
+        <button id="mode-manual-btn" type="button" aria-pressed="false" class="inline-flex items-center justify-center gap-1.5 py-1.5 px-3 rounded-full bg-transparent text-light-on-surface hover:bg-light-surface-container transition-colors duration-state-change ease-state-change">
+          <span class="material-symbols-outlined text-[15px]" aria-hidden="true">edit</span>
+          <span data-design-text-token="label-md" class="font-label text-label-md">Manual</span>
+        </button>
+      </div>
+    </header>
+
+    <main class="flex flex-col gap-3">
+      <!-- Auto Login Panel (Auto-Fetch api_id & api_hash from Browser) -->
+      <section id="auto-login-panel" aria-label="Automatic browser API fetch">
+        <article data-component-id="card-action" data-component-type="card" data-component-variant="action" class="rounded-lg bg-light-surface-container-lowest p-4 flex flex-col gap-3 shadow-sm">
+          <div class="flex items-center justify-between gap-2">
+            <div class="min-w-0">
+              <p data-design-text-token="title-md" class="font-title text-title-md text-light-on-surface truncate">Browser API Fetch</p>
+              <p id="auto-login-status" data-design-text-token="mono-sm" class="font-mono text-mono-sm text-light-on-surface-variant truncate">my.telegram.org · auto-extract keys</p>
+            </div>
+            <span class="material-symbols-outlined text-[20px] text-light-primary shrink-0" aria-hidden="true">travel_explore</span>
+          </div>
+
+          <div class="flex flex-col gap-1">
+            <label for="auto-phone-input" data-design-text-token="label-md" class="font-label text-label-md text-light-on-surface">Telegram Phone</label>
+            <input id="auto-phone-input" type="tel" placeholder="+1 555 014 8820" class="w-full rounded-md bg-light-surface-container-low border border-light-outline-variant px-3 py-2 font-mono text-mono-md text-light-on-surface placeholder:text-light-on-surface-variant focus:border-light-primary focus:ring-0">
+          </div>
+
+          <div id="fetched-keys-preview" class="hidden rounded-md bg-light-surface-container-low border border-light-outline-variant px-3 py-2 flex items-center justify-between gap-2">
+            <span data-design-text-token="mono-sm" class="font-mono text-mono-sm text-light-on-surface truncate">id: 24910842 · hash: 9f4a...c81e</span>
+            <span data-design-text-token="label-sm" class="shrink-0 px-2 py-0.5 rounded-full bg-success text-on-success font-label text-label-sm">Fetched</span>
+          </div>
+
+          <button id="auto-fetch-btn" data-component-id="button-primary" data-component-type="button" data-component-variant="primary" type="button" class="w-full inline-flex items-center justify-center gap-1.5 px-4 py-2.5 rounded-full bg-light-primary text-light-on-primary hover:bg-light-primary-container transition-colors duration-state-change ease-state-change">
+            <span class="material-symbols-outlined text-[18px]" aria-hidden="true">bolt</span>
+            <span id="auto-fetch-label" data-design-text-token="label-lg" class="font-label text-label-lg">Fetch API Keys &amp; Login</span>
+          </button>
+        </article>
+      </section>
+
+      <!-- Manual Entry Container (hidden until Manual is selected) -->
+      <div id="manual-entry-container" class="hidden flex flex-col gap-3">
+        <!-- Step Pills: 1 · API Keys -> 2 · Telegram Sign-In -->
+        <div class="flex items-center justify-center gap-2">
+          <button id="step1-pill" type="button" class="px-3 py-1 rounded-full bg-light-primary text-light-on-primary">
+            <span data-design-text-token="label-sm" class="font-label text-label-sm">1 · API Keys</span>
+          </button>
+          <span class="material-symbols-outlined text-[14px] text-light-on-surface-variant" aria-hidden="true">arrow_forward</span>
+          <button id="step2-pill" type="button" class="px-3 py-1 rounded-full bg-light-surface-container-high text-light-on-surface-variant">
+            <span data-design-text-token="label-sm" class="font-label text-label-sm">2 · Sign-In</span>
+          </button>
+        </div>
+
+        <!-- Step 1 Form: api_id + api_hash + Save & Boot Core -->
+        <section id="auth-step-1" aria-label="Step 1: API Keys">
+          <article data-component-id="card-action" data-component-type="card" data-component-variant="action" class="rounded-lg bg-light-surface-container-lowest p-4 flex flex-col gap-3 shadow-sm">
+            <div class="flex flex-col gap-1">
+              <label for="api-id-input" data-design-text-token="label-md" class="font-label text-label-md text-light-on-surface">Telegram api_id</label>
+              <input id="api-id-input" type="text" placeholder="e.g. 24910842" class="w-full rounded-md bg-light-surface-container-low border border-light-outline-variant px-3 py-2 font-mono text-mono-md text-light-on-surface placeholder:text-light-on-surface-variant focus:border-light-primary focus:ring-0">
+            </div>
+
+            <div class="flex flex-col gap-1">
+              <label for="api-hash-input" data-design-text-token="label-md" class="font-label text-label-md text-light-on-surface">Telegram api_hash</label>
+              <input id="api-hash-input" type="password" placeholder="32-character hex hash" class="w-full rounded-md bg-light-surface-container-low border border-light-outline-variant px-3 py-2 font-mono text-mono-md text-light-on-surface placeholder:text-light-on-surface-variant focus:border-light-primary focus:ring-0">
+            </div>
+
+            <button id="boot-core-btn" data-component-id="button-primary" data-component-type="button" data-component-variant="primary" type="button" class="w-full px-5 py-2.5 rounded-full bg-light-primary text-light-on-primary hover:bg-light-primary-container transition-colors duration-state-change ease-state-change">
+              <span data-design-text-token="label-lg" class="font-label text-label-lg">Save &amp; Boot Core</span>
+            </button>
+          </article>
+        </section>
+
+        <!-- Step 2 Form: Phone -> OTP -> 2FA -->
+        <section id="auth-step-2" aria-label="Step 2: Telegram Sign-In" class="hidden">
+          <article data-component-id="card-action" data-component-type="card" data-component-variant="action" class="rounded-lg bg-light-surface-container-lowest p-4 flex flex-col gap-3 shadow-sm">
+            <div class="flex flex-col gap-1">
+              <label for="phone-input" data-design-text-token="label-md" class="font-label text-label-md text-light-on-surface">Phone Number</label>
+              <input id="phone-input" type="tel" placeholder="+1 555 014 8820" class="w-full rounded-md bg-light-surface-container-low border border-light-outline-variant px-3 py-2 font-mono text-mono-md text-light-on-surface placeholder:text-light-on-surface-variant focus:border-light-primary focus:ring-0">
+            </div>
+
+            <button data-component-id="button-secondary" data-component-type="button" data-component-variant="secondary" type="button" class="w-full px-4 py-2 rounded-full bg-light-surface-container-high text-light-on-surface">
+              <span data-design-text-token="label-lg" class="font-label text-label-lg">Send Verification Code</span>
+            </button>
+
+            <div class="flex flex-col gap-1">
+              <label for="otp-input" data-design-text-token="label-md" class="font-label text-label-md text-light-on-surface">OTP Code</label>
+              <input id="otp-input" type="text" placeholder="5-digit Telegram code" class="w-full rounded-md bg-light-surface-container-low border border-light-outline-variant px-3 py-2 font-mono text-mono-md text-light-on-surface placeholder:text-light-on-surface-variant focus:border-light-primary focus:ring-0">
+            </div>
+
+            <div class="flex flex-col gap-1">
+              <label for="twofa-input" data-design-text-token="label-md" class="font-label text-label-md text-light-on-surface">2FA Password (optional)</label>
+              <input id="twofa-input" type="password" placeholder="Cloud password" class="w-full rounded-md bg-light-surface-container-low border border-light-outline-variant px-3 py-2 font-body text-body-md text-light-on-surface placeholder:text-light-on-surface-variant focus:border-light-primary focus:ring-0">
+            </div>
+
+            <button data-component-id="button-primary" data-component-type="button" data-component-variant="primary" type="button" class="w-full px-5 py-2.5 rounded-full bg-light-primary text-light-on-primary hover:bg-light-primary-container">
+              <span data-design-text-token="label-lg" class="font-label text-label-lg">Unlock &amp; Sign In</span>
+            </button>
+          </article>
+        </section>
+      </div>
+    </main>
+
+    <!-- Security Footer: FLAG_SECURE -->
+    <footer class="pb-4 flex items-center justify-center gap-2 text-light-on-surface-variant">
+      <span class="material-symbols-outlined text-[18px] text-success" aria-hidden="true">enhanced_encryption</span>
+      <span data-design-text-token="mono-sm" class="font-mono text-mono-sm">FLAG_SECURE active · Screenshots blocked</span>
+    </footer>
+  </div>
+
+  <script>
+    (function () {
+      var modeAutoBtn = document.getElementById('mode-auto-btn');
+      var modeManualBtn = document.getElementById('mode-manual-btn');
+      var autoPanel = document.getElementById('auto-login-panel');
+      var manualContainer = document.getElementById('manual-entry-container');
+      var s1Pill = document.getElementById('step1-pill');
+      var s2Pill = document.getElementById('step2-pill');
+      var s1Card = document.getElementById('auth-step-1');
+      var s2Card = document.getElementById('auth-step-2');
+      var bootBtn = document.getElementById('boot-core-btn');
+
+      function setMode(mode) {
+        var isAuto = mode === 'auto';
+        if (autoPanel) autoPanel.classList.toggle('hidden', !isAuto);
+        if (manualContainer) manualContainer.classList.toggle('hidden', isAuto);
+        if (modeAutoBtn) {
+          modeAutoBtn.setAttribute('aria-pressed', isAuto ? 'true' : 'false');
+          modeAutoBtn.className = isAuto
+            ? 'inline-flex items-center justify-center gap-1.5 py-2 px-3 rounded-full bg-light-primary text-light-on-primary transition-colors duration-state-change ease-state-change'
+            : 'inline-flex items-center justify-center gap-1.5 py-2 px-3 rounded-full bg-transparent text-light-on-surface hover:bg-light-surface-container transition-colors duration-state-change ease-state-change';
+        }
+        if (modeManualBtn) {
+          modeManualBtn.setAttribute('aria-pressed', !isAuto ? 'true' : 'false');
+          modeManualBtn.className = !isAuto
+            ? 'inline-flex items-center justify-center gap-1.5 py-2 px-3 rounded-full bg-light-primary text-light-on-primary transition-colors duration-state-change ease-state-change'
+            : 'inline-flex items-center justify-center gap-1.5 py-2 px-3 rounded-full bg-transparent text-light-on-surface hover:bg-light-surface-container transition-colors duration-state-change ease-state-change';
+        }
+      }
+
+      function showStep(step) {
+        var isOne = step === 1;
+        s1Card.classList.toggle('hidden', !isOne);
+        s2Card.classList.toggle('hidden', isOne);
+        s1Pill.className = isOne ? 'px-3 py-1 rounded-full bg-light-primary text-light-on-primary' : 'px-3 py-1 rounded-full bg-light-surface-container-high text-light-on-surface-variant';
+        s2Pill.className = !isOne ? 'px-3 py-1 rounded-full bg-light-primary text-light-on-primary' : 'px-3 py-1 rounded-full bg-light-surface-container-high text-light-on-surface-variant';
+      }
+
+      var autoFetchBtn = document.getElementById('auto-fetch-btn');
+      var autoFetchLabel = document.getElementById('auto-fetch-label');
+      var autoStatus = document.getElementById('auto-login-status');
+      var fetchedPreview = document.getElementById('fetched-keys-preview');
+
+      if (autoFetchBtn) {
+        autoFetchBtn.addEventListener('click', function () {
+          if (autoFetchBtn.getAttribute('data-fetched') === 'true') {
+            window.location.href = '../cinema-library/CinemaLibrary.html';
+            return;
+          }
+          if (autoStatus) autoStatus.textContent = 'Opening my.telegram.org in browser...';
+          if (autoFetchLabel) autoFetchLabel.textContent = 'Extracting api_id & api_hash...';
+          setTimeout(function () {
+            if (autoStatus) autoStatus.textContent = 'Keys extracted · Booting MTProto core';
+            if (fetchedPreview) fetchedPreview.classList.remove('hidden');
+            if (autoFetchLabel) autoFetchLabel.textContent = 'Enter TG Power Suite';
+            autoFetchBtn.setAttribute('data-fetched', 'true');
+            var apiIdInput = document.getElementById('api-id-input');
+            var apiHashInput = document.getElementById('api-hash-input');
+            if (apiIdInput) apiIdInput.value = '24910842';
+            if (apiHashInput) apiHashInput.value = '9f4a21d0c81e7b3a9102e4f5a6b7c81e';
+          }, 800);
+        });
+      }
+
+      if (modeAutoBtn) modeAutoBtn.addEventListener('click', function () { setMode('auto'); });
+      if (modeManualBtn) modeManualBtn.addEventListener('click', function () { setMode('manual'); });
+      if (s1Pill) s1Pill.addEventListener('click', function () { showStep(1); });
+      if (s2Pill) s2Pill.addEventListener('click', function () { showStep(2); });
+      if (bootBtn) bootBtn.addEventListener('click', function () { showStep(2); });
+    })();
+  </script>
+
+
+</body></html>

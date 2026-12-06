@@ -50,6 +50,7 @@
     <color name="suite_emerald_text_primary">#F8FAFC</color>
     <color name="suite_emerald_text_secondary">#94A3B8</color>
     <color name="suite_emerald_text_muted">#64748B</color>
+    <color name="suite_emerald_surface_container">#0F1B2D</color>
 
     <color name="suite_emerald_glow_start">#2E10B981</color>
     <color name="suite_emerald_glow_end">#00070D17</color>
@@ -81,6 +82,7 @@
     <color name="suite_crimson_text_primary">#FDF4F7</color>
     <color name="suite_crimson_text_secondary">#B8A3BE</color>
     <color name="suite_crimson_text_muted">#7C6685</color>
+    <color name="suite_crimson_surface_container">#1B1322</color>
 
     <color name="suite_crimson_glow_start">#2EF43F5E</color>
     <color name="suite_crimson_glow_end">#000C0710</color>
@@ -112,6 +114,7 @@
     <color name="suite_obsidian_text_primary">#FAFAFA</color>
     <color name="suite_obsidian_text_secondary">#A1A1AA</color>
     <color name="suite_obsidian_text_muted">#71717A</color>
+    <color name="suite_obsidian_surface_container">#16161A</color>
 
     <color name="suite_obsidian_glow_start">#2E38BDF8</color>
     <color name="suite_obsidian_glow_end">#0009090B</color>
@@ -143,6 +146,7 @@
     <color name="suite_amoled_text_primary">#F8FAFC</color>
     <color name="suite_amoled_text_secondary">#94A3B8</color>
     <color name="suite_amoled_text_muted">#64748B</color>
+    <color name="suite_amoled_surface_container">#0A0D12</color>
 
     <color name="suite_amoled_glow_start">#2610B981</color>
     <color name="suite_amoled_glow_end">#00000000</color>
@@ -177,6 +181,7 @@
     <color name="suite_daylight_text_primary">#0F172A</color>
     <color name="suite_daylight_text_secondary">#475569</color>
     <color name="suite_daylight_text_muted">#64748B</color>
+    <color name="suite_daylight_surface_container">#E2E8F0</color>
 
     <color name="suite_daylight_glow_start">#1F059669</color>
     <color name="suite_daylight_glow_end">#00F4F7FB</color>
@@ -189,7 +194,11 @@
     <!-- =================================================================== -->
     <!-- Shared Scrims (always dark over media thumbnails across all themes) -->
     <!-- =================================================================== -->
-    <color name="suite_scrim_transparent">#00070D17</color>
+    <color name="suite_on_success">#041510</color>
+<color name="suite_on_error">#FFFFFF</color>
+<color name="suite_surface_container">#0E1726</color>
+
+<color name="suite_scrim_transparent">#00070D17</color>
     <color name="suite_scrim_mid">#44070D17</color>
     <color name="suite_scrim_dark">#CC070D17</color>
     <color name="suite_scrim_text_white">#FFFFFF</color>

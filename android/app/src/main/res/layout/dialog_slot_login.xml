@@ -30,13 +30,34 @@
             android:layout_height="wrap_content"
             android:hint="Phone number (e.g. +15550101234)">
 
-            <com.google.android.material.textfield.TextInputEditText
-                android:id="@+id/etDialogPhone"
+            <LinearLayout
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:inputType="phone"
-                android:maxLines="1"
-                android:textColor="?attr/suiteTextPrimary" />
+                android:orientation="horizontal">
+
+                <com.google.android.material.button.MaterialButton
+                    android:id="@+id/btnDialogCountryCode"
+                    style="@style/Widget.Material3.Button.OutlinedButton"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:insetTop="0dp"
+                    android:insetBottom="0dp"
+                    android:minWidth="0dp"
+                    android:paddingHorizontal="8dp"
+                    android:text="+1"
+                    android:textColor="?attr/suiteTextPrimary"
+                    android:textSize="13sp"
+                    android:textStyle="bold" />
+
+                <com.google.android.material.textfield.TextInputEditText
+                    android:id="@+id/etDialogPhone"
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_weight="1"
+                    android:inputType="phone"
+                    android:maxLines="1"
+                    android:textColor="?attr/suiteTextPrimary" />
+            </LinearLayout>
         </com.google.android.material.textfield.TextInputLayout>
     </LinearLayout>
 

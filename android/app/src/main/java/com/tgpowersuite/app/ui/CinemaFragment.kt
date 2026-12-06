@@ -62,33 +62,9 @@ class CinemaFragment : Fragment() {
             onLoadMore = { loadMediaFeed(reset = false) },
         )
 
-        binding.rvCinemaFeed.apply {
+        binding.rvCinemaMessages.apply {
             layoutManager = LinearLayoutManager(requireContext())
             adapter = feedAdapter
-        }
-
-        binding.btnCinemaSelectChat.setOnClickListener {
-            val dialogs = sessionVm.dialogs.value
-            if (dialogs.isEmpty()) {
-                sessionVm.refreshDialogs(force = true)
-                Snackbar.make(binding.root, "Loading chats...", Snackbar.LENGTH_SHORT).show()
-                return@setOnClickListener
-            }
-            AuthDialogs.showChatPickerDialog(
-                context = requireContext(),
-                dialogs = dialogs,
-                title = "Select Channel or Chat",
-            ) { chosen ->
-                selectedDialog = chosen
-                binding.btnCinemaSelectChat.text = "${chosen.title} ▾"
-                loadMediaFeed(reset = true)
-            }
-        }
-
-        binding.chipVideoOnly.setOnCheckedChangeListener { _, _ ->
-            if (selectedDialog != null) {
-                loadMediaFeed(reset = true)
-            }
         }
 
         binding.etCinemaSearch.setOnEditorActionListener { _, actionId, _ ->
@@ -111,26 +87,15 @@ class CinemaFragment : Fragment() {
             }
         }
 
-        val ctx = requireContext()
-        binding.swipeCinema.setColorSchemeColors(
-            ThemeManager.color(ctx, R.attr.suiteAccentPrimary),
-            ThemeManager.color(ctx, R.attr.suiteAccentSecondary),
-        )
-        binding.swipeCinema.setProgressBackgroundColorSchemeColor(
-            ThemeManager.color(ctx, R.attr.suiteSurfaceVariant),
-        )
-        binding.swipeCinema.setOnRefreshListener {
-            refreshContinueWatching()
-            if (sessionVm.dialogs.value.isEmpty()) {
-                sessionVm.refreshDialogs(force = true)
-            }
-            if (selectedDialog != null) {
-                loadMediaFeed(reset = true)
-            } else {
-                binding.swipeCinema.isRefreshing = false
-            }
+        binding.btnCinemaSend.setOnClickListener {
+            val text = binding.etCinemaMessage.text?.toString()?.trim()
+            if (text.isNullOrBlank() || selectedDialog == null) return@setOnClickListener
+            sendMessage(text)
+            binding.etCinemaMessage.setText("")
         }
 
+        val ctx = requireContext()
+        // Pinned bar: show when a dialog is selected
         observeSessionState()
         refreshContinueWatching()
     }
@@ -156,7 +121,8 @@ class CinemaFragment : Fragment() {
                                 ?: dialogs.firstOrNull { it.kind == "group" }
                                 ?: dialogs.first()
                             selectedDialog = defaultChat
-                            binding.btnCinemaSelectChat.text = "${defaultChat.title} ▾"
+                            binding.cinemaHeaderTitle.text = defaultChat.title
+                            binding.cinemaHeaderStatus.text = "${defaultChat.kind} • ${defaultChat.chatId}"
                             loadMediaFeed(reset = true)
                         }
                     }
@@ -176,20 +142,15 @@ class CinemaFragment : Fragment() {
     }
 
     private fun loadMediaFeed(reset: Boolean) {
-        val chat = selectedDialog ?: run {
-            binding.swipeCinema.isRefreshing = false
-            return
-        }
+        val chat = selectedDialog ?: run { return }
         if (loadingPage && !reset) return
         loadingPage = true
         if (reset) {
-            binding.swipeCinema.isRefreshing = true
-        } else {
-            rebuildFeed()
+            binding.cinemaPinnedBar.visibility = View.VISIBLE
+            binding.cinemaPinnedText.text = "Media feed ready for ${chat.title}"
         }
 
         val offsetId = if (reset || loadedMessages.isEmpty()) 0L else loadedMessages.last().messageId
-        val filter = if (binding.chipVideoOnly.isChecked) "video" else "media"
         val query = binding.etCinemaSearch.text?.toString()?.trim()?.takeIf { it.isNotEmpty() }
 
         viewLifecycleOwner.lifecycleScope.launch {
@@ -197,15 +158,14 @@ class CinemaFragment : Fragment() {
                 val api = TgPowerApp.instance.ensureCoreReady(restoreSavedSlots = false).getOrThrow()
                 api.getMessages(
                     chatId = chat.chatId,
-                    limit = PAGE_SIZE,
+                    limit = 35,
                     offsetId = offsetId,
-                    filter = filter,
+                    filter = "media",
                     query = query,
                 )
             }
             loadingPage = false
             val b = _binding ?: return@launch
-            b.swipeCinema.isRefreshing = false
 
             result.onSuccess { batch ->
                 val mediaOnly = batch.filter { it.media != null }
@@ -215,7 +175,7 @@ class CinemaFragment : Fragment() {
                 val existingIds = loadedMessages.mapTo(HashSet()) { it.messageId }
                 val fresh = mediaOnly.filter { existingIds.add(it.messageId) }
                 loadedMessages.addAll(fresh)
-                hasMoreMessages = batch.size >= PAGE_SIZE
+                hasMoreMessages = fresh.isNotEmpty() && batch.size >= 35
                 rebuildFeed()
             }.onFailure { err ->
                 Snackbar.make(b.root, err.message ?: "Failed to load media", Snackbar.LENGTH_LONG).show()
@@ -237,11 +197,23 @@ class CinemaFragment : Fragment() {
         feedAdapter.submitList(rows)
 
         val noVideos = loadedMessages.isEmpty() && continueItems.isEmpty()
-        b.cinemaEmptyState.visibility = if (noVideos && !b.swipeCinema.isRefreshing) View.VISIBLE else View.GONE
-        b.tvCinemaEmptyMessage.text = if (selectedDialog == null) {
-            "Select a channel or chat to browse streamable videos."
-        } else {
-            "No matching media found in ${selectedDialog?.title}."
+        b.cinemaThreadEmpty.visibility = if (noVideos) View.VISIBLE else View.GONE
+    }
+
+    private fun sendMessage(text: String) {
+        val chat = selectedDialog ?: return
+        viewLifecycleOwner.lifecycleScope.launch {
+            val result = runCatching {
+                val api = TgPowerApp.instance.ensureCoreReady(restoreSavedSlots = false).getOrThrow()
+                api.sendMessage(chatId = chat.chatId, text = text)
+            }
+            val b = _binding ?: return@launch
+            result.onSuccess {
+                // Message sent; reload feed to show it
+                loadMediaFeed(reset = true)
+            }.onFailure { err ->
+                Snackbar.make(b.root, err.message ?: "Failed to send", Snackbar.LENGTH_LONG).show()
+            }
         }
     }
 

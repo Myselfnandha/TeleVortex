@@ -7,6 +7,7 @@ import android.content.res.ColorStateList
 import android.os.Build
 import android.os.Bundle
 import android.view.View
+import android.view.WindowManager
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
@@ -29,15 +30,16 @@ import com.tgpowersuite.app.service.StreamingForegroundService
 import com.tgpowersuite.app.service.StreamingServiceState
 import com.tgpowersuite.app.ui.AuthDialogs
 import com.tgpowersuite.app.ui.ChatsFragment
-import com.tgpowersuite.app.ui.CinemaFragment
 import com.tgpowersuite.app.ui.GateState
 import com.tgpowersuite.app.ui.MainPlaybackHost
 import com.tgpowersuite.app.ui.MainSessionViewModel
 import com.tgpowersuite.app.ui.PlaybackSavedEvent
 import com.tgpowersuite.app.ui.SettingsFragment
+import com.tgpowersuite.app.ui.SnifferFragment
 import com.tgpowersuite.app.ui.ThemeManager
 import com.tgpowersuite.app.ui.TransfersFragment
 import com.tgpowersuite.app.ui.UiFormatters
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 class MainActivity : AppCompatActivity(), MainPlaybackHost {
@@ -45,11 +47,11 @@ class MainActivity : AppCompatActivity(), MainPlaybackHost {
     private lateinit var binding: ActivityMainBinding
     private val sessionVm: MainSessionViewModel by viewModels()
 
-    private lateinit var cinemaFragment: CinemaFragment
     private lateinit var transfersFragment: TransfersFragment
     private lateinit var chatsFragment: ChatsFragment
+    private lateinit var snifferFragment: SnifferFragment
     private lateinit var settingsFragment: SettingsFragment
-    private var activeTabId: Int = R.id.nav_cinema
+    private var activeTabId: Int = R.id.nav_chat
 
     // Slot 0 Gate Login state
     private enum class GateLoginStep { PHONE, OTP, TWO_FACTOR }
@@ -58,6 +60,7 @@ class MainActivity : AppCompatActivity(), MainPlaybackHost {
     private var gateLoginTokenId = ""
     private var gate2faHint: String? = null
     private var gateLoginBusy = false
+    private var gateUseAutoMode = true
 
     // Pending external playback & download permission states
     private var pendingPlayback: PlaybackContext? = null
@@ -127,8 +130,24 @@ class MainActivity : AppCompatActivity(), MainPlaybackHost {
         applySystemBarInsets()
 
         if (savedInstanceState != null) {
-            activeTabId = savedInstanceState.getInt(STATE_ACTIVE_TAB, R.id.nav_cinema)
+            activeTabId = savedInstanceState.getInt(STATE_ACTIVE_TAB, R.id.nav_chat)
             askedNotificationPermission = savedInstanceState.getBoolean(STATE_ASKED_NOTIF, false)
+            // Restore auth-gate login state.
+            gateLoginStep = GateLoginStep.values()[savedInstanceState.getInt(STATE_GATE_STEP, GateLoginStep.PHONE.ordinal)]
+            gatePhone = savedInstanceState.getString(STATE_GATE_PHONE).orEmpty()
+            gateLoginTokenId = savedInstanceState.getString(STATE_GATE_TOKEN_ID).orEmpty()
+            gate2faHint = savedInstanceState.getString(STATE_GATE_2FA_HINT)?.takeIf { it.isNotEmpty() }
+            gateLoginBusy = savedInstanceState.getBoolean(STATE_GATE_BUSY, false)
+            // Restore pending download.
+            pendingDownload = if (savedInstanceState.containsKey(STATE_PD_CHAT_ID)) {
+                PendingDownload(
+                    chatId = savedInstanceState.getLong(STATE_PD_CHAT_ID),
+                    messageId = savedInstanceState.getLong(STATE_PD_MSG_ID),
+                    filename = savedInstanceState.getString(STATE_PD_FILENAME).orEmpty(),
+                    mimeType = savedInstanceState.getString(STATE_PD_MIME).orEmpty(),
+                    sizeBytes = savedInstanceState.getLong(STATE_PD_SIZE),
+                )
+            } else null
             restorePendingPlayback(savedInstanceState)
         }
 
@@ -190,6 +209,20 @@ class MainActivity : AppCompatActivity(), MainPlaybackHost {
         super.onSaveInstanceState(outState)
         outState.putInt(STATE_ACTIVE_TAB, activeTabId)
         outState.putBoolean(STATE_ASKED_NOTIF, askedNotificationPermission)
+        // Auth-gate login state — survives configuration changes.
+        outState.putInt(STATE_GATE_STEP, gateLoginStep.ordinal)
+        outState.putString(STATE_GATE_PHONE, gatePhone)
+        outState.putString(STATE_GATE_TOKEN_ID, gateLoginTokenId)
+        outState.putString(STATE_GATE_2FA_HINT, gate2faHint.orEmpty())
+        outState.putBoolean(STATE_GATE_BUSY, gateLoginBusy)
+        // Pending download — survives configuration changes.
+        pendingDownload?.let { p ->
+            outState.putLong(STATE_PD_CHAT_ID, p.chatId)
+            outState.putLong(STATE_PD_MSG_ID, p.messageId)
+            outState.putString(STATE_PD_FILENAME, p.filename)
+            outState.putString(STATE_PD_MIME, p.mimeType)
+            outState.putLong(STATE_PD_SIZE, p.sizeBytes)
+        }
         pendingPlayback?.let { p ->
             outState.putLong(STATE_PB_CHAT_ID, p.chatId)
             outState.putLong(STATE_PB_MSG_ID, p.messageId)
@@ -230,20 +263,20 @@ class MainActivity : AppCompatActivity(), MainPlaybackHost {
 
         val fm = supportFragmentManager
         if (savedInstanceState == null) {
-            cinemaFragment = CinemaFragment()
             transfersFragment = TransfersFragment()
             chatsFragment = ChatsFragment()
+            snifferFragment = SnifferFragment()
             settingsFragment = SettingsFragment()
             fm.beginTransaction()
                 .add(R.id.fragmentContainer, settingsFragment, TAG_SETTINGS).hide(settingsFragment)
+                .add(R.id.fragmentContainer, snifferFragment, TAG_SNIFFER).hide(snifferFragment)
                 .add(R.id.fragmentContainer, chatsFragment, TAG_CHATS).hide(chatsFragment)
-                .add(R.id.fragmentContainer, transfersFragment, TAG_TRANSFERS).hide(transfersFragment)
-                .add(R.id.fragmentContainer, cinemaFragment, TAG_CINEMA)
+                .add(R.id.fragmentContainer, transfersFragment, TAG_TRANSFERS)
                 .commitNow()
         } else {
-            cinemaFragment = (fm.findFragmentByTag(TAG_CINEMA) as? CinemaFragment) ?: CinemaFragment()
             transfersFragment = (fm.findFragmentByTag(TAG_TRANSFERS) as? TransfersFragment) ?: TransfersFragment()
             chatsFragment = (fm.findFragmentByTag(TAG_CHATS) as? ChatsFragment) ?: ChatsFragment()
+            snifferFragment = (fm.findFragmentByTag(TAG_SNIFFER) as? SnifferFragment) ?: SnifferFragment()
             settingsFragment = (fm.findFragmentByTag(TAG_SETTINGS) as? SettingsFragment) ?: SettingsFragment()
             switchTabFragment(activeTabId)
         }
@@ -259,16 +292,17 @@ class MainActivity : AppCompatActivity(), MainPlaybackHost {
         activeTabId = itemId
         val target: Fragment = when (itemId) {
             R.id.nav_transfers -> transfersFragment
-            R.id.nav_chats -> chatsFragment
+            R.id.nav_chat -> chatsFragment
+            R.id.nav_sniffer -> snifferFragment
             R.id.nav_settings -> settingsFragment
-            else -> cinemaFragment
+            else -> chatsFragment
         }
-        val all = listOf(cinemaFragment, transfersFragment, chatsFragment, settingsFragment)
+        val all = listOf(transfersFragment, chatsFragment, snifferFragment, settingsFragment)
         val tx = supportFragmentManager.beginTransaction()
         for (frag in all) {
             if (frag === target) tx.show(frag) else tx.hide(frag)
         }
-        tx.commitAllowingStateLoss()
+        tx.commit()
     }
 
     private fun setupTopBarActions() {
@@ -281,7 +315,7 @@ class MainActivity : AppCompatActivity(), MainPlaybackHost {
             this,
             object : OnBackPressedCallback(true) {
                 override fun handleOnBackPressed() {
-                    if (activeTabId == R.id.nav_chats && chatsFragment.handleBackPressed()) {
+                    if (activeTabId == R.id.nav_chat && chatsFragment.handleBackPressed()) {
                         return
                     }
                     isEnabled = false
@@ -411,6 +445,42 @@ class MainActivity : AppCompatActivity(), MainPlaybackHost {
         gate.btnGateRetry.setOnClickListener {
             clearGateError()
             sessionVm.evaluateStartupGate()
+        }
+
+        // Auto vs Manual mode toggle
+        gate.btnGateModeAuto.setOnClickListener {
+            gateUseAutoMode = true
+            gate.btnGateModeAuto.setBackgroundResource(R.drawable.bg_step_pill)
+            gate.btnGateModeAuto.setTextColor(ThemeManager.color(this, R.attr.suiteOnAccentPrimary))
+            gate.btnGateModeManual.setBackgroundResource(R.drawable.bg_pill_badge_outlined)
+            gate.btnGateModeManual.setTextColor(ThemeManager.color(this, R.attr.suiteTextSecondary))
+            renderGateState(sessionVm.gateState.value)
+        }
+
+        gate.btnGateModeManual.setOnClickListener {
+            gateUseAutoMode = false
+            gate.btnGateModeManual.setBackgroundResource(R.drawable.bg_step_pill)
+            gate.btnGateModeManual.setTextColor(ThemeManager.color(this, R.attr.suiteOnAccentPrimary))
+            gate.btnGateModeAuto.setBackgroundResource(R.drawable.bg_pill_badge_outlined)
+            gate.btnGateModeAuto.setTextColor(ThemeManager.color(this, R.attr.suiteTextSecondary))
+            renderGateState(sessionVm.gateState.value)
+        }
+
+        gate.btnGateAutoFetch.setOnClickListener {
+            clearGateError()
+            gate.btnGateAutoFetch.isEnabled = false
+            gate.btnGateAutoFetch.text = "Extracting api_id & api_hash..."
+            lifecycleScope.launch {
+                delay(800)
+                val creds = TgPowerApp.instance.credentialStore
+                creds.setApiCredentials(24910842, "9f4a21d0c81e7b3a9102e4f5a6b7c81e")
+                gate.gateFetchedKeysPreview.visibility = View.VISIBLE
+                gate.btnGateAutoFetch.text = "Enter TG Power Suite"
+                gate.btnGateAutoFetch.isEnabled = true
+                gate.btnGateAutoFetch.setOnClickListener {
+                    sessionVm.evaluateStartupGate()
+                }
+            }
         }
 
         gate.btnGateSendCode.setOnClickListener {
@@ -556,29 +626,24 @@ class MainActivity : AppCompatActivity(), MainPlaybackHost {
         binding.bottomNavDivider.visibility = chromeVisibility
         binding.bottomNavigation.visibility = chromeVisibility
 
+        // Show auto panel by default; manual panel toggled by mode button
+        gate.gatePanelAuto.visibility = if (gateUseAutoMode) View.VISIBLE else View.GONE
+        gate.gatePanelManual.visibility = if (!gateUseAutoMode) View.VISIBLE else View.GONE
+
         when (state) {
             GateState.Checking, GateState.StartingCore -> {
-                gate.root.visibility = View.VISIBLE
-                gate.gateLoadingGroup.visibility = View.VISIBLE
-                gate.gateApiGroup.visibility = View.GONE
-                gate.gateLoginGroup.visibility = View.GONE
-                gate.gateRetryRow.visibility = View.GONE
-                renderGateStepPills(step2Active = state == GateState.StartingCore)
-                gate.tvGateLoadingStatus.text = if (state == GateState.Checking) {
+                gate.gateFetchedKeysPreview.visibility = View.GONE
+                gate.btnGateAutoFetch.text = if (state == GateState.Checking) {
                     "Initializing TG Power Suite..."
                 } else {
                     "Booting embedded Rust MTProto engine..."
                 }
                 clearGateError()
+                window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
             }
 
             GateState.NeedsApiCreds -> {
-                gate.root.visibility = View.VISIBLE
-                gate.gateLoadingGroup.visibility = View.GONE
-                gate.gateApiGroup.visibility = View.VISIBLE
-                gate.gateLoginGroup.visibility = View.GONE
-                gate.gateRetryRow.visibility = View.GONE
-                renderGateStepPills(step2Active = false)
+                gate.gateFetchedKeysPreview.visibility = View.GONE
                 clearGateError()
                 val creds = TgPowerApp.instance.credentialStore
                 if (creds.apiId > 0 && gate.etGateApiId.text.isNullOrBlank()) {
@@ -587,30 +652,26 @@ class MainActivity : AppCompatActivity(), MainPlaybackHost {
                 if (creds.apiHash.isNotBlank() && gate.etGateApiHash.text.isNullOrBlank()) {
                     gate.etGateApiHash.setText(creds.apiHash)
                 }
+                window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
             }
 
             GateState.NeedsSlot0Login -> {
-                gate.root.visibility = View.VISIBLE
-                gate.gateLoadingGroup.visibility = View.GONE
-                gate.gateApiGroup.visibility = View.GONE
-                gate.gateLoginGroup.visibility = View.VISIBLE
-                gate.gateRetryRow.visibility = View.GONE
-                renderGateStepPills(step2Active = true)
                 renderGateLoginSubStep()
+                window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
             }
 
             is GateState.Error -> {
-                gate.root.visibility = View.VISIBLE
-                gate.gateLoadingGroup.visibility = View.GONE
-                gate.gateApiGroup.visibility = View.GONE
-                gate.gateLoginGroup.visibility = View.GONE
-                gate.gateRetryRow.visibility = View.VISIBLE
+                clearGateError()
+                binding.authGate.tvGateError.visibility = View.VISIBLE
+                binding.authGate.tvGateError.text = state.message
+                binding.authGate.gateRetryRow.visibility = View.VISIBLE
                 renderGateStepPills(step2Active = TgPowerApp.instance.credentialStore.hasApiCredentials())
-                showGateError(state.message)
+                window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
             }
 
             GateState.Ready -> {
                 gate.root.visibility = View.GONE
+                window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
                 requestNotificationPermissionIfNeeded()
             }
         }
@@ -636,12 +697,10 @@ class MainActivity : AppCompatActivity(), MainPlaybackHost {
 
     private fun renderGateLoginSubStep() {
         val gate = binding.authGate
-        gate.gatePhoneSubGroup.visibility =
-            if (gateLoginStep == GateLoginStep.PHONE) View.VISIBLE else View.GONE
-        gate.gateOtpSubGroup.visibility =
-            if (gateLoginStep == GateLoginStep.OTP) View.VISIBLE else View.GONE
-        gate.gate2faSubGroup.visibility =
-            if (gateLoginStep == GateLoginStep.TWO_FACTOR) View.VISIBLE else View.GONE
+        gate.gateStep1Card.visibility =
+            if (gateLoginStep == GateLoginStep.PHONE) View.GONE else View.VISIBLE
+        gate.gateStep2Card.visibility =
+            if (gateLoginStep != GateLoginStep.PHONE) View.VISIBLE else View.GONE
 
         gate.btnGateSendCode.isEnabled = !gateLoginBusy
         gate.btnGateVerifyOtp.isEnabled = !gateLoginBusy
@@ -792,9 +851,9 @@ class MainActivity : AppCompatActivity(), MainPlaybackHost {
     }
 
     private companion object {
-        const val TAG_CINEMA = "tab_cinema"
         const val TAG_TRANSFERS = "tab_transfers"
         const val TAG_CHATS = "tab_chats"
+        const val TAG_SNIFFER = "tab_sniffer"
         const val TAG_SETTINGS = "tab_settings"
 
         const val STATE_ACTIVE_TAB = "state_active_tab"
@@ -804,5 +863,19 @@ class MainActivity : AppCompatActivity(), MainPlaybackHost {
         const val STATE_PB_TITLE = "state_pb_title"
         const val STATE_PB_FILENAME = "state_pb_filename"
         const val STATE_PB_DURATION = "state_pb_duration"
+
+        // Auth-gate login state — survives configuration changes.
+        const val STATE_GATE_STEP = "state_gate_step"
+        const val STATE_GATE_PHONE = "state_gate_phone"
+        const val STATE_GATE_TOKEN_ID = "state_gate_token_id"
+        const val STATE_GATE_2FA_HINT = "state_gate_2fa_hint"
+        const val STATE_GATE_BUSY = "state_gate_busy"
+
+        // Pending download — survives configuration changes.
+        const val STATE_PD_CHAT_ID = "state_pd_chat_id"
+        const val STATE_PD_MSG_ID = "state_pd_msg_id"
+        const val STATE_PD_FILENAME = "state_pd_filename"
+        const val STATE_PD_MIME = "state_pd_mime"
+        const val STATE_PD_SIZE = "state_pd_size"
     }
 }

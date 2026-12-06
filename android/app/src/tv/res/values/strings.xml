@@ -1,0 +1,56 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">TG Power Suite TV</string>
+    <string name="share_to_telegram">Upload to TG Power Suite</string>
+
+    <!-- Navigation -->
+    <string name="nav_cinema">Cinema</string>
+    <string name="nav_transfers">Transfers</string>
+    <string name="nav_chats">Chats</string>
+    <string name="nav_settings">Settings</string>
+
+    <!-- Cinema -->
+    <string name="cinema_empty_message">Select a channel to browse streamable videos.</string>
+    <string name="cinema_empty_title">Nothing Ready to Stream</string>
+    <string name="cinema_browse_popular">Browse Popular Channels</string>
+
+    <!-- Chats -->
+    <string name="chats_empty_title">No Chats Found</string>
+    <string name="chats_empty_message">Select a channel or chat to view messages.</string>
+    <string name="thread_no_messages">No messages in this chat yet</string>
+    <string name="thread_load_older">Load Older Messages</string>
+    <string name="thread_refresh">Refresh</string>
+    <string name="send_message">Send</string>
+
+    <!-- Transfers -->
+    <string name="transfers_empty">No active transfers</string>
+    <string name="transfers_history_empty">Transfer history will appear here</string>
+    <string name="sniffer_empty">Add watchlist rules to detect media</string>
+    <string name="sniffer_add_rule">Add Rule</string>
+    <string name="sniffer_scan_now">Scan Now</string>
+
+    <!-- Settings -->
+    <string name="settings_theme">Suite Theme</string>
+    <string name="settings_api_credentials">Telegram API Credentials</string>
+    <string name="settings_turbo_pool">Multi-Account Turbo Pool</string>
+    <string name="settings_player">Preferred External Player</string>
+    <string name="settings_cache">Stream &amp; Thumbnail Cache</string>
+    <string name="settings_sniffer">Sniffer Background Polling</string>
+
+    <!-- API Credentials -->
+    <string name="api_credentials_desc">Obtain your api_id and api_hash from <a href="https://my.telegram.org">my.telegram.org</a>. Stored locally with AES-256 encryption.</string>
+    <string name="api_id_hint">Telegram api_id (numeric)</string>
+    <string name="api_hash_hint">Telegram api_hash</string>
+
+    <!-- Error messages -->
+    <string name="error_no_player_found">No external video or media player found on device.</string>
+    <string name="error_invalid_api_id">Please enter a valid positive numeric api_id.</string>
+    <string name="error_invalid_api_hash">Please enter a valid Telegram api_hash.</string>
+
+    <!-- Actions -->
+    <string name="action_save">Save</string>
+    <string name="action_cancel">Cancel</string>
+    <string name="action_refresh">Refresh</string>
+    <string name="action_clear">Clear</string>
+    <string name="action_edit">Edit</string>
+</resources>

@@ -58,6 +58,7 @@ class ContinueWatchingAdapter(
             ThumbnailCache.loadInto(
                 imageView = binding.ivContinueThumb,
                 scope = scope,
+                context = binding.root.context,
                 chatId = entry.chatId,
                 messageId = entry.messageId,
                 hasThumb = true,
@@ -203,6 +204,7 @@ class CinemaFeedAdapter(
             ThumbnailCache.loadInto(
                 imageView = binding.ivCinemaThumb,
                 scope = scope,
+                context = binding.root.context,
                 chatId = msg.chatId,
                 messageId = msg.messageId,
                 hasThumb = media?.hasThumb == true,

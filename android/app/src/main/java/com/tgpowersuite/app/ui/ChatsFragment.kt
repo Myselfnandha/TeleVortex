@@ -1,10 +1,13 @@
 package com.tgpowersuite.app.ui
 
 import android.os.Bundle
+import android.text.TextUtils
 import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewGroup
 import android.view.inputmethod.EditorInfo
+import android.widget.EditText
+import androidx.appcompat.app.AlertDialog
 import androidx.core.widget.doAfterTextChanged
 import androidx.fragment.app.Fragment
 import androidx.fragment.app.activityViewModels
@@ -36,6 +39,8 @@ class ChatsFragment : Fragment() {
     private val threadMessages = mutableListOf<CoreMessage>()
     private var hasMoreOlder = false
     private var isLoadingMessages = false
+    private var isServerSearchActive = false
+    private var threadSearchQuery: String? = null
 
     override fun onCreateView(
         inflater: LayoutInflater,
@@ -95,6 +100,7 @@ class ChatsFragment : Fragment() {
                 loadMessages(reset = true)
             }
         }
+        binding.btnThreadSearch.setOnClickListener { showThreadSearchDialog() }
         binding.btnThreadLoadOlder.setOnClickListener {
             loadMessages(reset = false)
         }
@@ -135,6 +141,9 @@ class ChatsFragment : Fragment() {
     }
 
     private fun applyDialogFilters() {
+        // Don't clobber an active server search result with the full dialog list.
+        if (isServerSearchActive) return@applyDialogFilters
+
         val b = _binding ?: return
         val all = sessionVm.dialogs.value
         val q = b.etChatSearch.text?.toString()?.trim().orEmpty()
@@ -165,6 +174,8 @@ class ChatsFragment : Fragment() {
             return
         }
         binding.swipeDialogs.isRefreshing = true
+        // Mark this as an active server search so observeViewModel won't clobber the results.
+        isServerSearchActive = true
         viewLifecycleOwner.lifecycleScope.launch {
             val res = runCatching {
                 val api = TgPowerApp.instance.ensureCoreReady(restoreSavedSlots = false).getOrThrow()
@@ -175,7 +186,10 @@ class ChatsFragment : Fragment() {
             res.onSuccess { matches ->
                 dialogAdapter.submitList(matches)
                 b.tvDialogsEmpty.visibility = if (matches.isEmpty()) View.VISIBLE else View.GONE
-            }.onFailure { err ->
+                isServerSearchActive = false
+            }
+            res.onFailure { err ->
+                isServerSearchActive = false
                 Snackbar.make(b.root, err.message ?: "Dialog search failed", Snackbar.LENGTH_SHORT).show()
             }
         }
@@ -282,6 +296,46 @@ class ChatsFragment : Fragment() {
         }
     }
 
+    private fun showThreadSearchDialog() {
+        val input = EditText(requireContext()).apply {
+            hint = "Search messages..."
+            inputType = android.text.InputType.TYPE_CLASS_TEXT
+            setSingleLine(true)
+        }
+        val dialog = AlertDialog.Builder(requireContext(), R.style.ThemeOverlay_TGPowerSuite_AlertDialog)
+            .setTitle("Search Messages")
+            .setView(input)
+            .setPositiveButton("Search") { _, _ ->
+                val q = input.text.toString().trim()
+                threadSearchQuery = if (q.isEmpty()) null else q
+                applyThreadMessageFilter()
+            }
+            .setNegativeButton("Clear") { _, _ ->
+                threadSearchQuery = null
+                input.setText("")
+                applyThreadMessageFilter()
+            }
+            .setNeutralButton("Cancel", null)
+            .create()
+        dialog.show()
+    }
+
+    private fun applyThreadMessageFilter() {
+        val b = _binding ?: return
+        val q = threadSearchQuery
+        if (q == null || q.isEmpty()) {
+            messageAdapter.submitList(threadMessages)
+            b.tvThreadEmpty.visibility = if (threadMessages.isEmpty()) View.VISIBLE else View.GONE
+            return
+        }
+        val filtered = threadMessages.filter {
+            it.text.contains(q, ignoreCase = true) ||
+                it.senderName.contains(q, ignoreCase = true)
+        }
+        messageAdapter.submitList(filtered)
+        b.tvThreadEmpty.visibility = if (filtered.isEmpty()) View.VISIBLE else View.GONE
+    }
+
     private fun sendQuickMessage() {
         val chat = activeChat ?: return
         val text = binding.etQuickMessage.text?.toString()?.trim().orEmpty()
@@ -298,12 +352,21 @@ class ChatsFragment : Fragment() {
             val b = _binding ?: return@launch
             b.btnQuickSend.isEnabled = true
 
-            res.onSuccess { (_, latest) ->
+            res.onSuccess { (sent, _) ->
                 b.etQuickMessage.setText("")
+                val newMsgId = sent.messageId
                 val existingIds = threadMessages.mapTo(HashSet()) { it.messageId }
-                val newlyAdded = latest.sortedBy { it.messageId }.filter { existingIds.add(it.messageId) }
-                if (newlyAdded.isNotEmpty()) {
-                    threadMessages.addAll(newlyAdded)
+                if (existingIds.add(newMsgId)) {
+                    val newMsg = CoreMessage(
+                        messageId = newMsgId,
+                        chatId = chat.chatId,
+                        date = System.currentTimeMillis() / 1000,
+                        senderName = "",
+                        text = text,
+                        links = emptyList(),
+                        media = null,
+                    )
+                    threadMessages.add(newMsg)
                     messageAdapter.submitList(threadMessages.toList()) {
                         b.rvThreadMessages.scrollToPosition(threadMessages.lastIndex)
                     }

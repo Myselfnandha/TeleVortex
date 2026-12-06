@@ -450,48 +450,39 @@ class SettingsFragment : Fragment() {
         val disk = UiFormatters.formatBytes(health.diskCacheBytes)
         val throughput = String.format(java.util.Locale.US, "%.2f MB/s", health.throughputMbs)
         b.tvCacheHealthUsage.text =
-            "RAM: $ram / 32 MB  •  Disk: $disk / ${health.diskCacheMaxMb} MB  •  $throughput"
+            "RAM cache: $ram  •  Disk: $disk / ${health.diskCacheMaxMb} MB  •  $throughput"
     }
 
     private fun setupSnifferPolling() {
         val creds = TgPowerApp.instance.credentialStore
         suppressingListeners = true
-        binding.switchSnifferPolling.isChecked = creds.snifferPollingEnabled
-        val btnId = when (creds.snifferIntervalMins) {
-            15 -> R.id.btnInterval15
-            60 -> R.id.btnInterval60
-            else -> R.id.btnInterval30
+        // Poll mode toggle: Live | 5m | 15m
+        val pollId = when (creds.snifferIntervalMins) {
+            5 -> R.id.btnPoll5m
+            15 -> R.id.btnPoll15m
+            else -> R.id.btnPollLive
         }
-        binding.toggleSnifferInterval.check(btnId)
+        binding.toggleSnifferPollMode.check(pollId)
         suppressingListeners = false
 
-        binding.switchSnifferPolling.setOnCheckedChangeListener { _, isChecked ->
-            if (suppressingListeners) return@setOnCheckedChangeListener
-            creds.snifferPollingEnabled = isChecked
-            if (isChecked) {
-                SnifferWatchlistWorker.schedulePeriodic(requireContext(), creds.snifferIntervalMins)
+        binding.toggleSnifferPollMode.addOnButtonCheckedListener { _, checkedId, isChecked ->
+            if (suppressingListeners || !isChecked) return@addOnButtonCheckedListener
+            val mins = when (checkedId) {
+                R.id.btnPoll5m -> 5
+                R.id.btnPoll15m -> 15
+                else -> 0 // Live mode
+            }
+            creds.snifferIntervalMins = mins
+            if (mins > 0) {
+                SnifferWatchlistWorker.schedulePeriodic(requireContext(), mins)
                 Snackbar.make(
                     binding.root,
-                    "Sniffer polling enabled (${creds.snifferIntervalMins} min)",
+                    "Sniffer polling enabled ($mins min)",
                     Snackbar.LENGTH_SHORT,
                 ).show()
             } else {
                 SnifferWatchlistWorker.cancel(requireContext())
                 Snackbar.make(binding.root, "Sniffer background polling paused", Snackbar.LENGTH_SHORT).show()
-            }
-        }
-
-        binding.toggleSnifferInterval.addOnButtonCheckedListener { _, checkedId, isChecked ->
-            if (suppressingListeners || !isChecked) return@addOnButtonCheckedListener
-            val mins = when (checkedId) {
-                R.id.btnInterval15 -> 15
-                R.id.btnInterval60 -> 60
-                else -> 30
-            }
-            creds.snifferIntervalMins = mins
-            if (creds.snifferPollingEnabled) {
-                SnifferWatchlistWorker.schedulePeriodic(requireContext(), mins)
-                Snackbar.make(binding.root, "Sniffer interval updated to $mins min", Snackbar.LENGTH_SHORT).show()
             }
         }
     }

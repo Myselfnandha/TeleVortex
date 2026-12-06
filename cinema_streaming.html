@@ -1,0 +1,496 @@
+<!DOCTYPE html><html lang="en"><head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Chat — TG Power Suite</title>
+  <script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
+  <script id="tailwind-config">/** @type {import('tailwindcss').Config} */
+globalThis.tailwind = globalThis.tailwind || {};
+globalThis.tailwind.config = {
+  darkMode: 'class',
+  theme: {
+    extend: {
+      colors: {
+        'accent': '#E11D48',
+        'success': '#15803D',
+        'on-success': '#FFFFFF',
+        'warning': '#B45309',
+        'on-warning': '#FFFFFF',
+        'light-primary': '#0037B0',
+        'light-on-primary': '#FFFFFF',
+        'light-primary-container': '#1D4ED8',
+        'light-on-primary-container': '#CAD3FF',
+        'light-secondary': '#BA0035',
+        'light-on-secondary': '#FFFFFF',
+        'light-secondary-container': '#E21E49',
+        'light-on-secondary-container': '#FFFBFF',
+        'light-tertiary': '#7F2500',
+        'light-on-tertiary': '#FFFFFF',
+        'light-tertiary-container': '#A73400',
+        'light-on-tertiary-container': '#FFC9B7',
+        'light-error': '#BA1A1A',
+        'light-on-error': '#FFFFFF',
+        'light-error-container': '#FFDAD6',
+        'light-on-error-container': '#93000A',
+        'light-background': '#F7F9FB',
+        'light-on-background': '#191C1E',
+        'light-surface': '#F7F9FB',
+        'light-surface-dim': '#D8DADC',
+        'light-surface-bright': '#F7F9FB',
+        'light-surface-container-lowest': '#FFFFFF',
+        'light-surface-container-low': '#F2F4F6',
+        'light-surface-container': '#ECEEF0',
+        'light-surface-container-high': '#E6E8EA',
+        'light-surface-container-highest': '#E0E3E5',
+        'light-on-surface': '#191C1E',
+        'light-surface-variant': '#E0E1F4',
+        'light-on-surface-variant': '#434655',
+        'light-outline': '#747686',
+        'light-outline-variant': '#C4C5D7',
+        'light-inverse-surface': '#2D3133',
+        'light-inverse-on-surface': '#EFF1F3',
+        'light-inverse-primary': '#B7C4FF',
+        'dark-primary': '#B7C4FF',
+        'dark-on-primary': '#002682',
+        'dark-primary-container': '#1D4ED8',
+        'dark-on-primary-container': '#CAD3FF',
+        'dark-secondary': '#FFB3B6',
+        'dark-on-secondary': '#68001A',
+        'dark-secondary-container': '#CC003C',
+        'dark-on-secondary-container': '#FFDCDC',
+        'dark-tertiary': '#FFB59C',
+        'dark-on-tertiary': '#5C1900',
+        'dark-tertiary-container': '#A73400',
+        'dark-on-tertiary-container': '#FFC9B7',
+        'dark-error': '#FFB4AB',
+        'dark-on-error': '#690005',
+        'dark-error-container': '#93000A',
+        'dark-on-error-container': '#FFDAD6',
+        'dark-background': '#101415',
+        'dark-on-background': '#E0E3E5',
+        'dark-surface': '#101415',
+        'dark-surface-dim': '#101415',
+        'dark-surface-bright': '#363A3B',
+        'dark-surface-container-lowest': '#0B0F10',
+        'dark-surface-container-low': '#191C1E',
+        'dark-surface-container': '#1D2022',
+        'dark-surface-container-high': '#272A2C',
+        'dark-surface-container-highest': '#323537',
+        'dark-on-surface': '#E0E3E5',
+        'dark-surface-variant': '#434655',
+        'dark-on-surface-variant': '#C4C5D7',
+        'dark-outline': '#8E90A0',
+        'dark-outline-variant': '#434655',
+        'dark-inverse-surface': '#E0E3E5',
+        'dark-inverse-on-surface': '#2D3133',
+        'dark-inverse-primary': '#2151DA',
+      },
+      borderRadius: {
+        'sm': '8px',
+        'DEFAULT': '12px',
+        'md': '12px',
+        'lg': '24px',
+        'xl': '28px',
+        'full': '9999px',
+      },
+      spacing: {
+        'gutter-xs': '4px',
+        'gutter-sm': '8px',
+        'gutter-md': '12px',
+        'gutter-lg': '20px',
+        'gutter-xl': '28px',
+        'section': '32px',
+        'page-margin': '20px',
+      },
+      fontFamily: {
+        'display': ['"Plus Jakarta Sans"', 'sans-serif'],
+        'headline': ['"Plus Jakarta Sans"', 'sans-serif'],
+        'title': ['"Plus Jakarta Sans"', 'sans-serif'],
+        'body': ['"Instrument Sans"', 'sans-serif'],
+        'label': ['"Instrument Sans"', 'sans-serif'],
+        'mono': ['"Source Code Pro"', 'monospace'],
+      },
+      fontSize: {
+        'display-lg': ['36px', { lineHeight: '42px', letterSpacing: '-0.5px', fontWeight: '700' }],
+        'display-lg-mobile': ['28px', { lineHeight: '34px', letterSpacing: '-0.25px', fontWeight: '700' }],
+        'headline-lg': ['24px', { lineHeight: '30px', letterSpacing: '-0.2px', fontWeight: '700' }],
+        'headline-md': ['20px', { lineHeight: '26px', letterSpacing: '-0.1px', fontWeight: '600' }],
+        'title-md': ['16px', { lineHeight: '22px', letterSpacing: '0px', fontWeight: '600' }],
+        'body-lg': ['16px', { lineHeight: '24px', letterSpacing: '0px', fontWeight: '400' }],
+        'body-md': ['14px', { lineHeight: '20px', letterSpacing: '0px', fontWeight: '400' }],
+        'label-lg': ['14px', { lineHeight: '18px', letterSpacing: '0.1px', fontWeight: '600' }],
+        'label-md': ['12px', { lineHeight: '16px', letterSpacing: '0.2px', fontWeight: '500' }],
+        'label-sm': ['11px', { lineHeight: '14px', letterSpacing: '0.3px', fontWeight: '500' }],
+        'mono-md': ['13px', { lineHeight: '18px', letterSpacing: '0px', fontWeight: '500' }],
+        'mono-sm': ['11px', { lineHeight: '14px', letterSpacing: '0.2px', fontWeight: '500' }],
+      },
+      transitionDuration: {
+        'state-change': '120ms',
+        'surface-enter': '240ms',
+        'surface-exit': '160ms',
+      },
+      transitionDelay: {
+        'state-change': '0ms',
+        'surface-enter': '0ms',
+        'surface-exit': '0ms',
+      },
+      transitionTimingFunction: {
+        'state-change': 'ease-out',
+        'surface-enter': 'cubic-bezier(0.2, 0, 0, 1)',
+        'surface-exit': 'cubic-bezier(0.3, 0, 1, 1)',
+      },
+    },
+  },
+};
+if (typeof module !== 'undefined') module.exports = globalThis.tailwind.config;
+</script>
+  <link href="https://fonts.googleapis.com/css2?family=Instrument+Sans:wght@400;500;600;700&amp;family=Plus+Jakarta+Sans:wght@600;700&amp;family=Source+Code+Pro:wght@500&amp;display=swap" rel="stylesheet">
+  <link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=block" rel="stylesheet">
+  <style>.material-symbols-outlined, .material-symbols-rounded, .material-symbols-sharp, .material-icons { display: inline-block; width: 1em; height: 1em; line-height: 1 !important; box-sizing: content-box; overflow: hidden; white-space: nowrap; direction: ltr; vertical-align: middle; }</style>
+</head>
+<body class="bg-light-surface text-light-on-surface font-body antialiased">
+  <div class="min-h-[884px] w-full max-w-[390px] mx-auto bg-light-surface flex flex-col relative pb-20" data-stitch-vh="min-h-[884px]===min-h-screen">
+    
+    <!-- Shared App Shell Header -->
+    <header class="px-page-margin pt-6 pb-4 flex items-center justify-between gap-3">
+      <h1 data-component-id="typography-display" data-component-type="typography" data-component-variant="display" data-design-text-token="display-lg-mobile" class="font-display text-display-lg-mobile text-light-on-surface text-balance">
+        Chat
+      </h1>
+      <div class="flex items-center gap-2">
+        <button data-component-id="chip-with-icon" data-component-type="chip" data-component-variant="with-icon" type="button" class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-light-surface-container-lowest border border-light-outline-variant text-light-on-surface hover:bg-light-surface-container-low transition-colors duration-state-change ease-state-change">
+          <span class="material-symbols-outlined text-[16px] text-light-primary" aria-hidden="true">account_circle</span>
+          <span data-design-text-token="label-md" class="font-label text-label-md">@alex_media</span>
+        </button>
+        <button id="refresh-cinema-btn" data-component-id="button-icon" data-component-type="button" data-component-variant="icon" type="button" aria-label="Refresh chats" class="inline-flex items-center justify-center w-10 h-10 rounded-full bg-light-surface-container-low text-light-on-surface hover:bg-light-surface-container-high transition-colors duration-state-change ease-state-change">
+          <span class="material-symbols-outlined text-[20px]" aria-hidden="true">refresh</span>
+        </button>
+      </div>
+    </header>
+
+    <main class="flex-1 flex flex-col gap-2">
+      <!-- Search Bar -->
+      <section aria-label="Search chats and messages" class="px-3 flex items-center gap-2">
+        <div class="flex-1 min-w-0 flex items-center gap-2 rounded-full bg-light-surface-container-lowest border border-light-outline-variant px-3 py-1 shadow-sm">
+          <span class="material-symbols-outlined text-[18px] text-light-on-surface-variant shrink-0" aria-hidden="true">search</span>
+          <input id="cinema-search-input" type="text" placeholder="Search messages or chats..." class="flex-1 min-w-0 bg-transparent border-0 focus:ring-0 py-0.5 font-body text-body-md text-light-on-surface placeholder:text-light-on-surface-variant">
+          <button id="clear-cinema-search" type="button" aria-label="Clear search" class="inline-flex items-center justify-center w-6 h-6 rounded-full text-light-on-surface-variant hover:bg-light-surface-container shrink-0">
+            <span class="material-symbols-outlined text-[16px]" aria-hidden="true">close</span>
+          </button>
+        </div>
+      </section>
+
+      <!-- Left-Docked Chats Selector Attached to Telegram Chat Layer -->
+      <div class="grid grid-cols-[78px_1fr] gap-0 items-stretch flex-1 border-t border-light-outline-variant">
+        <!-- Left-Docked Telegram Chats Rail -->
+        <aside aria-label="Select Telegram chat" class="bg-light-surface-container-low border-r border-light-outline-variant pl-1 pr-0 py-1 flex flex-col gap-1">
+          <button type="button" data-pick-channel="4K Cinema Vault" aria-pressed="true" class="w-full rounded-l-lg rounded-r-none p-1.5 bg-light-primary text-light-on-primary flex flex-col items-center text-center gap-1 transition-colors duration-state-change ease-state-change">
+            <div class="w-8 h-8 rounded-full bg-light-on-primary/20 flex items-center justify-center shrink-0">
+              <span class="material-symbols-outlined text-[16px]" aria-hidden="true">theaters</span>
+            </div>
+            <span data-design-text-token="label-sm" class="w-full font-label text-label-sm leading-tight line-clamp-2 break-words">4K Cinema Vault</span>
+          </button>
+          <button type="button" data-pick-channel="Saved Messages" aria-pressed="false" class="w-full rounded-lg p-1.5 bg-transparent text-light-on-surface hover:bg-light-surface-container flex flex-col items-center text-center gap-1 transition-colors duration-state-change ease-state-change">
+            <div class="w-8 h-8 rounded-full bg-light-surface-container-high text-light-primary flex items-center justify-center shrink-0">
+              <span class="material-symbols-outlined text-[16px]" aria-hidden="true">bookmark</span>
+            </div>
+            <span data-design-text-token="label-sm" class="w-full font-label text-label-sm leading-tight line-clamp-2 break-words">Saved Messages</span>
+          </button>
+          <button type="button" data-pick-channel="Elena Rostova" aria-pressed="false" class="w-full rounded-lg p-1.5 bg-transparent text-light-on-surface hover:bg-light-surface-container flex flex-col items-center text-center gap-1 transition-colors duration-state-change ease-state-change">
+            <img src="https://lh3.googleusercontent.com/aida/ALJJyrD7PX1YGk_snD1VaggIJp5ISzO1tZFG1EYaVPCQDidvK48p1Jh1ua3aZrAGx-biPVJb-Vvsyxa-kcnhOqwQdbHOKWUxier0Qi8A80BrQLB8d2qz40WB9DRId5uADJyYL3ec-IYGbU3rXcRvcEiU8TQ9ncTT9JFxv6oOWlLDgzvN200LyvXO5TrijJvti4qd7d7ZcopxCrGGGjnH-Mb8z0Aw9cK3AzxUpewqUPrpYM75gonWPMlS" alt="Elena Rostova" class="w-8 h-8 rounded-full object-cover shrink-0">
+            <span data-design-text-token="label-sm" class="w-full font-label text-label-sm leading-tight line-clamp-2 break-words">Elena Rostova</span>
+          </button>
+          <button type="button" data-pick-channel="Marcus Vance" aria-pressed="false" class="w-full rounded-lg p-1.5 bg-transparent text-light-on-surface hover:bg-light-surface-container flex flex-col items-center text-center gap-1 transition-colors duration-state-change ease-state-change">
+            <img src="https://lh3.googleusercontent.com/aida/ALJJyrA5lb42HPXAbUt_S4zLwGRquY7sZEbwHS5yRI3mZmVyCx_zhqJRt5K4uFvJ0AH3aFCJjkoaQdMk7VrqI5UotrdAUk81ZSX8HX7vytrJctLJSku1ROAQqpnaxNsxbxUOic8FKQrJMH5ZhmM5weICu_hCWSou7hj62IikZ4ytTcyzsC65XHKq-tXL6gQhtopopErd9_lQrth6GZEKG_p26nVuAw-96-0Z5FUL9iHFPZMPXJQzPXUM" alt="Marcus Vance" class="w-8 h-8 rounded-full object-cover shrink-0">
+            <span data-design-text-token="label-sm" class="w-full font-label text-label-sm leading-tight line-clamp-2 break-words">Marcus Vance</span>
+          </button>
+        </aside>
+
+        <!-- Right Telegram Chat Layer (Flush, Borderless) -->
+        <section aria-label="Telegram chat thread" class="min-w-0 bg-light-surface-container-lowest flex flex-col">
+          <!-- Chat Header -->
+          <div class="px-2.5 py-1.5 bg-light-surface-container-lowest border-b border-light-outline-variant flex items-center justify-between gap-2">
+            <div class="min-w-0 flex items-center gap-2">
+              <div id="chat-header-badge" class="w-8 h-8 rounded-full bg-light-primary text-light-on-primary flex items-center justify-center shrink-0">
+                <span class="material-symbols-outlined text-[16px]" aria-hidden="true">theaters</span>
+              </div>
+              <div class="min-w-0">
+                <h2 id="feed-channel-heading" data-design-text-token="title-md" class="font-title text-title-md text-light-on-surface truncate leading-tight">4K Cinema Vault</h2>
+                <p id="chat-header-status" data-design-text-token="label-sm" class="font-label text-label-sm text-light-primary truncate">12.4K members · 48 online</p>
+              </div>
+            </div>
+            <div class="flex items-center gap-0.5 shrink-0">
+              <button type="button" aria-label="Voice call" class="w-8 h-8 rounded-full text-light-on-surface-variant hover:bg-light-surface-container flex items-center justify-center transition-colors duration-state-change ease-state-change">
+                <span class="material-symbols-outlined text-[18px]" aria-hidden="true">call</span>
+              </button>
+              <button type="button" aria-label="Chat options" class="w-8 h-8 rounded-full text-light-on-surface-variant hover:bg-light-surface-container flex items-center justify-center transition-colors duration-state-change ease-state-change">
+                <span class="material-symbols-outlined text-[18px]" aria-hidden="true">more_vert</span>
+              </button>
+            </div>
+          </div>
+
+          <!-- Pinned Message Bar -->
+          <div id="pinned-bar" class="px-2.5 py-1 bg-light-surface-container-lowest border-b border-light-outline-variant flex items-center justify-between gap-2">
+            <div class="min-w-0 flex items-center gap-1.5 border-l-2 border-light-primary pl-2">
+              <span class="material-symbols-outlined text-[14px] text-light-primary shrink-0" aria-hidden="true">push_pin</span>
+              <div class="min-w-0">
+                <p data-design-text-token="label-sm" class="font-label text-label-sm text-light-primary leading-none">Pinned Message</p>
+                <p id="pinned-text" data-design-text-token="body-md" class="font-body text-body-md text-light-on-surface-variant truncate">Dune_Part_Two_2160p_HDR.mkv ready to stream</p>
+              </div>
+            </div>
+            <button id="dismiss-pin-btn" type="button" aria-label="Unpin banner" class="w-6 h-6 rounded-full text-light-on-surface-variant hover:bg-light-surface-container flex items-center justify-center shrink-0">
+              <span class="material-symbols-outlined text-[14px]" aria-hidden="true">close</span>
+            </button>
+          </div>
+
+          <!-- Messages Stream -->
+          <div id="tg-messages-stream" class="flex-1 bg-light-surface-container-low p-2 flex flex-col gap-2 overflow-y-auto">
+            <!-- Date Pill -->
+            <div class="self-center px-2.5 py-0.5 rounded-full bg-light-surface-container-high text-light-on-surface-variant">
+              <span data-design-text-token="label-sm" class="font-label text-label-sm">Today</span>
+            </div>
+
+            <!-- Incoming Message with Media Attachment & Reactions -->
+            <article data-msg-text="dune part two remux hdr stream ready" class="self-start max-w-[92%] rounded-lg rounded-tl-none bg-light-surface-container-lowest p-2 shadow-sm flex flex-col gap-1">
+              <div class="flex items-center justify-between gap-2">
+                <span data-design-text-token="label-sm" class="font-label text-label-sm text-light-primary">Elena Rostova</span>
+                <button type="button" data-reply-to="Elena Rostova: Dune_Part_Two_2160p.mkv" aria-label="Reply to message" class="text-light-on-surface-variant hover:text-light-primary">
+                  <span class="material-symbols-outlined text-[14px]" aria-hidden="true">reply</span>
+                </button>
+              </div>
+              <!-- Attached Video File Preview -->
+              <div class="rounded-md overflow-hidden border border-light-outline-variant bg-light-surface-container-low">
+                <div class="relative aspect-video w-full">
+                  <img src="https://lh3.googleusercontent.com/aida/ALJJyrCjP0f7SLM4_TDgH38tdrKFzT0KfR2lrzt7AMx192HiP-7c9wZ3hKv-x1aZTk8BOSr-sQW-rijyY2YPqBloo-PyWXhRCrsVKQnpr1l3H4uqGgtdkQhE0hnC3jWnvo-O_W1U-Jg4JsrjuAL171ELcrkyjdooy8cw-IAR2PueIN3T0vUChhV435KuxFEArN4X-ckeo89ItEm5VHIoxB3IF5INpxxcmqp5nl16fgB35u89robwi8vDd7sa5w" alt="Dune Part Two" class="w-full h-full object-cover">
+                  <span data-design-text-token="mono-sm" class="absolute bottom-1.5 right-1.5 px-1.5 py-0.5 rounded bg-light-inverse-surface/90 text-light-inverse-on-surface font-mono text-mono-sm tabular-nums">2:46:12</span>
+                </div>
+                <div class="px-2 py-1 flex items-center justify-between gap-2">
+                  <span data-design-text-token="mono-sm" class="font-mono text-mono-sm text-light-on-surface truncate">Dune_Part_Two_2160p.mkv</span>
+                  <span class="material-symbols-outlined text-[16px] text-light-primary shrink-0" style="font-variation-settings: &#39;FILL&#39; 1;" aria-hidden="true">play_circle</span>
+                </div>
+              </div>
+              <p data-design-text-token="body-md" class="font-body text-body-md text-light-on-surface">Direct MTProto stream is live with dual-audio tracks.</p>
+              <div class="flex items-center justify-between gap-2 pt-0.5">
+                <div class="flex items-center gap-1">
+                  <button type="button" data-reaction-btn class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-light-surface-container text-light-on-surface hover:bg-light-primary hover:text-light-on-primary transition-colors duration-state-change ease-state-change">
+                    <span data-design-text-token="label-sm" class="font-label text-label-sm">🔥 14</span>
+                  </button>
+                  <button type="button" data-reaction-btn class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-light-surface-container text-light-on-surface hover:bg-light-primary hover:text-light-on-primary transition-colors duration-state-change ease-state-change">
+                    <span data-design-text-token="label-sm" class="font-label text-label-sm">👍 8</span>
+                  </button>
+                </div>
+                <span data-design-text-token="mono-sm" class="font-mono text-mono-sm text-light-on-surface-variant tabular-nums">18:42</span>
+              </div>
+            </article>
+
+            <!-- Incoming Voice Note -->
+            <article data-msg-text="voice note audio sync check" class="self-start max-w-[88%] rounded-lg rounded-tl-none bg-light-surface-container-lowest p-2 shadow-sm flex flex-col gap-1">
+              <div class="flex items-center gap-2">
+                <button type="button" aria-label="Play voice message" class="w-8 h-8 rounded-full bg-light-primary text-light-on-primary flex items-center justify-center shrink-0">
+                  <span class="material-symbols-outlined text-[16px]" style="font-variation-settings: &#39;FILL&#39; 1;" aria-hidden="true">play_arrow</span>
+                </button>
+                <div class="flex items-end gap-0.5 h-5" aria-hidden="true">
+                  <span class="w-1 h-2 rounded-full bg-light-primary"></span>
+                  <span class="w-1 h-4 rounded-full bg-light-primary"></span>
+                  <span class="w-1 h-3 rounded-full bg-light-primary"></span>
+                  <span class="w-1 h-5 rounded-full bg-light-primary"></span>
+                  <span class="w-1 h-2.5 rounded-full bg-light-primary"></span>
+                  <span class="w-1 h-4 rounded-full bg-light-outline-variant"></span>
+                  <span class="w-1 h-3 rounded-full bg-light-outline-variant"></span>
+                  <span class="w-1 h-2 rounded-full bg-light-outline-variant"></span>
+                  <span class="w-1 h-4 rounded-full bg-light-outline-variant"></span>
+                </div>
+                <span data-design-text-token="mono-sm" class="font-mono text-mono-sm text-light-on-surface-variant tabular-nums">0:24</span>
+              </div>
+              <div class="flex items-center justify-between gap-2">
+                <span data-design-text-token="label-sm" class="font-label text-label-sm text-light-on-surface-variant">Marcus Vance · Voice</span>
+                <span data-design-text-token="mono-sm" class="font-mono text-mono-sm text-light-on-surface-variant tabular-nums">18:45</span>
+              </div>
+            </article>
+
+            <!-- Outgoing Message with Reply Quote & Double Check -->
+            <article data-msg-text="caching solaris 4k to turbo slot" class="self-end max-w-[88%] rounded-lg rounded-tr-none bg-light-primary text-light-on-primary p-2 shadow-sm flex flex-col gap-1">
+              <div class="border-l-2 border-light-on-primary/70 pl-2 py-0.5 bg-light-on-primary/10 rounded-r">
+                <p data-design-text-token="label-sm" class="font-label text-label-sm leading-none">Elena Rostova</p>
+                <p data-design-text-token="body-md" class="font-body text-body-md opacity-90 truncate">Direct MTProto stream is live</p>
+              </div>
+              <p data-design-text-token="body-md" class="font-body text-body-md">Playing smoothly on external player. Caching Solaris next.</p>
+              <div class="self-end flex items-center gap-1">
+                <span data-design-text-token="mono-sm" class="font-mono text-mono-sm opacity-90 tabular-nums">18:47</span>
+                <span class="material-symbols-outlined text-[14px]" aria-hidden="true">done_all</span>
+              </div>
+            </article>
+          </div>
+
+          <!-- Active Reply Banner (hidden until reply tapped) -->
+          <div id="reply-preview-bar" class="hidden px-3 py-1.5 bg-light-surface-container-low border-t border-light-outline-variant flex items-center justify-between gap-2">
+            <div class="min-w-0 border-l-2 border-light-primary pl-2">
+              <p data-design-text-token="label-sm" class="font-label text-label-sm text-light-primary leading-none">Replying to</p>
+              <p id="reply-preview-text" data-design-text-token="body-md" class="font-body text-body-md text-light-on-surface-variant truncate"></p>
+            </div>
+            <button id="cancel-reply-btn" type="button" aria-label="Cancel reply" class="w-6 h-6 rounded-full text-light-on-surface-variant hover:bg-light-surface-container flex items-center justify-center shrink-0">
+              <span class="material-symbols-outlined text-[14px]" aria-hidden="true">close</span>
+            </button>
+          </div>
+
+          <!-- Telegram Input / Composer Section -->
+          <form id="tg-composer-form" class="p-2 bg-light-surface-container-lowest border-t border-light-outline-variant flex items-center gap-1.5">
+            <button type="button" aria-label="Emoji and stickers" class="w-8 h-8 rounded-full text-light-on-surface-variant hover:bg-light-surface-container flex items-center justify-center shrink-0">
+              <span class="material-symbols-outlined text-[18px]" aria-hidden="true">sentiment_satisfied</span>
+            </button>
+            <input id="tg-message-input" type="text" placeholder="Message" class="flex-1 min-w-0 bg-light-surface-container-low rounded-full border-0 focus:ring-1 focus:ring-light-primary px-3 py-1.5 font-body text-body-md text-light-on-surface placeholder:text-light-on-surface-variant">
+            <button type="button" aria-label="Attach media or file" class="w-8 h-8 rounded-full text-light-on-surface-variant hover:bg-light-surface-container flex items-center justify-center shrink-0">
+              <span class="material-symbols-outlined text-[18px]" aria-hidden="true">attach_file</span>
+            </button>
+            <button id="tg-send-btn" type="submit" aria-label="Send message" class="w-8 h-8 rounded-full bg-light-primary text-light-on-primary hover:bg-light-primary-container flex items-center justify-center shrink-0 transition-colors duration-state-change ease-state-change">
+              <span id="tg-send-icon" class="material-symbols-outlined text-[18px]" aria-hidden="true">mic</span>
+            </button>
+          </form>
+        </section>
+      </div>
+    </main>
+
+    <!-- Bottom Navigation: Chat, Transfers, Sniffer, Settings -->
+    <nav aria-label="Primary navigation" class="fixed bottom-3 left-1/2 -translate-x-1/2 z-40 w-[calc(100%-32px)] max-w-[358px] rounded-full bg-light-inverse-surface text-light-inverse-on-surface p-1.5 shadow-lg grid grid-cols-4 gap-1">
+      <a href="../cinema-library/CinemaLibrary.html" aria-current="page" class="flex flex-col items-center justify-center gap-0.5 py-1.5 rounded-full bg-light-primary text-light-on-primary transition-colors duration-state-change ease-state-change">
+        <span class="material-symbols-outlined text-[20px]" style="font-variation-settings: &#39;FILL&#39; 1;" aria-hidden="true">forum</span>
+        <span data-design-text-token="label-sm" class="font-label text-label-sm">Chat</span>
+      </a>
+      <a href="../multi-account-transfers/MultiAccountTransfers.html" class="flex flex-col items-center justify-center gap-0.5 py-1.5 rounded-full text-light-inverse-on-surface opacity-80 hover:opacity-100 transition-opacity duration-state-change ease-state-change">
+        <span class="material-symbols-outlined text-[20px]" aria-hidden="true">swap_vert</span>
+        <span data-design-text-token="label-sm" class="font-label text-label-sm">Transfers</span>
+      </a>
+      <a href="../watchlist-sniffer/WatchlistSniffer.html" class="flex flex-col items-center justify-center gap-0.5 py-1.5 rounded-full text-light-inverse-on-surface opacity-80 hover:opacity-100 transition-opacity duration-state-change ease-state-change">
+        <span class="material-symbols-outlined text-[20px]" aria-hidden="true">radar</span>
+        <span data-design-text-token="label-sm" class="font-label text-label-sm">Sniffer</span>
+      </a>
+      <a href="../vault-theme-studio/VaultThemeStudio.html" class="flex flex-col items-center justify-center gap-0.5 py-1.5 rounded-full text-light-inverse-on-surface opacity-80 hover:opacity-100 transition-opacity duration-state-change ease-state-change">
+        <span class="material-symbols-outlined text-[20px]" aria-hidden="true">settings</span>
+        <span data-design-text-token="label-sm" class="font-label text-label-sm">Settings</span>
+      </a>
+    </nav>
+  </div>
+
+  <script>
+    (function () {
+      var chatMeta = {
+        '4K Cinema Vault': { status: '12.4K members · 48 online', pin: 'Dune_Part_Two_2160p_HDR.mkv ready to stream', icon: 'theaters' },
+        'Saved Messages': { status: 'Cloud storage · encrypted', pin: 'Solaris_4K_HDR.mkv bookmarked at 1:12:04', icon: 'bookmark' },
+        'Elena Rostova': { status: 'online', pin: 'Shared Fallen_Angels_1080p.mkv', icon: 'person' },
+        'Marcus Vance': { status: 'last seen 4m ago', pin: 'Turbo pool slot #2 ready for upload', icon: 'person' }
+      };
+
+      var feedHeading = document.getElementById('feed-channel-heading');
+      var chatStatus = document.getElementById('chat-header-status');
+      var pinnedText = document.getElementById('pinned-text');
+      var pinnedBar = document.getElementById('pinned-bar');
+      var dismissPinBtn = document.getElementById('dismiss-pin-btn');
+      var headerBadgeIcon = document.querySelector('#chat-header-badge .material-symbols-outlined');
+      var searchInput = document.getElementById('cinema-search-input');
+      var clearSearchBtn = document.getElementById('clear-cinema-search');
+      var railButtons = document.querySelectorAll('[data-pick-channel]');
+      var stream = document.getElementById('tg-messages-stream');
+      var msgInput = document.getElementById('tg-message-input');
+      var sendIcon = document.getElementById('tg-send-icon');
+      var composerForm = document.getElementById('tg-composer-form');
+      var replyBar = document.getElementById('reply-preview-bar');
+      var replyText = document.getElementById('reply-preview-text');
+      var cancelReplyBtn = document.getElementById('cancel-reply-btn');
+
+      function selectChannel(name) {
+        railButtons.forEach(function (btn) {
+          var isMatch = btn.getAttribute('data-pick-channel') === name;
+          var badge = btn.querySelector('div');
+          btn.setAttribute('aria-pressed', isMatch ? 'true' : 'false');
+          if (isMatch) {
+            btn.className = 'w-full rounded-l-lg rounded-r-none p-1.5 bg-light-primary text-light-on-primary flex flex-col items-center text-center gap-1 transition-colors duration-state-change ease-state-change';
+            if (badge) badge.className = 'w-8 h-8 rounded-full bg-light-on-primary/20 flex items-center justify-center shrink-0';
+          } else {
+            btn.className = 'w-full rounded-lg p-1.5 bg-transparent text-light-on-surface hover:bg-light-surface-container flex flex-col items-center text-center gap-1 transition-colors duration-state-change ease-state-change';
+            if (badge) badge.className = 'w-8 h-8 rounded-full bg-light-surface-container-high text-light-primary flex items-center justify-center shrink-0';
+          }
+        });
+        var meta = chatMeta[name] || chatMeta['4K Cinema Vault'];
+        feedHeading.textContent = name;
+        chatStatus.textContent = meta.status;
+        pinnedText.textContent = meta.pin;
+        if (headerBadgeIcon) headerBadgeIcon.textContent = meta.icon;
+        if (pinnedBar) pinnedBar.classList.remove('hidden');
+      }
+
+      railButtons.forEach(function (btn) {
+        btn.addEventListener('click', function () {
+          selectChannel(btn.getAttribute('data-pick-channel'));
+        });
+      });
+
+      if (dismissPinBtn && pinnedBar) {
+        dismissPinBtn.addEventListener('click', function () {
+          pinnedBar.classList.add('hidden');
+        });
+      }
+
+      document.querySelectorAll('[data-reaction-btn]').forEach(function (btn) {
+        btn.addEventListener('click', function () {
+          var active = btn.getAttribute('data-active') === 'true';
+          btn.setAttribute('data-active', active ? 'false' : 'true');
+          btn.className = !active
+            ? 'inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-light-primary text-light-on-primary transition-colors duration-state-change ease-state-change'
+            : 'inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-light-surface-container text-light-on-surface hover:bg-light-primary hover:text-light-on-primary transition-colors duration-state-change ease-state-change';
+        });
+      });
+
+      document.querySelectorAll('[data-reply-to]').forEach(function (btn) {
+        btn.addEventListener('click', function () {
+          replyText.textContent = btn.getAttribute('data-reply-to') || '';
+          replyBar.classList.remove('hidden');
+          msgInput.focus();
+        });
+      });
+
+      if (cancelReplyBtn) {
+        cancelReplyBtn.addEventListener('click', function () {
+          replyBar.classList.add('hidden');
+          replyText.textContent = '';
+        });
+      }
+
+      if (msgInput && sendIcon) {
+        msgInput.addEventListener('input', function () {
+          sendIcon.textContent = msgInput.value.trim() ? 'send' : 'mic';
+        });
+      }
+
+      if (composerForm) {
+        composerForm.addEventListener('submit', function (e) {
+          e.preventDefault();
+          var text = (msgInput.value || '').trim();
+          if (!text) return;
+          var bubble = document.createElement('article');
+          bubble.setAttribute('data-msg-text', text.toLowerCase());
+          bubble.className = 'self-end max-w-[88%] rounded-lg rounded-tr-none bg-light-primary text-light-on-primary p-2.5 shadow-sm flex flex-col gap-1';
+          bubble.innerHTML = '<p data-design-text-token="body-md" class="font-body text-body-md"></p><div class="self-end flex items-center gap-1"><span data-design-text-token="mono-sm" class="font-mono text-mono-sm opacity-90 tabular-nums">Now</span><span class="material-symbols-outlined text-[14px]" aria-hidden="true">done_all</span></div>';
+          bubble.querySelector('p').textContent = text;
+          stream.appendChild(bubble);
+          msgInput.value = '';
+          sendIcon.textContent = 'mic';
+          replyBar.classList.add('hidden');
+          stream.scrollTop = stream.scrollHeight;
+        });
+      }
+
+      function filterMessages() {
+        var q = (searchInput.value || '').trim().toLowerCase();
+        document.querySelectorAll('[data-msg-text]').forEach(function (msg) {
+          var txt = msg.getAttribute('data-msg-text') || '';
+          msg.classList.toggle('hidden', q !== '' && txt.indexOf(q) === -1);
+        });
+      }
+      if (searchInput) searchInput.addEventListener('input', filterMessages);
+      if (clearSearchBtn) clearSearchBtn.addEventListener('click', function () {
+        searchInput.value = '';
+        filterMessages();
+      });
+    })();
+  </script>
+
+
+</body></html>

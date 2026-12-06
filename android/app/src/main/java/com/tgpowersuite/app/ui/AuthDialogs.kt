@@ -1,6 +1,9 @@
 package com.tgpowersuite.app.ui
 
 import android.content.Context
+import android.content.Intent
+import android.net.Uri
+import android.text.TextUtils
 import android.view.LayoutInflater
 import android.view.View
 import androidx.core.widget.doAfterTextChanged
@@ -38,6 +41,14 @@ object AuthDialogs {
             binding.etDialogApiHash.setText(initialApiHash)
         }
 
+        // Inline validation: clear error as user types
+        binding.etDialogApiId.doAfterTextChanged {
+            binding.tvDialogApiError.visibility = View.GONE
+        }
+        binding.etDialogApiHash.doAfterTextChanged {
+            binding.tvDialogApiError.visibility = View.GONE
+        }
+
         val dialog = MaterialAlertDialogBuilder(context, R.style.ThemeOverlay_TGPowerSuite_AlertDialog)
             .setTitle("Telegram API Credentials")
             .setView(binding.root)
@@ -65,6 +76,11 @@ object AuthDialogs {
                 onSaved(parsedId, hashText)
                 dialog.dismiss()
             }
+
+            // Make my.telegram.org link clickable
+            binding.root.findViewById<android.widget.TextView>(R.id.tvDialogApiDesc)?.let { desc ->
+                desc.movementMethod = android.text.method.LinkMovementMethod.getInstance()
+            }
         }
         dialog.show()
     }
@@ -85,6 +101,7 @@ object AuthDialogs {
             .create()
 
         var step = LoginStep.PHONE
+        var activeCountryCode = "+1"
         var activePhone = ""
         var loginTokenId = ""
         var hint: String? = null
@@ -133,6 +150,22 @@ object AuthDialogs {
 
         renderStep()
 
+        // Country code picker
+        binding.btnDialogCountryCode.setOnClickListener {
+            val codes = listOf("+1", "+44", "+61", "+81", "+65", "+91", "+971", "+52", "+55", "+7")
+            val selectedCode = activeCountryCode
+            val selectedIndex = codes.indexOf(selectedCode).coerceAtLeast(0)
+            MaterialAlertDialogBuilder(context, R.style.ThemeOverlay_TGPowerSuite_AlertDialog)
+                .setTitle("Country Code")
+                .setSingleChoiceItems(codes.toTypedArray(), selectedIndex) { _, which ->
+                    activeCountryCode = codes[which]
+                    binding.btnDialogCountryCode.text = activeCountryCode
+                }
+                .setPositiveButton("OK", null)
+                .setNegativeButton("Cancel", null)
+                .show()
+        }
+
         binding.btnDialogLoginCancel.setOnClickListener { dialog.dismiss() }
         binding.btnDialogLoginBack.setOnClickListener {
             clearError()
@@ -147,18 +180,18 @@ object AuthDialogs {
 
             when (step) {
                 LoginStep.PHONE -> {
-                    val phone = binding.etDialogPhone.text?.toString()?.trim().orEmpty()
-                    if (phone.length < 6) {
+                    val phoneDigits = binding.etDialogPhone.text?.toString()?.trim().orEmpty()
+                    if (phoneDigits.length < 6) {
                         showError("Enter a valid phone number including country code.")
                         return@setOnClickListener
                     }
-                    activePhone = phone
+                    activePhone = activeCountryCode + phoneDigits
                     inFlight = true
                     renderStep()
                     scope.launch {
                         val res = runCatching {
                             val api = app.ensureCoreReady(restoreSavedSlots = false).getOrThrow()
-                            api.sendAuthCode(slot, phone)
+                            api.sendAuthCode(slot, activePhone)
                         }
                         inFlight = false
                         res.onSuccess { sent ->

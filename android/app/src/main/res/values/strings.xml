@@ -4,9 +4,9 @@
     <string name="share_to_telegram">Upload to TG Power Suite</string>
 
     <!-- Bottom Navigation -->
-    <string name="nav_cinema">Cinema</string>
+    <string name="nav_chat">Chat</string>
     <string name="nav_transfers">Transfers</string>
-    <string name="nav_chats">Chats</string>
+    <string name="nav_sniffer">Sniffer</string>
     <string name="nav_settings">Settings</string>
 
     <!-- Notification Channels -->
@@ -31,4 +31,7 @@
     <!-- External Player -->
     <string name="chooser_watch_with">Play stream with</string>
     <string name="error_no_player_found">No external video or media player found on device.</string>
+
+    <!-- API Credentials -->
+    <string name="api_credentials_desc">Obtain your api_id and api_hash from <a href="https://my.telegram.org">my.telegram.org</a>. Stored locally with AES-256 encryption.</string>
 </resources>

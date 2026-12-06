@@ -7,147 +7,352 @@
     android:background="?attr/suiteBg"
     android:orientation="vertical">
 
-    <!-- Filter & Chat Control Header -->
+    <!-- Shared App Shell Header -->
     <com.google.android.material.card.MaterialCardView
-        style="@style/Widget.TGPowerSuite.Card"
+        android:id="@+id/topBarCard"
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
         android:layout_marginHorizontal="12dp"
         android:layout_marginTop="10dp"
-        android:layout_marginBottom="8dp">
+        android:layout_marginBottom="8dp"
+        app:cardBackgroundColor="?attr/suiteSurface"
+        app:cardCornerRadius="12dp"
+        app:cardElevation="0dp"
+        app:strokeColor="?attr/suiteDivider"
+        app:strokeWidth="0dp">
 
         <LinearLayout
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:orientation="vertical"
+            android:gravity="center_vertical"
+            android:orientation="horizontal"
             android:padding="12dp">
 
-            <LinearLayout
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:gravity="center_vertical"
-                android:orientation="horizontal">
+            <com.google.android.material.button.MaterialButton
+                android:id="@+id/btnCinemaAccountChip"
+                style="@style/Widget.Material3.Button.OutlinedButton"
+                android:layout_width="wrap_content"
+                android:layout_height="36dp"
+                android:insetTop="0dp"
+                android:insetBottom="0dp"
+                android:paddingHorizontal="8dp"
+                android:text="@string/app_name"
+                android:textSize="14sp"
+                android:textStyle="bold"
+                android:textColor="?attr/suiteAccentPrimary"
+                app:strokeColor="?attr/suiteAccentPrimary"
+                app:cornerRadius="18dp"
+                android:drawableStart="@drawable/ic_notification_bolt"
+                android:drawablePadding="4dp"
+                app:iconTint="?attr/suiteAccentPrimary"
+                app:iconSize="16dp" />
 
-                <com.google.android.material.button.MaterialButton
-                    android:id="@+id/btnCinemaSelectChat"
-                    style="@style/Widget.TGPowerSuite.Button.Secondary"
-                    android:layout_width="0dp"
-                    android:layout_height="40dp"
-                    android:layout_weight="1"
-                    android:ellipsize="end"
-                    android:gravity="start|center_vertical"
-                    android:insetTop="0dp"
-                    android:insetBottom="0dp"
-                    android:maxLines="1"
-                    android:text="Select Channel / Chat ▾"
-                    android:textSize="13sp" />
-
-                <com.google.android.material.chip.Chip
-                    android:id="@+id/chipVideoOnly"
-                    style="@style/Widget.TGPowerSuite.Chip.Filter"
-                    android:layout_width="wrap_content"
-                    android:layout_height="wrap_content"
-                    android:layout_marginStart="8dp"
-                    android:checked="true"
-                    android:text="Videos"
-                    android:textSize="12sp" />
-            </LinearLayout>
-
-            <com.google.android.material.textfield.TextInputLayout
-                android:id="@+id/tilCinemaSearch"
-                style="@style/Widget.TGPowerSuite.TextInput"
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:layout_marginTop="10dp"
-                android:hint="Search titles or filenames..."
-                app:endIconMode="clear_text"
-                app:startIconDrawable="@drawable/ic_search">
-
-                <com.google.android.material.textfield.TextInputEditText
-                    android:id="@+id/etCinemaSearch"
-                    android:layout_width="match_parent"
-                    android:layout_height="wrap_content"
-                    android:imeOptions="actionSearch"
-                    android:inputType="text"
-                    android:maxLines="1"
-                    android:paddingVertical="10dp"
-                    android:textColor="?attr/suiteTextPrimary"
-                    android:textSize="13sp" />
-            </com.google.android.material.textfield.TextInputLayout>
+            <com.google.android.material.button.MaterialButton
+                android:id="@+id/btnCinemaRefresh"
+                style="@style/Widget.Material3.Button.OutlinedButton"
+                android:layout_width="wrap_content"
+                android:layout_height="36dp"
+                android:layout_marginStart="8dp"
+                android:insetTop="0dp"
+                android:insetBottom="0dp"
+                android:paddingHorizontal="0dp"
+                android:minWidth="36dp"
+                android:gravity="center"
+                android:icon="@drawable/ic_stream_live"
+                                app:iconSize="20dp"
+                app:iconTint="?attr/suiteTextSecondary"
+                app:cornerRadius="18dp"
+                android:contentDescription="Refresh chats" />
         </LinearLayout>
     </com.google.android.material.card.MaterialCardView>
 
-    <!-- SwipeRefresh + Unified Cinema RecyclerView (Continue Watching Strip + Videos + Load More) -->
-    <androidx.swiperefreshlayout.widget.SwipeRefreshLayout
-        android:id="@+id/swipeCinema"
+    <!-- Search Bar -->
+    <com.google.android.material.textfield.TextInputLayout
+        style="@style/Widget.TGPowerSuite.TextInput"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginHorizontal="12dp"
+        android:layout_marginBottom="8dp"
+        android:hint="Search messages or chats..."
+        app:endIconMode="clear_text"
+        app:startIconDrawable="@drawable/ic_search">
+
+        <com.google.android.material.textfield.TextInputEditText
+            android:id="@+id/etCinemaSearch"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:imeOptions="actionSearch"
+            android:inputType="text"
+            android:maxLines="1"
+            android:paddingVertical="10dp"
+            android:textColor="?attr/suiteTextPrimary"
+            android:textSize="13sp" />
+    </com.google.android.material.textfield.TextInputLayout>
+
+    <!-- Left-Docked Chats Rail + Right Message Thread -->
+    <LinearLayout
+        android:id="@+id/cinemaSplitPane"
         android:layout_width="match_parent"
         android:layout_height="0dp"
-        android:layout_weight="1">
+        android:layout_weight="1"
+        android:baselineAligned="false"
+        android:orientation="horizontal">
 
-        <FrameLayout
-            android:layout_width="match_parent"
-            android:layout_height="match_parent">
+        <!-- Left-Docked Telegram Chats Rail -->
+        <androidx.recyclerview.widget.RecyclerView
+            android:id="@+id/rvCinemaChatsRail"
+            android:layout_width="78dp"
+            android:layout_height="match_parent"
+            android:clipToPadding="false"
+            android:paddingVertical="8dp" />
 
-            <androidx.recyclerview.widget.RecyclerView
-                android:id="@+id/rvCinemaFeed"
-                android:layout_width="match_parent"
-                android:layout_height="match_parent"
-                android:clipToPadding="false"
-                android:paddingHorizontal="12dp"
-                android:paddingBottom="16dp" />
+        <!-- Right Telegram Chat Layer -->
+        <LinearLayout
+            android:id="@+id/cinemaThreadPane"
+            android:layout_width="0dp"
+            android:layout_height="match_parent"
+            android:layout_weight="1"
+            android:background="?attr/suiteBg"
+            android:orientation="vertical">
 
-            <!-- Elevated Empty State Card -->
-            <com.google.android.material.card.MaterialCardView
-                android:id="@+id/cinemaEmptyState"
-                style="@style/Widget.TGPowerSuite.Card.Elevated"
+            <!-- Chat Header -->
+            <LinearLayout
+                android:id="@+id/cinemaChatHeader"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:layout_gravity="center"
-                android:layout_marginHorizontal="24dp"
-                android:visibility="gone"
-                tools:visibility="gone">
+                android:gravity="center_vertical"
+                android:orientation="horizontal"
+                android:paddingHorizontal="10dp"
+                android:paddingVertical="8dp">
+
+                <ImageView
+                    android:id="@+id/cinemaHeaderBadge"
+                    android:layout_width="32dp"
+                    android:layout_height="32dp"
+                    android:background="?attr/suiteAccentPrimaryContainer"
+                    android:contentDescription="Chat badge"
+                    android:src="@drawable/ic_notification_bolt"
+                    app:tint="?attr/suiteOnAccentPrimary" />
 
                 <LinearLayout
-                    android:layout_width="match_parent"
+                    android:layout_width="0dp"
                     android:layout_height="wrap_content"
-                    android:gravity="center"
-                    android:orientation="vertical"
-                    android:padding="24dp">
-
-                    <FrameLayout
-                        android:layout_width="52dp"
-                        android:layout_height="52dp"
-                        android:background="@drawable/bg_pill_badge">
-
-                        <ImageView
-                            android:layout_width="26dp"
-                            android:layout_height="26dp"
-                            android:layout_gravity="center"
-                            android:contentDescription="No videos"
-                            android:src="@drawable/ic_play_cinema"
-                            app:tint="?attr/suiteAccentPrimary" />
-                    </FrameLayout>
+                    android:layout_marginStart="8dp"
+                    android:layout_weight="1"
+                    android:orientation="vertical">
 
                     <TextView
-                        android:layout_width="wrap_content"
+                        android:id="@+id/cinemaHeaderTitle"
+                        android:layout_width="match_parent"
                         android:layout_height="wrap_content"
-                        android:layout_marginTop="12dp"
-                        android:text="Nothing Ready to Stream"
+                        android:ellipsize="end"
+                        android:maxLines="1"
+                        android:text="4K Cinema Vault"
                         android:textColor="?attr/suiteTextPrimary"
-                        android:textSize="15sp"
+                        android:textSize="16sp"
                         android:textStyle="bold" />
 
                     <TextView
-                        android:id="@+id/tvCinemaEmptyMessage"
-                        android:layout_width="wrap_content"
+                        android:id="@+id/cinemaHeaderStatus"
+                        android:layout_width="match_parent"
                         android:layout_height="wrap_content"
-                        android:layout_marginTop="6dp"
-                        android:gravity="center"
-                        android:text="Select a channel or chat to browse streamable videos."
-                        android:textColor="?attr/suiteTextSecondary"
-                        android:textSize="13sp" />
+                        android:ellipsize="end"
+                        android:maxLines="1"
+                        android:text="12.4K members · 48 online"
+                        android:textColor="?attr/suiteAccentSecondary"
+                        android:textSize="12sp" />
                 </LinearLayout>
-            </com.google.android.material.card.MaterialCardView>
-        </FrameLayout>
-    </androidx.swiperefreshlayout.widget.SwipeRefreshLayout>
+
+                <com.google.android.material.button.MaterialButton
+                    android:id="@+id/cinemaHeaderMore"
+                    style="@style/Widget.Material3.Button.OutlinedButton"
+                    android:layout_width="36dp"
+                    android:layout_height="36dp"
+                    android:insetTop="0dp"
+                    android:insetBottom="0dp"
+                    android:padding="0dp"
+                    android:gravity="center"
+                    android:icon="@drawable/ic_settings_gear"
+                                        app:iconSize="18dp"
+                    app:cornerRadius="18dp"
+                    android:contentDescription="Chat options" />
+            </LinearLayout>
+
+            <!-- Pinned Message Bar -->
+            <LinearLayout
+                android:id="@+id/cinemaPinnedBar"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:background="?attr/suiteSurfaceVariant"
+                android:orientation="horizontal"
+                android:paddingHorizontal="12dp"
+                android:paddingVertical="8dp"
+                android:visibility="gone">
+
+                <ImageView
+                    android:layout_width="14dp"
+                    android:layout_height="14dp"
+                    android:src="@drawable/ic_stream_live"
+                    app:tint="?attr/suiteAccentPrimary" />
+
+                <TextView
+                    android:id="@+id/cinemaPinnedText"
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_marginStart="6dp"
+                    android:layout_weight="1"
+                    android:ellipsize="end"
+                    android:maxLines="2"
+                    android:text="Dune_Part_Two_2160p_HDR.mkv ready to stream"
+                    android:textColor="?attr/suiteTextPrimary"
+                    android:textSize="13sp" />
+
+                <com.google.android.material.button.MaterialButton
+                    android:id="@+id/cinemaDismissPin"
+                    style="@style/Widget.Material3.Button.TextButton"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:insetTop="0dp"
+                    android:insetBottom="0dp"
+                    android:minWidth="0dp"
+                    android:padding="4dp"
+                    android:text="×"
+                    android:textColor="?attr/suiteTextMuted"
+                    android:textSize="16sp" />
+            </LinearLayout>
+
+            <!-- Messages Stream -->
+            <FrameLayout
+                android:layout_width="match_parent"
+                android:layout_height="0dp"
+                android:layout_weight="1">
+
+                <androidx.recyclerview.widget.RecyclerView
+                    android:id="@+id/rvCinemaMessages"
+                    android:layout_width="match_parent"
+                    android:layout_height="match_parent"
+                    android:clipToPadding="false"
+                    android:paddingHorizontal="12dp"
+                    android:paddingVertical="10dp" />
+
+                <TextView
+                    android:id="@+id/cinemaThreadEmpty"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_gravity="center"
+                    android:gravity="center"
+                    android:padding="24dp"
+                    android:text="No messages in this chat yet"
+                    android:textColor="?attr/suiteTextMuted"
+                    android:textSize="13sp"
+                    android:visibility="gone" />
+            </FrameLayout>
+
+            <!-- Active Reply Banner -->
+            <LinearLayout
+                android:id="@+id/cinemaReplyBar"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:background="?attr/suiteSurfaceVariant"
+                android:orientation="horizontal"
+                android:paddingHorizontal="12dp"
+                android:paddingVertical="6dp"
+                android:visibility="gone">
+
+                <TextView
+                    android:id="@+id/cinemaReplyText"
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_weight="1"
+                    android:ellipsize="end"
+                    android:maxLines="1"
+                    android:text="Replying to message"
+                    android:textColor="?attr/suiteTextSecondary"
+                    android:textSize="12sp" />
+
+                <com.google.android.material.button.MaterialButton
+                    android:id="@+id/cinemaCancelReply"
+                    style="@style/Widget.Material3.Button.TextButton"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:insetTop="0dp"
+                    android:insetBottom="0dp"
+                    android:minWidth="0dp"
+                    android:padding="4dp"
+                    android:text="×"
+                    android:textColor="?attr/suiteTextMuted"
+                    android:textSize="16sp" />
+            </LinearLayout>
+
+            <!-- Composer Section -->
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:background="?attr/suiteSurface"
+                android:orientation="horizontal"
+                android:paddingHorizontal="12dp"
+                android:paddingVertical="8dp">
+
+                <com.google.android.material.button.MaterialButton
+                    android:id="@+id/cinemaBtnEmoji"
+                    style="@style/Widget.Material3.Button.OutlinedButton"
+                    android:layout_width="36dp"
+                    android:layout_height="36dp"
+                    android:insetTop="0dp"
+                    android:insetBottom="0dp"
+                    android:padding="0dp"
+                    android:gravity="center"
+                    android:icon="@drawable/ic_palette_theme"
+                                        app:iconSize="18dp"
+                    app:cornerRadius="18dp"
+                    android:contentDescription="Emoji and stickers" />
+
+                <com.google.android.material.textfield.TextInputLayout
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_weight="1"
+                    android:hint="Message"
+                    style="@style/Widget.TGPowerSuite.TextInput">
+
+                    <com.google.android.material.textfield.TextInputEditText
+                        android:id="@+id/etCinemaMessage"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:inputType="textMultiLine|textCapSentences"
+                        android:maxLines="4"
+                        android:paddingVertical="8dp"
+                        android:textColor="?attr/suiteTextPrimary"
+                        android:textSize="14sp" />
+                </com.google.android.material.textfield.TextInputLayout>
+
+                <com.google.android.material.button.MaterialButton
+                    android:id="@+id/cinemaBtnAttach"
+                    style="@style/Widget.Material3.Button.OutlinedButton"
+                    android:layout_width="36dp"
+                    android:layout_height="36dp"
+                    android:insetTop="0dp"
+                    android:insetBottom="0dp"
+                    android:padding="0dp"
+                    android:gravity="center"
+                    android:icon="@drawable/ic_upload_cinema"
+                                        app:iconSize="18dp"
+                    app:cornerRadius="18dp"
+                    android:contentDescription="Attach media or file" />
+
+                <com.google.android.material.button.MaterialButton
+                    android:id="@+id/btnCinemaSend"
+                    style="@style/Widget.TGPowerSuite.Button.Primary"
+                    android:layout_width="36dp"
+                    android:layout_height="36dp"
+                    android:layout_marginStart="6dp"
+                    android:padding="0dp"
+                    android:gravity="center"
+                    android:icon="@drawable/ic_send_msg"
+                                        app:iconSize="18dp"
+                    app:cornerRadius="18dp"
+                    android:contentDescription="Send message" />
+            </LinearLayout>
+        </LinearLayout>
+    </LinearLayout>
+
 </LinearLayout>

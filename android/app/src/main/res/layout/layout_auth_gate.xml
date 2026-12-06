@@ -9,11 +9,93 @@
     android:elevation="16dp"
     android:focusable="true">
 
-    <!-- Top Hero Aura Glow -->
-    <View
+    <!-- Header: Emblem, Title, Subtitle, Mode Toggle -->
+    <LinearLayout
         android:layout_width="match_parent"
-        android:layout_height="240dp"
-        android:background="@drawable/bg_suite_header_glow" />
+        android:layout_height="wrap_content"
+        android:layout_margin="20dp"
+        android:gravity="center_horizontal"
+        android:orientation="vertical">
+
+        <!-- App Emblem -->
+        <FrameLayout
+            android:layout_width="44dp"
+            android:layout_height="44dp"
+            android:background="?attr/suiteAccentPrimaryContainer">
+
+            <ImageView
+                android:layout_width="24dp"
+                android:layout_height="24dp"
+                android:layout_gravity="center"
+                android:contentDescription="@string/app_name"
+                android:src="@drawable/ic_notification_bolt"
+                app:tint="?attr/suiteOnAccentPrimary" />
+        </FrameLayout>
+
+        <LinearLayout
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="8dp"
+            android:gravity="center"
+            android:orientation="vertical">
+
+            <TextView
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="@string/app_name"
+                android:textColor="?attr/suiteTextPrimary"
+                android:textSize="28sp"
+                android:textStyle="bold" />
+
+            <TextView
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="2dp"
+                android:gravity="center"
+                android:text="Standalone MTProto client &amp; encrypted vault"
+                android:textColor="?attr/suiteTextSecondary"
+                android:textSize="14sp" />
+        </LinearLayout>
+
+        <!-- Compact Unified Mode Toggle: Auto Login | Manual -->
+        <com.google.android.material.button.MaterialButtonToggleGroup
+            android:id="@+id/gateModeToggle"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="8dp"
+            app:singleSelection="true"
+            app:selectionRequired="true">
+
+            <com.google.android.material.button.MaterialButton
+                android:id="@+id/btnGateModeAuto"
+                style="@style/Widget.TGPowerSuite.Button.Secondary"
+                android:layout_width="0dp"
+                android:layout_height="44dp"
+                android:layout_weight="1"
+                android:layout_marginStart="2dp"
+                android:insetTop="0dp"
+                android:insetBottom="0dp"
+                android:text="Auto Login"
+                android:textSize="14sp"
+                android:drawableStart="@drawable/ic_notification_bolt"
+                android:drawablePadding="4dp" />
+
+            <com.google.android.material.button.MaterialButton
+                android:id="@+id/btnGateModeManual"
+                style="@style/Widget.TGPowerSuite.Button.Secondary"
+                android:layout_width="0dp"
+                android:layout_height="44dp"
+                android:layout_weight="1"
+                android:layout_marginEnd="2dp"
+                android:insetTop="0dp"
+                android:insetBottom="0dp"
+                android:text="Manual"
+                android:textSize="14sp"
+                android:drawableStart="@drawable/ic_palette_theme"
+                android:drawablePadding="4dp" />
+
+        </com.google.android.material.button.MaterialButtonToggleGroup>
+    </LinearLayout>
 
     <ScrollView
         android:id="@+id/gateScrollView"
@@ -25,239 +107,264 @@
         <LinearLayout
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:gravity="center"
+            android:gravity="center_horizontal"
             android:orientation="vertical"
-            android:padding="20dp">
+            android:paddingHorizontal="20dp"
+            android:paddingBottom="40dp">
 
-            <!-- Branded Header Emblem -->
+            <!-- Auto Login Panel (Browser API Fetch) -->
             <com.google.android.material.card.MaterialCardView
-                android:layout_width="68dp"
-                android:layout_height="68dp"
-                app:cardBackgroundColor="?attr/suiteAccentPrimaryContainer"
-                app:cardCornerRadius="20dp"
-                app:cardElevation="0dp"
-                app:strokeColor="?attr/suiteAccentPrimary"
-                app:strokeWidth="1.5dp">
-
-                <ImageView
-                    android:layout_width="34dp"
-                    android:layout_height="34dp"
-                    android:layout_gravity="center"
-                    android:contentDescription="@string/app_name"
-                    android:src="@drawable/ic_notification_bolt"
-                    app:tint="?attr/suiteAccentPrimary" />
-            </com.google.android.material.card.MaterialCardView>
-
-            <TextView
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
-                android:layout_marginTop="14dp"
-                android:text="@string/app_name"
-                android:textColor="?attr/suiteTextPrimary"
-                android:textSize="24sp"
-                android:textStyle="bold" />
-
-            <TextView
-                android:id="@+id/tvGateSubtitle"
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
-                android:layout_marginTop="6dp"
-                android:gravity="center"
-                android:text="MTProto Cinema Streaming &amp; Turbo Transfer Engine"
-                android:textColor="?attr/suiteTextSecondary"
-                android:textSize="13sp" />
-
-            <!-- Step Indicator Pills -->
-            <LinearLayout
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
-                android:layout_marginTop="16dp"
-                android:gravity="center"
-                android:orientation="horizontal">
-
-                <TextView
-                    android:id="@+id/pillGateStep1"
-                    android:layout_width="wrap_content"
-                    android:layout_height="wrap_content"
-                    android:background="@drawable/bg_step_pill"
-                    android:paddingHorizontal="12dp"
-                    android:paddingVertical="5dp"
-                    android:text="1 · API Keys"
-                    android:textColor="?attr/suiteAccentPrimary"
-                    android:textSize="11sp"
-                    android:textStyle="bold" />
-
-                <View
-                    android:layout_width="14dp"
-                    android:layout_height="1dp"
-                    android:layout_marginHorizontal="6dp"
-                    android:background="?attr/suiteOutline" />
-
-                <TextView
-                    android:id="@+id/pillGateStep2"
-                    android:layout_width="wrap_content"
-                    android:layout_height="wrap_content"
-                    android:background="@drawable/bg_pill_badge_outlined"
-                    android:paddingHorizontal="12dp"
-                    android:paddingVertical="5dp"
-                    android:text="2 · Telegram Sign-In"
-                    android:textColor="?attr/suiteTextSecondary"
-                    android:textSize="11sp"
-                    android:textStyle="bold" />
-            </LinearLayout>
-
-            <!-- Gate Card -->
-            <com.google.android.material.card.MaterialCardView
+                android:id="@+id/gatePanelAuto"
                 style="@style/Widget.TGPowerSuite.Card"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:layout_marginTop="16dp">
+                android:layout_marginTop="8dp">
 
                 <LinearLayout
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
                     android:orientation="vertical"
-                    android:padding="20dp">
+                    android:padding="16dp">
 
-                    <!-- Loading / Connecting Panel -->
                     <LinearLayout
-                        android:id="@+id/gateLoadingGroup"
                         android:layout_width="match_parent"
                         android:layout_height="wrap_content"
-                        android:gravity="center_horizontal"
-                        android:orientation="vertical"
-                        android:paddingVertical="18dp"
-                        android:visibility="gone"
-                        tools:visibility="gone">
+                        android:orientation="horizontal">
 
-                        <com.google.android.material.progressindicator.CircularProgressIndicator
-                            android:layout_width="wrap_content"
-                            android:layout_height="wrap_content"
-                            android:indeterminate="true"
-                            app:indicatorColor="?attr/suiteAccentPrimary" />
-
-                        <TextView
-                            android:id="@+id/tvGateLoadingStatus"
-                            android:layout_width="wrap_content"
-                            android:layout_height="wrap_content"
-                            android:layout_marginTop="14dp"
-                            android:gravity="center"
-                            android:text="Starting embedded Rust MTProto engine..."
-                            android:textColor="?attr/suiteTextSecondary"
-                            android:textSize="14sp" />
-                    </LinearLayout>
-
-                    <!-- Step 1: API Credentials Setup -->
-                    <LinearLayout
-                        android:id="@+id/gateApiGroup"
-                        android:layout_width="match_parent"
-                        android:layout_height="wrap_content"
-                        android:orientation="vertical"
-                        android:visibility="gone"
-                        tools:visibility="visible">
-
-                        <TextView
-                            android:layout_width="wrap_content"
-                            android:layout_height="wrap_content"
-                            android:text="Step 1 · Telegram API Credentials"
-                            android:textColor="?attr/suiteAccentPrimary"
-                            android:textSize="12sp"
-                            android:textStyle="bold" />
-
-                        <TextView
-                            android:layout_width="match_parent"
-                            android:layout_height="wrap_content"
-                            android:layout_marginTop="4dp"
-                            android:text="Enter your personal api_id and api_hash from my.telegram.org. Saved securely in Android Keystore."
-                            android:textColor="?attr/suiteTextSecondary"
-                            android:textSize="13sp" />
-
-                        <com.google.android.material.textfield.TextInputLayout
-                            style="@style/Widget.TGPowerSuite.TextInput"
-                            android:layout_width="match_parent"
-                            android:layout_height="wrap_content"
-                            android:layout_marginTop="14dp"
-                            android:hint="Telegram api_id (numeric)">
-
-                            <com.google.android.material.textfield.TextInputEditText
-                                android:id="@+id/etGateApiId"
-                                android:layout_width="match_parent"
-                                android:layout_height="wrap_content"
-                                android:inputType="number"
-                                android:maxLines="1"
-                                android:textColor="?attr/suiteTextPrimary" />
-                        </com.google.android.material.textfield.TextInputLayout>
-
-                        <com.google.android.material.textfield.TextInputLayout
-                            style="@style/Widget.TGPowerSuite.TextInput"
-                            android:layout_width="match_parent"
-                            android:layout_height="wrap_content"
-                            android:layout_marginTop="10dp"
-                            android:hint="Telegram api_hash">
-
-                            <com.google.android.material.textfield.TextInputEditText
-                                android:id="@+id/etGateApiHash"
-                                android:layout_width="match_parent"
-                                android:layout_height="wrap_content"
-                                android:inputType="textNoSuggestions"
-                                android:maxLines="1"
-                                android:textColor="?attr/suiteTextPrimary" />
-                        </com.google.android.material.textfield.TextInputLayout>
-
-                        <com.google.android.material.button.MaterialButton
-                            android:id="@+id/btnGateSaveApi"
-                            style="@style/Widget.TGPowerSuite.Button.Primary"
-                            android:layout_width="match_parent"
-                            android:layout_height="46dp"
-                            android:layout_marginTop="16dp"
-                            android:text="Save &amp; Boot Core" />
-                    </LinearLayout>
-
-                    <!-- Step 2: Primary Account Phone + OTP + 2FA Login -->
-                    <LinearLayout
-                        android:id="@+id/gateLoginGroup"
-                        android:layout_width="match_parent"
-                        android:layout_height="wrap_content"
-                        android:orientation="vertical"
-                        android:visibility="gone"
-                        tools:visibility="gone">
-
-                        <TextView
-                            android:id="@+id/tvGateLoginStepTitle"
-                            android:layout_width="wrap_content"
-                            android:layout_height="wrap_content"
-                            android:text="Step 2 · Sign In Primary Account (Slot 0)"
-                            android:textColor="?attr/suiteAccentSecondary"
-                            android:textSize="12sp"
-                            android:textStyle="bold" />
-
-                        <TextView
-                            android:id="@+id/tvGateLoginDesc"
-                            android:layout_width="match_parent"
-                            android:layout_height="wrap_content"
-                            android:layout_marginTop="4dp"
-                            android:text="Sign in using your Telegram phone number, verification code, and optional 2FA password."
-                            android:textColor="?attr/suiteTextSecondary"
-                            android:textSize="13sp" />
-
-                        <!-- Phone Sub-step -->
                         <LinearLayout
-                            android:id="@+id/gatePhoneSubGroup"
+                            android:layout_width="0dp"
+                            android:layout_height="wrap_content"
+                            android:layout_weight="1"
+                            android:orientation="vertical">
+
+                            <TextView
+                                android:layout_width="wrap_content"
+                                android:layout_height="wrap_content"
+                                android:text="Browser API Fetch"
+                                android:textColor="?attr/suiteTextPrimary"
+                                android:textSize="16sp"
+                                android:textStyle="bold" />
+
+                            <TextView
+                                android:id="@+id/tvGateAutoStatus"
+                                android:layout_width="wrap_content"
+                                android:layout_height="wrap_content"
+                                android:layout_marginTop="2dp"
+                                android:text="my.telegram.org · auto-extract keys"
+                                android:textColor="?attr/suiteTextSecondary"
+                                android:textSize="12sp" />
+                        </LinearLayout>
+
+                        <ImageView
+                            android:layout_width="20dp"
+                            android:layout_height="20dp"
+                            android:src="@drawable/ic_stream_live"
+                            app:tint="?attr/suiteAccentPrimary" />
+                    </LinearLayout>
+
+                    <com.google.android.material.textfield.TextInputLayout
+                        style="@style/Widget.TGPowerSuite.TextInput"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="12dp"
+                        android:hint="Telegram Phone">
+
+                        <com.google.android.material.textfield.TextInputEditText
+                            android:id="@+id/etGateAutoPhone"
                             android:layout_width="match_parent"
                             android:layout_height="wrap_content"
-                            android:layout_marginTop="14dp"
-                            android:orientation="vertical">
+                            android:hint="+1 555 014 8820"
+                            android:inputType="phone"
+                            android:maxLines="1"
+                            android:textColor="?attr/suiteTextPrimary" />
+                    </com.google.android.material.textfield.TextInputLayout>
+
+                    <!-- Fetched Keys Preview (shown after fetch) -->
+                    <LinearLayout
+                        android:id="@+id/gateFetchedKeysPreview"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="10dp"
+                        android:background="?attr/suiteSurfaceVariant"
+                        android:orientation="horizontal"
+                        android:padding="12dp"
+                        android:visibility="gone">
+
+                        <TextView
+                            android:layout_width="0dp"
+                            android:layout_height="wrap_content"
+                            android:layout_weight="1"
+                            android:text="id: 24910842 · hash: 9f4a…c81e"
+                            android:textColor="?attr/suiteTextPrimary"
+                            android:textSize="12sp"
+                            android:textStyle="bold" />
+
+                        <TextView
+                            android:layout_width="wrap_content"
+                            android:layout_height="wrap_content"
+                            android:background="?attr/suiteSuccess"
+                            android:paddingHorizontal="6dp"
+                            android:paddingVertical="2dp"
+                            android:text="Fetched"
+                            android:textColor="?attr/suiteOnSuccess"
+                            android:textSize="11sp"
+                            android:textStyle="bold" />
+                    </LinearLayout>
+
+                    <com.google.android.material.button.MaterialButton
+                        android:id="@+id/btnGateAutoFetch"
+                        style="@style/Widget.TGPowerSuite.Button.Primary"
+                        android:layout_width="match_parent"
+                        android:layout_height="46dp"
+                        android:layout_marginTop="16dp"
+                        android:text="Fetch API Keys &amp; Login" />
+
+                </LinearLayout>
+            </com.google.android.material.card.MaterialCardView>
+
+            <!-- Manual Entry Container (hidden until Manual is selected) -->
+            <LinearLayout
+                android:id="@+id/gatePanelManual"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="8dp"
+                android:orientation="vertical"
+                android:visibility="gone">
+
+                <!-- Step Pills: 1 · API Keys -> 2 · Sign-In -->
+                <LinearLayout
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_gravity="center"
+                    android:layout_marginTop="4dp"
+                    android:orientation="horizontal">
+
+                    <TextView
+                        android:id="@+id/pillGateStep1"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:background="?attr/suiteAccentPrimaryContainer"
+                        android:paddingHorizontal="10dp"
+                        android:paddingVertical="4dp"
+                        android:text="1 · API Keys"
+                        android:textColor="?attr/suiteOnAccentPrimary"
+                        android:textSize="11sp"
+                        android:textStyle="bold" />
+
+                    <ImageView
+                        android:layout_width="14dp"
+                        android:layout_height="14dp"
+                        android:layout_marginHorizontal="4dp"
+                        android:src="@drawable/ic_arrow_back"
+                        app:tint="?attr/suiteTextMuted" />
+
+                    <TextView
+                        android:id="@+id/pillGateStep2"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:background="@drawable/bg_pill_badge_outlined"
+                        android:paddingHorizontal="10dp"
+                        android:paddingVertical="4dp"
+                        android:text="2 · Sign-In"
+                        android:textColor="?attr/suiteTextSecondary"
+                        android:textSize="11sp"
+                        android:textStyle="bold" />
+                </LinearLayout>
+
+                <!-- Step 1 Form: api_id + api_hash + Save & Boot Core -->
+                <LinearLayout
+                    android:id="@+id/gateStep1Card"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="8dp"
+                    android:orientation="vertical">
+
+                    <com.google.android.material.card.MaterialCardView
+                        style="@style/Widget.TGPowerSuite.Card"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content">
+
+                        <LinearLayout
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:orientation="vertical"
+                            android:padding="16dp">
 
                             <com.google.android.material.textfield.TextInputLayout
                                 style="@style/Widget.TGPowerSuite.TextInput"
                                 android:layout_width="match_parent"
                                 android:layout_height="wrap_content"
-                                android:hint="Phone number (e.g. +15550101234)">
+                                android:hint="Telegram api_id">
+
+                                <com.google.android.material.textfield.TextInputEditText
+                                    android:id="@+id/etGateApiId"
+                                    android:layout_width="match_parent"
+                                    android:layout_height="wrap_content"
+                                    android:hint="e.g. 24910842"
+                                    android:inputType="number"
+                                    android:maxLines="1"
+                                    android:textColor="?attr/suiteTextPrimary" />
+                            </com.google.android.material.textfield.TextInputLayout>
+
+                            <com.google.android.material.textfield.TextInputLayout
+                                style="@style/Widget.TGPowerSuite.TextInput"
+                                android:layout_width="match_parent"
+                                android:layout_height="wrap_content"
+                                android:layout_marginTop="10dp"
+                                android:hint="Telegram api_hash">
+
+                                <com.google.android.material.textfield.TextInputEditText
+                                    android:id="@+id/etGateApiHash"
+                                    android:layout_width="match_parent"
+                                    android:layout_height="wrap_content"
+                                    android:hint="32-character hex hash"
+                                    android:inputType="textNoSuggestions"
+                                    android:maxLines="1"
+                                    android:textColor="?attr/suiteTextPrimary" />
+                            </com.google.android.material.textfield.TextInputLayout>
+
+                            <com.google.android.material.button.MaterialButton
+                                android:id="@+id/btnGateSaveApi"
+                                style="@style/Widget.TGPowerSuite.Button.Primary"
+                                android:layout_width="match_parent"
+                                android:layout_height="46dp"
+                                android:layout_marginTop="16dp"
+                                android:text="Save &amp; Boot Core" />
+                        </LinearLayout>
+                    </com.google.android.material.card.MaterialCardView>
+                </LinearLayout>
+
+                <!-- Step 2 Form: Phone -> OTP -> 2FA (hidden initially) -->
+                <LinearLayout
+                    android:id="@+id/gateStep2Card"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="8dp"
+                    android:orientation="vertical"
+                    android:visibility="gone">
+
+                    <com.google.android.material.card.MaterialCardView
+                        style="@style/Widget.TGPowerSuite.Card"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content">
+
+                        <LinearLayout
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:orientation="vertical"
+                            android:padding="16dp">
+
+                            <com.google.android.material.textfield.TextInputLayout
+                                style="@style/Widget.TGPowerSuite.TextInput"
+                                android:layout_width="match_parent"
+                                android:layout_height="wrap_content"
+                                android:hint="Phone Number">
 
                                 <com.google.android.material.textfield.TextInputEditText
                                     android:id="@+id/etGatePhone"
                                     android:layout_width="match_parent"
                                     android:layout_height="wrap_content"
+                                    android:hint="+1 555 014 8820"
                                     android:inputType="phone"
                                     android:maxLines="1"
                                     android:textColor="?attr/suiteTextPrimary" />
@@ -265,76 +372,45 @@
 
                             <com.google.android.material.button.MaterialButton
                                 android:id="@+id/btnGateSendCode"
-                                style="@style/Widget.TGPowerSuite.Button.Primary"
+                                style="@style/Widget.TGPowerSuite.Button.Secondary"
                                 android:layout_width="match_parent"
-                                android:layout_height="46dp"
+                                android:layout_height="44dp"
                                 android:layout_marginTop="14dp"
                                 android:text="Send Verification Code" />
-                        </LinearLayout>
 
-                        <!-- OTP Sub-step -->
-                        <LinearLayout
-                            android:id="@+id/gateOtpSubGroup"
-                            android:layout_width="match_parent"
-                            android:layout_height="wrap_content"
-                            android:layout_marginTop="14dp"
-                            android:orientation="vertical"
-                            android:visibility="gone">
+                            <com.google.android.material.button.MaterialButton
+                                android:id="@+id/btnGateChangePhone"
+                                style="@style/Widget.Material3.Button.TextButton"
+                                android:layout_width="wrap_content"
+                                android:layout_height="wrap_content"
+                                android:layout_marginTop="8dp"
+                                android:insetTop="0dp"
+                                android:insetBottom="0dp"
+                                android:text="Change Phone"
+                                android:textColor="?attr/suiteTextSecondary" />
 
                             <com.google.android.material.textfield.TextInputLayout
                                 style="@style/Widget.TGPowerSuite.TextInput"
                                 android:layout_width="match_parent"
                                 android:layout_height="wrap_content"
+                                android:layout_marginTop="14dp"
                                 android:hint="Telegram OTP Code">
 
                                 <com.google.android.material.textfield.TextInputEditText
                                     android:id="@+id/etGateOtp"
                                     android:layout_width="match_parent"
                                     android:layout_height="wrap_content"
+                                    android:hint="5-digit Telegram code"
                                     android:inputType="number"
                                     android:maxLines="1"
                                     android:textColor="?attr/suiteTextPrimary" />
                             </com.google.android.material.textfield.TextInputLayout>
 
-                            <LinearLayout
-                                android:layout_width="match_parent"
-                                android:layout_height="wrap_content"
-                                android:layout_marginTop="14dp"
-                                android:orientation="horizontal">
-
-                                <com.google.android.material.button.MaterialButton
-                                    android:id="@+id/btnGateChangePhone"
-                                    style="@style/Widget.TGPowerSuite.Button.Secondary"
-                                    android:layout_width="0dp"
-                                    android:layout_height="44dp"
-                                    android:layout_marginEnd="8dp"
-                                    android:layout_weight="1"
-                                    android:text="Back" />
-
-                                <com.google.android.material.button.MaterialButton
-                                    android:id="@+id/btnGateVerifyOtp"
-                                    style="@style/Widget.TGPowerSuite.Button.Primary"
-                                    android:layout_width="0dp"
-                                    android:layout_height="44dp"
-                                    android:layout_weight="1.5"
-                                    android:text="Verify Code" />
-                            </LinearLayout>
-                        </LinearLayout>
-
-                        <!-- 2FA Password Sub-step -->
-                        <LinearLayout
-                            android:id="@+id/gate2faSubGroup"
-                            android:layout_width="match_parent"
-                            android:layout_height="wrap_content"
-                            android:layout_marginTop="14dp"
-                            android:orientation="vertical"
-                            android:visibility="gone">
-
                             <TextView
                                 android:id="@+id/tvGate2faHint"
                                 android:layout_width="match_parent"
                                 android:layout_height="wrap_content"
-                                android:layout_marginBottom="8dp"
+                                android:layout_marginTop="8dp"
                                 android:textColor="?attr/suiteAccentTertiary"
                                 android:textSize="12sp"
                                 android:visibility="gone"
@@ -345,17 +421,27 @@
                                 style="@style/Widget.TGPowerSuite.TextInput"
                                 android:layout_width="match_parent"
                                 android:layout_height="wrap_content"
-                                android:hint="2FA Cloud Password"
+                                android:layout_marginTop="14dp"
+                                android:hint="2FA Cloud Password (optional)"
                                 app:endIconMode="password_toggle">
 
                                 <com.google.android.material.textfield.TextInputEditText
                                     android:id="@+id/etGate2fa"
                                     android:layout_width="match_parent"
                                     android:layout_height="wrap_content"
+                                    android:hint="Cloud password"
                                     android:inputType="textPassword"
                                     android:maxLines="1"
                                     android:textColor="?attr/suiteTextPrimary" />
                             </com.google.android.material.textfield.TextInputLayout>
+
+                            <com.google.android.material.button.MaterialButton
+                                android:id="@+id/btnGateVerifyOtp"
+                                style="@style/Widget.TGPowerSuite.Button.Primary"
+                                android:layout_width="match_parent"
+                                android:layout_height="44dp"
+                                android:layout_marginTop="14dp"
+                                android:text="Verify Code" />
 
                             <com.google.android.material.button.MaterialButton
                                 android:id="@+id/btnGateVerify2fa"
@@ -364,60 +450,85 @@
                                 android:layout_height="46dp"
                                 android:layout_marginTop="14dp"
                                 android:text="Unlock &amp; Sign In" />
+
+                            <com.google.android.material.button.MaterialButton
+                                android:id="@+id/btnGateEditApiFromLogin"
+                                style="@style/Widget.Material3.Button.TextButton"
+                                android:layout_width="wrap_content"
+                                android:layout_height="wrap_content"
+                                android:layout_gravity="center_horizontal"
+                                android:layout_marginTop="10dp"
+                                android:text="Change API Credentials"
+                                android:textColor="?attr/suiteTextSecondary" />
                         </LinearLayout>
-
-                        <com.google.android.material.button.MaterialButton
-                            android:id="@+id/btnGateEditApiFromLogin"
-                            style="@style/Widget.Material3.Button.TextButton"
-                            android:layout_width="wrap_content"
-                            android:layout_height="wrap_content"
-                            android:layout_gravity="center_horizontal"
-                            android:layout_marginTop="10dp"
-                            android:text="Change API Credentials"
-                            android:textColor="?attr/suiteTextSecondary" />
-                    </LinearLayout>
-
-                    <!-- Error / Retry Panel -->
-                    <TextView
-                        android:id="@+id/tvGateError"
-                        android:layout_width="match_parent"
-                        android:layout_height="wrap_content"
-                        android:layout_marginTop="12dp"
-                        android:background="?attr/suiteErrorContainer"
-                        android:padding="10dp"
-                        android:textColor="?attr/suiteError"
-                        android:textSize="12sp"
-                        android:visibility="gone"
-                        tools:text="Error message"
-                        tools:visibility="visible" />
-
-                    <LinearLayout
-                        android:id="@+id/gateRetryRow"
-                        android:layout_width="match_parent"
-                        android:layout_height="wrap_content"
-                        android:layout_marginTop="12dp"
-                        android:orientation="horizontal"
-                        android:visibility="gone">
-
-                        <com.google.android.material.button.MaterialButton
-                            android:id="@+id/btnGateEditApiFromError"
-                            style="@style/Widget.TGPowerSuite.Button.Secondary"
-                            android:layout_width="0dp"
-                            android:layout_height="44dp"
-                            android:layout_marginEnd="8dp"
-                            android:layout_weight="1"
-                            android:text="Edit API Keys" />
-
-                        <com.google.android.material.button.MaterialButton
-                            android:id="@+id/btnGateRetry"
-                            style="@style/Widget.TGPowerSuite.Button.Primary"
-                            android:layout_width="0dp"
-                            android:layout_height="44dp"
-                            android:layout_weight="1"
-                            android:text="Retry" />
-                    </LinearLayout>
+                    </com.google.android.material.card.MaterialCardView>
                 </LinearLayout>
-            </com.google.android.material.card.MaterialCardView>
+            </LinearLayout>
+
+            <!-- Error / Retry Panel -->
+            <TextView
+                android:id="@+id/tvGateError"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="12dp"
+                android:background="?attr/suiteErrorContainer"
+                android:padding="10dp"
+                android:textColor="?attr/suiteError"
+                android:textSize="12sp"
+                android:visibility="gone"
+                tools:text="Error message"
+                tools:visibility="visible" />
+
+            <LinearLayout
+                android:id="@+id/gateRetryRow"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="12dp"
+                android:orientation="horizontal"
+                android:visibility="gone">
+
+                <com.google.android.material.button.MaterialButton
+                    android:id="@+id/btnGateEditApiFromError"
+                    style="@style/Widget.TGPowerSuite.Button.Secondary"
+                    android:layout_width="0dp"
+                    android:layout_height="44dp"
+                    android:layout_marginEnd="8dp"
+                    android:layout_weight="1"
+                    android:text="Edit API Keys" />
+
+                <com.google.android.material.button.MaterialButton
+                    android:id="@+id/btnGateRetry"
+                    style="@style/Widget.TGPowerSuite.Button.Primary"
+                    android:layout_width="0dp"
+                    android:layout_height="44dp"
+                    android:layout_weight="1"
+                    android:text="Retry" />
+            </LinearLayout>
         </LinearLayout>
     </ScrollView>
+
+    <!-- Security Footer: FLAG_SECURE -->
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_gravity="bottom"
+        android:gravity="center"
+        android:orientation="horizontal"
+        android:paddingBottom="8dp">
+
+        <ImageView
+            android:layout_width="18dp"
+            android:layout_height="18dp"
+            android:src="@drawable/ic_account_shield"
+            app:tint="?attr/suiteSuccess" />
+
+        <TextView
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginStart="4dp"
+            android:text="FLAG_SECURE active · Screenshots blocked"
+            android:textColor="?attr/suiteTextMuted"
+            android:textSize="11sp" />
+    </LinearLayout>
+
 </FrameLayout>

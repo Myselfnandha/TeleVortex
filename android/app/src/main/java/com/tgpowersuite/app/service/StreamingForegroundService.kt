@@ -155,6 +155,10 @@ class StreamingForegroundService : Service() {
                     cancelTransfer(transferId)
                 }
             }
+
+            "com.tgpowersuite.app.action.PAUSE_ALL" -> {
+                transferItems.keys.toList().forEach { pauseTransfer(it) }
+            }
         }
 
         publishState()
@@ -619,6 +623,27 @@ class StreamingForegroundService : Service() {
         fun stopStreamingSession(context: Context) {
             val intent = Intent(context, StreamingForegroundService::class.java).apply {
                 action = ACTION_STOP_STREAM
+            }
+            runCatching { context.startService(intent) }
+        }
+
+        /** Enqueue a download from a t.me/ link or message ID string. */
+        fun enqueueDownload(context: Context, link: String) {
+            val intent = Intent(context, StreamingForegroundService::class.java).apply {
+                action = ACTION_ENQUEUE_DOWNLOAD
+                putExtra(EXTRA_FILENAME, link)
+                putExtra(EXTRA_CHAT_ID, -1L)
+                putExtra(EXTRA_MESSAGE_ID, -1L)
+                putExtra(EXTRA_MIME_TYPE, "video/mp4")
+                putExtra(EXTRA_SIZE_BYTES, 0L)
+            }
+            runCatching { context.startService(intent) }
+        }
+
+        /** Pause all active and queued transfers. */
+        fun pauseAllTransfers(context: Context) {
+            val intent = Intent(context, StreamingForegroundService::class.java).apply {
+                action = "com.tgpowersuite.app.action.PAUSE_ALL"
             }
             runCatching { context.startService(intent) }
         }

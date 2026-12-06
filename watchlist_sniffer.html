@@ -1,0 +1,632 @@
+<!DOCTYPE html><html lang="en"><head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Watchlist &amp; Sniffer — TG Power Suite</title>
+  <script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
+  <script id="tailwind-config">/** @type {import('tailwindcss').Config} */
+globalThis.tailwind = globalThis.tailwind || {};
+globalThis.tailwind.config = {
+  darkMode: 'class',
+  theme: {
+    extend: {
+      colors: {
+        'accent': '#E11D48',
+        'success': '#15803D',
+        'on-success': '#FFFFFF',
+        'warning': '#B45309',
+        'on-warning': '#FFFFFF',
+        'light-primary': '#0037B0',
+        'light-on-primary': '#FFFFFF',
+        'light-primary-container': '#1D4ED8',
+        'light-on-primary-container': '#CAD3FF',
+        'light-secondary': '#BA0035',
+        'light-on-secondary': '#FFFFFF',
+        'light-secondary-container': '#E21E49',
+        'light-on-secondary-container': '#FFFBFF',
+        'light-tertiary': '#7F2500',
+        'light-on-tertiary': '#FFFFFF',
+        'light-tertiary-container': '#A73400',
+        'light-on-tertiary-container': '#FFC9B7',
+        'light-error': '#BA1A1A',
+        'light-on-error': '#FFFFFF',
+        'light-error-container': '#FFDAD6',
+        'light-on-error-container': '#93000A',
+        'light-background': '#F7F9FB',
+        'light-on-background': '#191C1E',
+        'light-surface': '#F7F9FB',
+        'light-surface-dim': '#D8DADC',
+        'light-surface-bright': '#F7F9FB',
+        'light-surface-container-lowest': '#FFFFFF',
+        'light-surface-container-low': '#F2F4F6',
+        'light-surface-container': '#ECEEF0',
+        'light-surface-container-high': '#E6E8EA',
+        'light-surface-container-highest': '#E0E3E5',
+        'light-on-surface': '#191C1E',
+        'light-surface-variant': '#E0E1F4',
+        'light-on-surface-variant': '#434655',
+        'light-outline': '#747686',
+        'light-outline-variant': '#C4C5D7',
+        'light-inverse-surface': '#2D3133',
+        'light-inverse-on-surface': '#EFF1F3',
+        'light-inverse-primary': '#B7C4FF',
+        'dark-primary': '#B7C4FF',
+        'dark-on-primary': '#002682',
+        'dark-primary-container': '#1D4ED8',
+        'dark-on-primary-container': '#CAD3FF',
+        'dark-secondary': '#FFB3B6',
+        'dark-on-secondary': '#68001A',
+        'dark-secondary-container': '#CC003C',
+        'dark-on-secondary-container': '#FFDCDC',
+        'dark-tertiary': '#FFB59C',
+        'dark-on-tertiary': '#5C1900',
+        'dark-tertiary-container': '#A73400',
+        'dark-on-tertiary-container': '#FFC9B7',
+        'dark-error': '#FFB4AB',
+        'dark-on-error': '#690005',
+        'dark-error-container': '#93000A',
+        'dark-on-error-container': '#FFDAD6',
+        'dark-background': '#101415',
+        'dark-on-background': '#E0E3E5',
+        'dark-surface': '#101415',
+        'dark-surface-dim': '#101415',
+        'dark-surface-bright': '#363A3B',
+        'dark-surface-container-lowest': '#0B0F10',
+        'dark-surface-container-low': '#191C1E',
+        'dark-surface-container': '#1D2022',
+        'dark-surface-container-high': '#272A2C',
+        'dark-surface-container-highest': '#323537',
+        'dark-on-surface': '#E0E3E5',
+        'dark-surface-variant': '#434655',
+        'dark-on-surface-variant': '#C4C5D7',
+        'dark-outline': '#8E90A0',
+        'dark-outline-variant': '#434655',
+        'dark-inverse-surface': '#E0E3E5',
+        'dark-inverse-on-surface': '#2D3133',
+        'dark-inverse-primary': '#2151DA',
+      },
+      borderRadius: {
+        'sm': '8px',
+        'DEFAULT': '12px',
+        'md': '12px',
+        'lg': '24px',
+        'xl': '28px',
+        'full': '9999px',
+      },
+      spacing: {
+        'gutter-xs': '4px',
+        'gutter-sm': '8px',
+        'gutter-md': '12px',
+        'gutter-lg': '20px',
+        'gutter-xl': '28px',
+        'section': '32px',
+        'page-margin': '20px',
+      },
+      fontFamily: {
+        'display': ['"Plus Jakarta Sans"', 'sans-serif'],
+        'headline': ['"Plus Jakarta Sans"', 'sans-serif'],
+        'title': ['"Plus Jakarta Sans"', 'sans-serif'],
+        'body': ['"Instrument Sans"', 'sans-serif'],
+        'label': ['"Instrument Sans"', 'sans-serif'],
+        'mono': ['"Source Code Pro"', 'monospace'],
+      },
+      fontSize: {
+        'display-lg': ['36px', { lineHeight: '42px', letterSpacing: '-0.5px', fontWeight: '700' }],
+        'display-lg-mobile': ['28px', { lineHeight: '34px', letterSpacing: '-0.25px', fontWeight: '700' }],
+        'headline-lg': ['24px', { lineHeight: '30px', letterSpacing: '-0.2px', fontWeight: '700' }],
+        'headline-md': ['20px', { lineHeight: '26px', letterSpacing: '-0.1px', fontWeight: '600' }],
+        'title-md': ['16px', { lineHeight: '22px', letterSpacing: '0px', fontWeight: '600' }],
+        'body-lg': ['16px', { lineHeight: '24px', letterSpacing: '0px', fontWeight: '400' }],
+        'body-md': ['14px', { lineHeight: '20px', letterSpacing: '0px', fontWeight: '400' }],
+        'label-lg': ['14px', { lineHeight: '18px', letterSpacing: '0.1px', fontWeight: '600' }],
+        'label-md': ['12px', { lineHeight: '16px', letterSpacing: '0.2px', fontWeight: '500' }],
+        'label-sm': ['11px', { lineHeight: '14px', letterSpacing: '0.3px', fontWeight: '500' }],
+        'mono-md': ['13px', { lineHeight: '18px', letterSpacing: '0px', fontWeight: '500' }],
+        'mono-sm': ['11px', { lineHeight: '14px', letterSpacing: '0.2px', fontWeight: '500' }],
+      },
+      transitionDuration: {
+        'state-change': '120ms',
+        'surface-enter': '240ms',
+        'surface-exit': '160ms',
+      },
+      transitionDelay: {
+        'state-change': '0ms',
+        'surface-enter': '0ms',
+        'surface-exit': '0ms',
+      },
+      transitionTimingFunction: {
+        'state-change': 'ease-out',
+        'surface-enter': 'cubic-bezier(0.2, 0, 0, 1)',
+        'surface-exit': 'cubic-bezier(0.3, 0, 1, 1)',
+      },
+    },
+  },
+};
+if (typeof module !== 'undefined') module.exports = globalThis.tailwind.config;
+</script>
+  <link href="https://fonts.googleapis.com/css2?family=Instrument+Sans:wght@400;500;600;700&amp;family=Plus+Jakarta+Sans:wght@600;700&amp;family=Source+Code+Pro:wght@500&amp;display=swap" rel="stylesheet">
+  <link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=block" rel="stylesheet">
+  <style>.material-symbols-outlined, .material-symbols-rounded, .material-symbols-sharp, .material-icons { display: inline-block; width: 1em; height: 1em; line-height: 1 !important; box-sizing: content-box; overflow: hidden; white-space: nowrap; direction: ltr; vertical-align: middle; }</style>
+</head>
+<body class="bg-light-surface text-light-on-surface font-body antialiased">
+  <div class="min-h-[884px] w-full max-w-[390px] mx-auto bg-light-surface flex flex-col relative pb-28" data-stitch-vh="min-h-[884px]===min-h-screen">
+
+    <!-- Shared App Shell Header -->
+    <header class="px-page-margin pt-6 pb-4 flex items-center justify-between gap-3">
+      <h1 data-component-id="typography-display" data-component-type="typography" data-component-variant="display" data-design-text-token="display-lg-mobile" class="font-display text-display-lg-mobile text-light-on-surface text-balance">
+        Sniffer
+      </h1>
+      <div class="flex items-center gap-2">
+        <button data-component-id="chip-with-icon" data-component-type="chip" data-component-variant="with-icon" type="button" class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-light-surface-container-lowest border border-light-outline-variant text-light-on-surface hover:bg-light-surface-container-low transition-colors duration-state-change ease-state-change">
+          <span class="material-symbols-outlined text-[16px] text-light-primary" aria-hidden="true">account_circle</span>
+          <span data-design-text-token="label-md" class="font-label text-label-md">@alex_media</span>
+        </button>
+        <button id="header-scan-btn" data-component-id="button-icon" data-component-type="button" data-component-variant="icon" type="button" aria-label="Run sniffer scan" class="inline-flex items-center justify-center w-10 h-10 rounded-full bg-light-surface-container-low text-light-on-surface hover:bg-light-surface-container-high transition-colors duration-state-change ease-state-change">
+          <span class="material-symbols-outlined text-[20px]" aria-hidden="true">radar</span>
+        </button>
+      </div>
+    </header>
+
+    <main class="px-page-margin flex flex-col gap-4">
+      <!-- Sniffer Engine & Background Polling Control Card -->
+      <section aria-label="Sniffer engine controls">
+        <article class="rounded-lg bg-light-surface-container-lowest p-4 shadow-sm flex flex-col gap-3">
+          <div class="flex items-center justify-between gap-2">
+            <div class="min-w-0">
+              <div class="flex items-center gap-1.5">
+                <h2 data-design-text-token="title-md" class="font-title text-title-md text-light-on-surface">Background Sniffer</h2>
+                <span id="sniffer-live-badge" data-design-text-token="label-sm" class="px-2 py-0.5 rounded-full bg-success text-on-success font-label text-label-sm">Live</span>
+              </div>
+              <p id="sniffer-status-pill" data-design-text-token="mono-sm" class="font-mono text-mono-sm text-light-primary tabular-nums truncate">MTProto listener · 4 chats · 2m ago</p>
+            </div>
+            <button id="bg-sniffer-toggle" type="button" role="switch" aria-checked="true" aria-label="Toggle background sniffer" class="w-11 h-6 rounded-full bg-light-primary p-0.5 flex items-center justify-end transition-colors duration-state-change ease-state-change shrink-0">
+              <span class="w-5 h-5 rounded-full bg-light-on-primary shadow-sm"></span>
+            </button>
+          </div>
+
+          <div class="flex items-center justify-between gap-2 pt-2 border-t border-light-outline-variant">
+            <span data-design-text-token="label-md" class="font-label text-label-md text-light-on-surface-variant">Monitor Mode</span>
+            <div class="flex items-center gap-1">
+              <button type="button" data-poll-opt="Live" aria-pressed="true" class="px-2.5 py-1 rounded-full bg-light-primary text-light-on-primary font-mono text-mono-sm">Live</button>
+              <button type="button" data-poll-opt="5m" aria-pressed="false" class="px-2.5 py-1 rounded-full bg-light-surface-container text-light-on-surface hover:bg-light-surface-container-high font-mono text-mono-sm">5m</button>
+              <button type="button" data-poll-opt="15m" aria-pressed="false" class="px-2.5 py-1 rounded-full bg-light-surface-container text-light-on-surface hover:bg-light-surface-container-high font-mono text-mono-sm">15m</button>
+              <button type="button" data-poll-opt="1h" aria-pressed="false" class="px-2.5 py-1 rounded-full bg-light-surface-container text-light-on-surface hover:bg-light-surface-container-high font-mono text-mono-sm">1h</button>
+            </div>
+          </div>
+
+          <div class="flex items-center justify-between gap-2">
+            <span data-design-text-token="label-md" class="font-label text-label-md text-light-on-surface-variant">Auto-Queue Occurrences</span>
+            <button id="auto-queue-toggle" type="button" role="switch" aria-checked="true" aria-label="Toggle auto-queue occurrences" class="w-11 h-6 rounded-full bg-light-primary p-0.5 flex items-center justify-end transition-colors duration-state-change ease-state-change shrink-0">
+              <span class="w-5 h-5 rounded-full bg-light-on-primary shadow-sm"></span>
+            </button>
+          </div>
+
+          <div class="flex items-center justify-between gap-2">
+            <span data-design-text-token="label-md" class="font-label text-label-md text-light-on-surface-variant">Notify on File Occur</span>
+            <button id="notify-occur-toggle" type="button" role="switch" aria-checked="true" aria-label="Toggle notify on file occur" class="w-11 h-6 rounded-full bg-light-primary p-0.5 flex items-center justify-end transition-colors duration-state-change ease-state-change shrink-0">
+              <span class="w-5 h-5 rounded-full bg-light-on-primary shadow-sm"></span>
+            </button>
+          </div>
+
+          <div class="grid grid-cols-2 gap-2.5 pt-1">
+            <button id="add-rule-btn" data-component-id="button-secondary" data-component-type="button" data-component-variant="secondary" type="button" class="inline-flex items-center justify-center gap-1.5 px-3 py-2.5 rounded-full bg-light-surface-container-high text-light-on-surface hover:bg-light-surface-container-highest transition-colors duration-state-change ease-state-change">
+              <span class="material-symbols-outlined text-[18px]" aria-hidden="true">add</span>
+              <span data-design-text-token="label-lg" class="font-label text-label-lg">Add Rule</span>
+            </button>
+            <button id="scan-now-btn" data-component-id="button-primary" data-component-type="button" data-component-variant="primary" type="button" class="inline-flex items-center justify-center gap-1.5 px-3 py-2.5 rounded-full bg-light-primary text-light-on-primary hover:bg-light-primary-container transition-colors duration-state-change ease-state-change">
+              <span class="material-symbols-outlined text-[18px]" aria-hidden="true">radar</span>
+              <span data-design-text-token="label-lg" class="font-label text-label-lg">Scan Now</span>
+            </button>
+          </div>
+        </article>
+      </section>
+
+      <!-- Inline Rule Builder Form (hidden by default) -->
+      <section id="new-rule-panel" aria-label="Create watchlist rule" class="hidden">
+        <form id="new-rule-form" class="rounded-lg bg-light-surface-container-lowest p-4 shadow-sm flex flex-col gap-3">
+          <div class="flex items-center justify-between gap-2">
+            <h2 data-design-text-token="title-md" class="font-title text-title-md text-light-on-surface">New Watchlist Rule</h2>
+            <button id="close-rule-panel" type="button" aria-label="Close rule form" class="w-7 h-7 rounded-full text-light-on-surface-variant hover:bg-light-surface-container flex items-center justify-center">
+              <span class="material-symbols-outlined text-[16px]" aria-hidden="true">close</span>
+            </button>
+          </div>
+          <input id="rule-title-input" type="text" placeholder="Rule name (e.g. Dolby Vision Remux)" class="w-full rounded-md bg-light-surface-container-low border border-light-outline-variant px-3 py-2 font-body text-body-md text-light-on-surface placeholder:text-light-on-surface-variant focus:border-light-primary focus:ring-0">
+          <input id="rule-pattern-input" type="text" placeholder="Keyword / glob (e.g. *2160p*DV*.mkv)" class="w-full rounded-md bg-light-surface-container-low border border-light-outline-variant px-3 py-2 font-mono text-mono-sm text-light-on-surface placeholder:text-light-on-surface-variant focus:border-light-primary focus:ring-0">
+          <div class="grid grid-cols-2 gap-2">
+            <select id="rule-chat-select" aria-label="Target chat" class="rounded-md bg-light-surface-container-low border border-light-outline-variant px-2.5 py-2 font-body text-body-md text-light-on-surface focus:border-light-primary focus:ring-0">
+              <option value="All Chats">All Chats</option>
+              <option value="@criterion">@criterion</option>
+              <option value="@4k_vault">@4k_vault</option>
+              <option value="@audiophile_tg">@audiophile_tg</option>
+            </select>
+            <select id="rule-type-select" aria-label="Media type" class="rounded-md bg-light-surface-container-low border border-light-outline-variant px-2.5 py-2 font-body text-body-md text-light-on-surface focus:border-light-primary focus:ring-0">
+              <option value="Video · &gt; 2 GB">Video · &gt; 2 GB</option>
+              <option value="Audio · Any">Audio · Any</option>
+              <option value="Document · &gt; 500 MB">Document · &gt; 500 MB</option>
+              <option value="Any Media">Any Media</option>
+            </select>
+          </div>
+          <label class="flex items-center justify-between gap-2 px-1">
+            <span data-design-text-token="label-md" class="font-label text-label-md text-light-on-surface">Auto-queue matched files</span>
+            <input id="rule-auto-check" type="checkbox" checked class="rounded border-light-outline text-light-primary focus:ring-light-primary">
+          </label>
+          <button data-component-id="button-primary" data-component-type="button" data-component-variant="primary" type="submit" class="w-full py-2.5 rounded-full bg-light-primary text-light-on-primary hover:bg-light-primary-container transition-colors duration-state-change ease-state-change">
+            <span data-design-text-token="label-lg" class="font-label text-label-lg">Save Rule</span>
+          </button>
+        </form>
+      </section>
+
+      <!-- Filter Chips + Bulk Actions -->
+      <section aria-label="Sniffer filters and bulk actions" class="flex items-center justify-between gap-2">
+        <div class="flex items-center gap-1 overflow-x-auto">
+          <button type="button" data-filter-rules="all" aria-pressed="true" class="shrink-0 px-2.5 py-1 rounded-full bg-light-primary text-light-on-primary transition-colors duration-state-change ease-state-change">
+            <span data-design-text-token="label-sm" class="font-label text-label-sm">All (3)</span>
+          </button>
+          <button type="button" data-filter-rules="new" aria-pressed="false" class="shrink-0 px-2.5 py-1 rounded-full bg-light-surface-container-high text-light-on-surface hover:bg-light-surface-container transition-colors duration-state-change ease-state-change">
+            <span data-design-text-token="label-sm" class="font-label text-label-sm">New (2)</span>
+          </button>
+          <button type="button" data-filter-rules="paused" aria-pressed="false" class="shrink-0 px-2.5 py-1 rounded-full bg-light-surface-container-high text-light-on-surface hover:bg-light-surface-container transition-colors duration-state-change ease-state-change">
+            <span data-design-text-token="label-sm" class="font-label text-label-sm">Paused</span>
+          </button>
+        </div>
+        <button id="queue-all-btn" type="button" class="shrink-0 inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-light-surface-container-lowest border border-light-outline-variant text-light-primary hover:bg-light-surface-container-low transition-colors duration-state-change ease-state-change">
+          <span class="material-symbols-outlined text-[14px]" aria-hidden="true">playlist_add</span>
+          <span data-design-text-token="label-sm" class="font-label text-label-sm">Queue All</span>
+        </button>
+      </section>
+
+      <!-- Watchlist Rules & Matched Sniffer Hits -->
+      <section aria-label="Watchlist rules" class="flex flex-col gap-3">
+        <div id="watchlist-rules-list" class="flex flex-col gap-3">
+          <!-- Rule 1 -->
+          <article data-rule-card data-rule-status="new" class="rounded-lg bg-light-surface-container-lowest p-4 flex flex-col gap-2.5 shadow-sm">
+            <div class="flex items-start justify-between gap-2">
+              <div class="min-w-0 flex flex-col gap-0.5">
+                <div class="flex items-center gap-1.5">
+                  <h3 data-design-text-token="title-md" class="font-title text-title-md text-light-on-surface truncate">4K Remux Watchlist</h3>
+                  <span data-design-text-token="label-sm" class="shrink-0 px-2 py-0.5 rounded-full bg-light-secondary text-light-on-secondary font-label text-label-sm">2 New</span>
+                </div>
+                <p data-design-text-token="mono-sm" class="font-mono text-mono-sm text-light-on-surface-variant truncate">*2160p*.mkv · @criterion · Video &gt; 5 GB</p>
+              </div>
+              <div class="flex items-center gap-1 shrink-0">
+                <button type="button" data-toggle-rule aria-pressed="true" aria-label="Pause rule" class="w-7 h-7 rounded-full bg-light-surface-container-low text-light-primary hover:bg-light-surface-container-high flex items-center justify-center">
+                  <span class="material-symbols-outlined text-[16px]" aria-hidden="true">pause</span>
+                </button>
+                <button type="button" data-delete-rule aria-label="Delete rule" class="w-7 h-7 rounded-full bg-light-surface-container-low text-light-on-surface-variant hover:text-light-error flex items-center justify-center">
+                  <span class="material-symbols-outlined text-[16px]" aria-hidden="true">delete_outline</span>
+                </button>
+              </div>
+            </div>
+
+            <!-- Matched Files -->
+            <div class="flex flex-col gap-1.5 pt-2 border-t border-light-outline-variant">
+              <div data-match-row class="flex items-center justify-between gap-2">
+                <div class="min-w-0">
+                  <p data-design-text-token="body-md" class="font-body text-body-md text-light-on-surface truncate">Solaris_4K_HDR.mkv</p>
+                  <p data-design-text-token="mono-sm" class="font-mono text-mono-sm text-light-on-surface-variant tabular-nums">24.1 GB · 4m ago</p>
+                </div>
+                <div class="flex items-center gap-1 shrink-0">
+                  <button type="button" data-queue-match class="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-light-surface-container text-light-primary hover:bg-light-primary hover:text-light-on-primary transition-colors duration-state-change ease-state-change">
+                    <span class="material-symbols-outlined text-[14px]" aria-hidden="true">download</span>
+                    <span data-design-text-token="label-sm" class="font-label text-label-sm">Queue</span>
+                  </button>
+                  <button type="button" data-dismiss-match aria-label="Dismiss match" class="w-7 h-7 rounded-full text-light-on-surface-variant hover:bg-light-surface-container flex items-center justify-center">
+                    <span class="material-symbols-outlined text-[14px]" aria-hidden="true">close</span>
+                  </button>
+                </div>
+              </div>
+
+              <div data-match-row class="flex items-center justify-between gap-2">
+                <div class="min-w-0">
+                  <p data-design-text-token="body-md" class="font-body text-body-md text-light-on-surface truncate">Stalker_Criterion_2160p.mkv</p>
+                  <p data-design-text-token="mono-sm" class="font-mono text-mono-sm text-light-on-surface-variant tabular-nums">19.4 GB · 18m ago</p>
+                </div>
+                <div class="flex items-center gap-1 shrink-0">
+                  <button type="button" data-queue-match class="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-light-surface-container text-light-primary hover:bg-light-primary hover:text-light-on-primary transition-colors duration-state-change ease-state-change">
+                    <span class="material-symbols-outlined text-[14px]" aria-hidden="true">download</span>
+                    <span data-design-text-token="label-sm" class="font-label text-label-sm">Queue</span>
+                  </button>
+                  <button type="button" data-dismiss-match aria-label="Dismiss match" class="w-7 h-7 rounded-full text-light-on-surface-variant hover:bg-light-surface-container flex items-center justify-center">
+                    <span class="material-symbols-outlined text-[14px]" aria-hidden="true">close</span>
+                  </button>
+                </div>
+              </div>
+            </div>
+          </article>
+
+          <!-- Rule 2 -->
+          <article data-rule-card data-rule-status="new" class="rounded-lg bg-light-surface-container-lowest p-4 flex flex-col gap-2.5 shadow-sm">
+            <div class="flex items-start justify-between gap-2">
+              <div class="min-w-0 flex flex-col gap-0.5">
+                <div class="flex items-center gap-1.5">
+                  <h3 data-design-text-token="title-md" class="font-title text-title-md text-light-on-surface truncate">HDR10+ Sci-Fi Releases</h3>
+                  <span data-design-text-token="label-sm" class="shrink-0 px-2 py-0.5 rounded-full bg-light-secondary text-light-on-secondary font-label text-label-sm">1 New</span>
+                </div>
+                <p data-design-text-token="mono-sm" class="font-mono text-mono-sm text-light-on-surface-variant truncate">*HDR10*.mp4 · @4k_vault · Auto-Queue</p>
+              </div>
+              <div class="flex items-center gap-1 shrink-0">
+                <button type="button" data-toggle-rule aria-pressed="true" aria-label="Pause rule" class="w-7 h-7 rounded-full bg-light-surface-container-low text-light-primary hover:bg-light-surface-container-high flex items-center justify-center">
+                  <span class="material-symbols-outlined text-[16px]" aria-hidden="true">pause</span>
+                </button>
+                <button type="button" data-delete-rule aria-label="Delete rule" class="w-7 h-7 rounded-full bg-light-surface-container-low text-light-on-surface-variant hover:text-light-error flex items-center justify-center">
+                  <span class="material-symbols-outlined text-[16px]" aria-hidden="true">delete_outline</span>
+                </button>
+              </div>
+            </div>
+
+            <div class="flex flex-col gap-1.5 pt-2 border-t border-light-outline-variant">
+              <div data-match-row class="flex items-center justify-between gap-2">
+                <div class="min-w-0">
+                  <p data-design-text-token="body-md" class="font-body text-body-md text-light-on-surface truncate">Dune_Part_Two_HDR10.mp4</p>
+                  <p data-design-text-token="mono-sm" class="font-mono text-mono-sm text-light-on-surface-variant tabular-nums">18.9 GB · Auto-queued</p>
+                </div>
+                <div class="flex items-center gap-1 shrink-0">
+                  <a href="../cinema-library/CinemaLibrary.html" class="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-light-surface-container text-light-primary hover:bg-light-primary hover:text-light-on-primary transition-colors duration-state-change ease-state-change">
+                    <span class="material-symbols-outlined text-[14px]" aria-hidden="true">play_arrow</span>
+                    <span data-design-text-token="label-sm" class="font-label text-label-sm">Stream</span>
+                  </a>
+                  <button type="button" data-dismiss-match aria-label="Dismiss match" class="w-7 h-7 rounded-full text-light-on-surface-variant hover:bg-light-surface-container flex items-center justify-center">
+                    <span class="material-symbols-outlined text-[14px]" aria-hidden="true">close</span>
+                  </button>
+                </div>
+              </div>
+            </div>
+          </article>
+
+          <!-- Rule 3 -->
+          <article data-rule-card data-rule-status="idle" class="rounded-lg bg-light-surface-container-lowest p-4 flex items-center justify-between gap-3 shadow-sm">
+            <div class="min-w-0 flex flex-col gap-0.5">
+              <h3 data-design-text-token="title-md" class="font-title text-title-md text-light-on-surface truncate">Lossless Soundtrack Archive</h3>
+              <p data-design-text-token="mono-sm" class="font-mono text-mono-sm text-light-on-surface-variant truncate">*.flac · @audiophile_tg · Synced</p>
+            </div>
+            <div class="flex items-center gap-1 shrink-0">
+              <button type="button" data-toggle-rule aria-pressed="true" aria-label="Pause rule" class="w-7 h-7 rounded-full bg-light-surface-container-low text-light-primary hover:bg-light-surface-container-high flex items-center justify-center">
+                <span class="material-symbols-outlined text-[16px]" aria-hidden="true">pause</span>
+              </button>
+              <button type="button" data-delete-rule aria-label="Delete rule" class="w-7 h-7 rounded-full bg-light-surface-container-low text-light-on-surface-variant hover:text-light-error flex items-center justify-center">
+                <span class="material-symbols-outlined text-[16px]" aria-hidden="true">delete_outline</span>
+              </button>
+            </div>
+          </article>
+        </div>
+      </section>
+
+      <!-- Live File Occurrence Monitor -->
+      <section aria-label="File occurrence monitor" class="flex flex-col gap-2">
+        <div class="flex items-center justify-between gap-2 px-1">
+          <div class="flex items-center gap-1.5">
+            <h2 data-design-text-token="title-md" class="font-title text-title-md text-light-on-surface">Occurrence Monitor</h2>
+            <span data-design-text-token="mono-sm" class="px-2 py-0.5 rounded-full bg-light-surface-container text-light-primary font-mono text-mono-sm">4 chats</span>
+          </div>
+          <button id="clear-occur-log" type="button" class="text-light-on-surface-variant hover:text-light-primary font-label text-label-sm">Clear Log</button>
+        </div>
+
+        <article class="rounded-lg bg-light-surface-container-lowest p-3 shadow-sm flex flex-col gap-2">
+          <div id="occurrence-feed" class="flex flex-col divide-y divide-light-outline-variant">
+            <div class="py-2 first:pt-0 last:pb-0 flex items-center justify-between gap-2">
+              <div class="min-w-0">
+                <p data-design-text-token="body-md" class="font-body text-body-md text-light-on-surface truncate">Dune_Part_Two_HDR10.mp4</p>
+                <p data-design-text-token="mono-sm" class="font-mono text-mono-sm text-light-on-surface-variant tabular-nums truncate">@4k_vault · 18.9 GB · 18:44</p>
+              </div>
+              <span data-design-text-token="label-sm" class="shrink-0 px-2 py-0.5 rounded-full bg-success text-on-success font-label text-label-sm">Auto-Queued</span>
+            </div>
+            <div class="py-2 first:pt-0 last:pb-0 flex items-center justify-between gap-2">
+              <div class="min-w-0">
+                <p data-design-text-token="body-md" class="font-body text-body-md text-light-on-surface truncate">Solaris_4K_HDR.mkv</p>
+                <p data-design-text-token="mono-sm" class="font-mono text-mono-sm text-light-on-surface-variant tabular-nums truncate">@criterion · 24.1 GB · 18:40</p>
+              </div>
+              <span data-design-text-token="label-sm" class="shrink-0 px-2 py-0.5 rounded-full bg-light-secondary text-light-on-secondary font-label text-label-sm">Matched</span>
+            </div>
+            <div class="py-2 first:pt-0 last:pb-0 flex items-center justify-between gap-2">
+              <div class="min-w-0">
+                <p data-design-text-token="body-md" class="font-body text-body-md text-light-on-surface truncate">Trailer_1080p_Sample.mp4</p>
+                <p data-design-text-token="mono-sm" class="font-mono text-mono-sm text-light-on-surface-variant tabular-nums truncate">@4k_vault · 142 MB · 18:22</p>
+              </div>
+              <span data-design-text-token="label-sm" class="shrink-0 px-2 py-0.5 rounded-full bg-light-surface-container-high text-light-on-surface-variant font-label text-label-sm">Skipped</span>
+            </div>
+          </div>
+        </article>
+      </section>
+    </main>
+
+    <!-- Bottom Navigation: Chat, Transfers, Sniffer, Settings -->
+    <nav aria-label="Primary navigation" class="fixed bottom-3 left-1/2 -translate-x-1/2 z-40 w-[calc(100%-32px)] max-w-[358px] rounded-full bg-light-inverse-surface text-light-inverse-on-surface p-1.5 shadow-lg grid grid-cols-4 gap-1">
+      <a href="../cinema-library/CinemaLibrary.html" class="flex flex-col items-center justify-center gap-0.5 py-1.5 rounded-full text-light-inverse-on-surface opacity-80 hover:opacity-100 transition-opacity duration-state-change ease-state-change">
+        <span class="material-symbols-outlined text-[20px]" aria-hidden="true">forum</span>
+        <span data-design-text-token="label-sm" class="font-label text-label-sm">Chat</span>
+      </a>
+      <a href="../multi-account-transfers/MultiAccountTransfers.html" class="flex flex-col items-center justify-center gap-0.5 py-1.5 rounded-full text-light-inverse-on-surface opacity-80 hover:opacity-100 transition-opacity duration-state-change ease-state-change">
+        <span class="material-symbols-outlined text-[20px]" aria-hidden="true">swap_vert</span>
+        <span data-design-text-token="label-sm" class="font-label text-label-sm">Transfers</span>
+      </a>
+      <a href="../watchlist-sniffer/WatchlistSniffer.html" aria-current="page" class="flex flex-col items-center justify-center gap-0.5 py-1.5 rounded-full bg-light-primary text-light-on-primary transition-colors duration-state-change ease-state-change">
+        <span class="material-symbols-outlined text-[20px]" style="font-variation-settings: &#39;FILL&#39; 1;" aria-hidden="true">radar</span>
+        <span data-design-text-token="label-sm" class="font-label text-label-sm">Sniffer</span>
+      </a>
+      <a href="../vault-theme-studio/VaultThemeStudio.html" class="flex flex-col items-center justify-center gap-0.5 py-1.5 rounded-full text-light-inverse-on-surface opacity-80 hover:opacity-100 transition-opacity duration-state-change ease-state-change">
+        <span class="material-symbols-outlined text-[20px]" aria-hidden="true">settings</span>
+        <span data-design-text-token="label-sm" class="font-label text-label-sm">Settings</span>
+      </a>
+    </nav>
+  </div>
+
+  <script>
+    (function () {
+      var bgToggle = document.getElementById('bg-sniffer-toggle');
+      var autoToggle = document.getElementById('auto-queue-toggle');
+      var notifyToggle = document.getElementById('notify-occur-toggle');
+      var liveBadge = document.getElementById('sniffer-live-badge');
+      var occurrenceFeed = document.getElementById('occurrence-feed');
+      var clearOccurLogBtn = document.getElementById('clear-occur-log');
+      var pollBtns = document.querySelectorAll('[data-poll-opt]');
+      var addRuleBtn = document.getElementById('add-rule-btn');
+      var newRulePanel = document.getElementById('new-rule-panel');
+      var closeRulePanel = document.getElementById('close-rule-panel');
+      var newRuleForm = document.getElementById('new-rule-form');
+      var titleInput = document.getElementById('rule-title-input');
+      var patternInput = document.getElementById('rule-pattern-input');
+      var chatSelect = document.getElementById('rule-chat-select');
+      var typeSelect = document.getElementById('rule-type-select');
+      var autoCheck = document.getElementById('rule-auto-check');
+      var rulesList = document.getElementById('watchlist-rules-list');
+      var scanBtn = document.getElementById('scan-now-btn');
+      var headerScanBtn = document.getElementById('header-scan-btn');
+      var statusPill = document.getElementById('sniffer-status-pill');
+      var filterBtns = document.querySelectorAll('[data-filter-rules]');
+      var queueAllBtn = document.getElementById('queue-all-btn');
+
+      function wireSwitch(el, onChange) {
+        if (!el) return;
+        el.addEventListener('click', function () {
+          var on = el.getAttribute('aria-checked') === 'true';
+          el.setAttribute('aria-checked', on ? 'false' : 'true');
+          el.className = !on
+            ? 'w-11 h-6 rounded-full bg-light-primary p-0.5 flex items-center justify-end transition-colors duration-state-change ease-state-change shrink-0'
+            : 'w-11 h-6 rounded-full bg-light-surface-container-high p-0.5 flex items-center justify-start transition-colors duration-state-change ease-state-change shrink-0';
+          if (onChange) onChange(!on);
+        });
+      }
+
+      wireSwitch(bgToggle, function (on) {
+        if (statusPill) statusPill.textContent = on ? 'MTProto listener · 4 chats · Active' : 'Paused · Manual only';
+        if (liveBadge) {
+          liveBadge.textContent = on ? 'Live' : 'Paused';
+          liveBadge.className = on
+            ? 'px-2 py-0.5 rounded-full bg-success text-on-success font-label text-label-sm'
+            : 'px-2 py-0.5 rounded-full bg-light-surface-container-high text-light-on-surface-variant font-label text-label-sm';
+        }
+      });
+      wireSwitch(autoToggle);
+      wireSwitch(notifyToggle);
+
+      pollBtns.forEach(function (btn) {
+        btn.addEventListener('click', function () {
+          var mode = btn.getAttribute('data-poll-opt');
+          pollBtns.forEach(function (b) {
+            var active = b === btn;
+            b.setAttribute('aria-pressed', active ? 'true' : 'false');
+            b.className = active
+              ? 'px-2.5 py-1 rounded-full bg-light-primary text-light-on-primary font-mono text-mono-sm'
+              : 'px-2.5 py-1 rounded-full bg-light-surface-container text-light-on-surface hover:bg-light-surface-container-high font-mono text-mono-sm';
+          });
+          if (statusPill && (!bgToggle || bgToggle.getAttribute('aria-checked') === 'true')) {
+            statusPill.textContent = mode === 'Live' ? 'MTProto listener · 4 chats · Live' : 'Polling every ' + mode + ' · 4 chats';
+          }
+        });
+      });
+
+      if (clearOccurLogBtn && occurrenceFeed) {
+        clearOccurLogBtn.addEventListener('click', function () {
+          occurrenceFeed.innerHTML = '<p data-design-text-token="body-md" class="py-2 font-body text-body-md text-light-on-surface-variant text-center">Monitoring 4 chats for new file occurrences...</p>';
+        });
+      }
+
+      if (addRuleBtn && newRulePanel) {
+        addRuleBtn.addEventListener('click', function () {
+          newRulePanel.classList.toggle('hidden');
+        });
+      }
+      if (closeRulePanel && newRulePanel) {
+        closeRulePanel.addEventListener('click', function () {
+          newRulePanel.classList.add('hidden');
+        });
+      }
+
+      if (newRuleForm) {
+        newRuleForm.addEventListener('submit', function (e) {
+          e.preventDefault();
+          var title = (titleInput.value || '').trim();
+          var pattern = (patternInput.value || '').trim() || '*2160p*.mkv';
+          if (!title) return;
+          var meta = pattern + ' · ' + chatSelect.value + ' · ' + typeSelect.value + (autoCheck.checked ? ' · Auto' : '');
+          var card = document.createElement('article');
+          card.setAttribute('data-rule-card', '');
+          card.setAttribute('data-rule-status', 'idle');
+          card.className = 'rounded-lg bg-light-surface-container-lowest p-4 flex items-center justify-between gap-3 shadow-sm';
+          card.innerHTML = '<div class="min-w-0 flex flex-col gap-0.5"><h3 data-design-text-token="title-md" class="font-title text-title-md text-light-on-surface truncate"></h3><p data-design-text-token="mono-sm" class="font-mono text-mono-sm text-light-on-surface-variant truncate"></p></div><span data-design-text-token="mono-sm" class="shrink-0 px-2.5 py-1 rounded-full bg-light-surface-container-high text-light-on-surface-variant font-mono text-mono-sm">Active</span>';
+          card.querySelector('h3').textContent = title;
+          card.querySelector('p').textContent = meta;
+          rulesList.prepend(card);
+          titleInput.value = '';
+          patternInput.value = '';
+          newRulePanel.classList.add('hidden');
+        });
+      }
+
+      function triggerScan() {
+        if (!statusPill) return;
+        statusPill.textContent = 'Scanning 4 chats...';
+        setTimeout(function () {
+          statusPill.textContent = 'MTProto listener · 4 chats · Just now';
+          if (occurrenceFeed) {
+            var emptyNote = occurrenceFeed.querySelector('p.text-center');
+            if (emptyNote) emptyNote.remove();
+            var row = document.createElement('div');
+            row.className = 'py-2 first:pt-0 last:pb-0 flex items-center justify-between gap-2';
+            row.innerHTML = '<div class="min-w-0"><p data-design-text-token="body-md" class="font-body text-body-md text-light-on-surface truncate">Blade_Runner_2049_2160p.mkv</p><p data-design-text-token="mono-sm" class="font-mono text-mono-sm text-light-on-surface-variant tabular-nums truncate">@4k_vault · 21.6 GB · Just now</p></div><span data-design-text-token="label-sm" class="shrink-0 px-2 py-0.5 rounded-full bg-success text-on-success font-label text-label-sm">Auto-Queued</span>';
+            occurrenceFeed.prepend(row);
+          }
+        }, 800);
+      }
+      if (scanBtn) scanBtn.addEventListener('click', triggerScan);
+      if (headerScanBtn) headerScanBtn.addEventListener('click', triggerScan);
+
+      filterBtns.forEach(function (btn) {
+        btn.addEventListener('click', function () {
+          var mode = btn.getAttribute('data-filter-rules');
+          filterBtns.forEach(function (b) {
+            var active = b === btn;
+            b.setAttribute('aria-pressed', active ? 'true' : 'false');
+            b.className = active
+              ? 'shrink-0 px-2.5 py-1 rounded-full bg-light-primary text-light-on-primary transition-colors duration-state-change ease-state-change'
+              : 'shrink-0 px-2.5 py-1 rounded-full bg-light-surface-container-high text-light-on-surface hover:bg-light-surface-container transition-colors duration-state-change ease-state-change';
+          });
+          document.querySelectorAll('[data-rule-card]').forEach(function (card) {
+            var status = card.getAttribute('data-rule-status');
+            card.classList.toggle('hidden', mode !== 'all' && status !== mode);
+          });
+        });
+      });
+
+      document.querySelectorAll('[data-queue-match]').forEach(function (btn) {
+        btn.addEventListener('click', function () {
+          btn.className = 'inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-success text-on-success';
+          btn.innerHTML = '<span class="material-symbols-outlined text-[14px]" aria-hidden="true">check</span><span data-design-text-token="label-sm" class="font-label text-label-sm">Queued</span>';
+        });
+      });
+
+      if (queueAllBtn) {
+        queueAllBtn.addEventListener('click', function () {
+          document.querySelectorAll('[data-queue-match]').forEach(function (btn) {
+            btn.click();
+          });
+        });
+      }
+
+      document.querySelectorAll('[data-dismiss-match]').forEach(function (btn) {
+        btn.addEventListener('click', function () {
+          var row = btn.closest('[data-match-row]');
+          if (row) row.remove();
+        });
+      });
+
+      document.querySelectorAll('[data-toggle-rule]').forEach(function (btn) {
+        btn.addEventListener('click', function () {
+          var card = btn.closest('[data-rule-card]');
+          var active = btn.getAttribute('aria-pressed') === 'true';
+          btn.setAttribute('aria-pressed', active ? 'false' : 'true');
+          btn.querySelector('.material-symbols-outlined').textContent = active ? 'play_arrow' : 'pause';
+          if (card) card.setAttribute('data-rule-status', active ? 'paused' : 'idle');
+        });
+      });
+
+      document.querySelectorAll('[data-delete-rule]').forEach(function (btn) {
+        btn.addEventListener('click', function () {
+          var card = btn.closest('[data-rule-card]');
+          if (card) card.remove();
+        });
+      });
+    })();
+  </script>
+
+
+</body></html>

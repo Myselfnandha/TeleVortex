@@ -74,6 +74,8 @@
         <item name="suiteWarning">@color/suite_emerald_warning</item>
         <item name="suiteError">@color/suite_emerald_error</item>
         <item name="suiteErrorContainer">@color/suite_emerald_error_container</item>
+<item name="suiteOnSuccess">@color/suite_on_success</item>
+<item name="suiteOnError">@color/suite_on_error</item>
 
         <!-- Default Component Styles -->
         <item name="materialCardViewStyle">@style/Widget.TGPowerSuite.Card</item>
@@ -153,6 +155,8 @@
         <item name="suiteWarning">@color/suite_crimson_warning</item>
         <item name="suiteError">@color/suite_crimson_error</item>
         <item name="suiteErrorContainer">@color/suite_crimson_error_container</item>
+<item name="suiteOnSuccess">@color/suite_on_success</item>
+<item name="suiteOnError">@color/suite_on_error</item>
     </style>
 
     <!-- =================================================================== -->
@@ -225,6 +229,8 @@
         <item name="suiteWarning">@color/suite_obsidian_warning</item>
         <item name="suiteError">@color/suite_obsidian_error</item>
         <item name="suiteErrorContainer">@color/suite_obsidian_error_container</item>
+<item name="suiteOnSuccess">@color/suite_on_success</item>
+<item name="suiteOnError">@color/suite_on_error</item>
     </style>
 
     <!-- =================================================================== -->
@@ -299,6 +305,8 @@
         <item name="suiteWarning">@color/suite_amoled_warning</item>
         <item name="suiteError">@color/suite_amoled_error</item>
         <item name="suiteErrorContainer">@color/suite_amoled_error_container</item>
+<item name="suiteOnSuccess">@color/suite_on_success</item>
+<item name="suiteOnError">@color/suite_on_error</item>
     </style>
 
     <!-- =================================================================== -->

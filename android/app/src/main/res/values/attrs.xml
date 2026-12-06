@@ -26,4 +26,6 @@
     <attr name="suiteWarning" format="color" />
     <attr name="suiteError" format="color" />
     <attr name="suiteErrorContainer" format="color" />
+<attr name="suiteOnSuccess" format="color" />
+<attr name="suiteOnError" format="color" />
 </resources>

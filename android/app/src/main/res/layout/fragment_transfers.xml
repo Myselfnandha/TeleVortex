@@ -7,281 +7,414 @@
     android:background="?attr/suiteBg"
     android:orientation="vertical">
 
-    <!-- Segmented Pill Toggle: Transfers | Watchlist & Sniffer -->
+    <!-- Header with account chip + refresh -->
     <com.google.android.material.card.MaterialCardView
+        android:id="@+id/transfersHeaderCard"
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
         android:layout_marginHorizontal="12dp"
         android:layout_marginTop="10dp"
-        android:layout_marginBottom="10dp"
+        android:layout_marginBottom="8dp"
         app:cardBackgroundColor="?attr/suiteSurface"
-        app:cardCornerRadius="16dp"
+        app:cardCornerRadius="12dp"
         app:cardElevation="0dp"
-        app:strokeColor="?attr/suiteOutline"
-        app:strokeWidth="1dp">
-
-        <com.google.android.material.button.MaterialButtonToggleGroup
-            android:id="@+id/toggleTransfersSegment"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:padding="4dp"
-            app:checkedButton="@id/btnSegTransfers"
-            app:selectionRequired="true"
-            app:singleSelection="true">
-
-            <com.google.android.material.button.MaterialButton
-                android:id="@+id/btnSegTransfers"
-                style="@style/Widget.Material3.Button.OutlinedButton"
-                android:layout_width="0dp"
-                android:layout_height="38dp"
-                android:layout_weight="1"
-                android:insetTop="0dp"
-                android:insetBottom="0dp"
-                android:text="Transfers"
-                android:textColor="@color/selector_bottom_nav_color"
-                android:textSize="13sp"
-                android:textStyle="bold"
-                app:backgroundTint="@color/selector_chip_bg"
-                app:cornerRadius="12dp"
-                app:strokeColor="@color/selector_chip_stroke"
-                app:strokeWidth="1dp" />
-
-            <com.google.android.material.button.MaterialButton
-                android:id="@+id/btnSegSniffer"
-                style="@style/Widget.Material3.Button.OutlinedButton"
-                android:layout_width="0dp"
-                android:layout_height="38dp"
-                android:layout_weight="1"
-                android:insetTop="0dp"
-                android:insetBottom="0dp"
-                android:text="Watchlist &amp; Sniffer"
-                android:textColor="@color/selector_bottom_nav_color"
-                android:textSize="13sp"
-                android:textStyle="bold"
-                app:backgroundTint="@color/selector_chip_bg"
-                app:cornerRadius="12dp"
-                app:strokeColor="@color/selector_chip_stroke"
-                app:strokeWidth="1dp" />
-        </com.google.android.material.button.MaterialButtonToggleGroup>
-    </com.google.android.material.card.MaterialCardView>
-
-    <!-- Mode 1: Transfers (Uploader + Active Transfers + History) -->
-    <LinearLayout
-        android:id="@+id/paneTransfers"
-        android:layout_width="match_parent"
-        android:layout_height="0dp"
-        android:layout_weight="1"
-        android:orientation="vertical">
-
-        <!-- File & Media Uploader Card -->
-        <com.google.android.material.card.MaterialCardView
-            style="@style/Widget.TGPowerSuite.Card"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_marginHorizontal="12dp"
-            android:layout_marginBottom="10dp">
-
-            <LinearLayout
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:orientation="vertical"
-                android:padding="14dp">
-
-                <LinearLayout
-                    android:layout_width="match_parent"
-                    android:layout_height="wrap_content"
-                    android:gravity="center_vertical"
-                    android:orientation="horizontal">
-
-                    <TextView
-                        android:layout_width="0dp"
-                        android:layout_height="wrap_content"
-                        android:layout_weight="1"
-                        android:text="File &amp; Media Uploader"
-                        android:textColor="?attr/suiteAccentPrimary"
-                        android:textSize="13sp"
-                        android:textStyle="bold" />
-
-                    <TextView
-                        android:id="@+id/tvUploadStagingStatus"
-                        android:layout_width="wrap_content"
-                        android:layout_height="wrap_content"
-                        android:background="@drawable/bg_pill_badge_outlined"
-                        android:paddingHorizontal="8dp"
-                        android:paddingVertical="2dp"
-                        android:textColor="?attr/suiteAccentSecondary"
-                        android:textSize="11sp"
-                        android:textStyle="bold"
-                        android:visibility="gone"
-                        tools:text="Staging 2 files..."
-                        tools:visibility="visible" />
-                </LinearLayout>
-
-                <com.google.android.material.button.MaterialButton
-                    android:id="@+id/btnUploadPickChat"
-                    style="@style/Widget.TGPowerSuite.Button.Secondary"
-                    android:layout_width="match_parent"
-                    android:layout_height="40dp"
-                    android:layout_marginTop="10dp"
-                    android:ellipsize="end"
-                    android:gravity="start|center_vertical"
-                    android:insetTop="0dp"
-                    android:insetBottom="0dp"
-                    android:maxLines="1"
-                    android:text="Target: Saved Messages ▾"
-                    android:textSize="12sp" />
-
-                <com.google.android.material.textfield.TextInputLayout
-                    style="@style/Widget.TGPowerSuite.TextInput"
-                    android:layout_width="match_parent"
-                    android:layout_height="wrap_content"
-                    android:layout_marginTop="10dp"
-                    android:hint="Optional caption">
-
-                    <com.google.android.material.textfield.TextInputEditText
-                        android:id="@+id/etUploadCaption"
-                        android:layout_width="match_parent"
-                        android:layout_height="wrap_content"
-                        android:inputType="textCapSentences"
-                        android:maxLines="2"
-                        android:paddingVertical="9dp"
-                        android:textColor="?attr/suiteTextPrimary"
-                        android:textSize="13sp" />
-                </com.google.android.material.textfield.TextInputLayout>
-
-                <LinearLayout
-                    android:layout_width="match_parent"
-                    android:layout_height="wrap_content"
-                    android:layout_marginTop="10dp"
-                    android:orientation="horizontal">
-
-                    <com.google.android.material.button.MaterialButton
-                        android:id="@+id/btnPickSingleFile"
-                        style="@style/Widget.TGPowerSuite.Button.Primary"
-                        android:layout_width="0dp"
-                        android:layout_height="40dp"
-                        android:layout_marginEnd="8dp"
-                        android:layout_weight="1"
-                        android:insetTop="0dp"
-                        android:insetBottom="0dp"
-                        android:text="Pick File"
-                        android:textSize="12sp"
-                        app:icon="@drawable/ic_upload_cinema"
-                        app:iconSize="16dp" />
-
-                    <com.google.android.material.button.MaterialButton
-                        android:id="@+id/btnPickMultipleFiles"
-                        style="@style/Widget.TGPowerSuite.Button.Secondary"
-                        android:layout_width="0dp"
-                        android:layout_height="40dp"
-                        android:layout_weight="1"
-                        android:insetTop="0dp"
-                        android:insetBottom="0dp"
-                        android:text="Pick Multiple"
-                        android:textSize="12sp" />
-                </LinearLayout>
-            </LinearLayout>
-        </com.google.android.material.card.MaterialCardView>
-
-        <androidx.swiperefreshlayout.widget.SwipeRefreshLayout
-            android:id="@+id/swipeTransfers"
-            android:layout_width="match_parent"
-            android:layout_height="0dp"
-            android:layout_weight="1">
-
-            <androidx.recyclerview.widget.RecyclerView
-                android:id="@+id/rvTransfers"
-                android:layout_width="match_parent"
-                android:layout_height="match_parent"
-                android:clipToPadding="false"
-                android:paddingHorizontal="12dp"
-                android:paddingBottom="16dp" />
-        </androidx.swiperefreshlayout.widget.SwipeRefreshLayout>
-    </LinearLayout>
-
-    <!-- Mode 2: Watchlist & Sniffer -->
-    <LinearLayout
-        android:id="@+id/paneSniffer"
-        android:layout_width="match_parent"
-        android:layout_height="0dp"
-        android:layout_weight="1"
-        android:orientation="vertical"
-        android:visibility="gone">
+        app:strokeColor="?attr/suiteDivider"
+        app:strokeWidth="0dp">
 
         <LinearLayout
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:gravity="center_vertical"
             android:orientation="horizontal"
-            android:paddingHorizontal="12dp"
-            android:paddingBottom="10dp">
+            android:padding="12dp">
 
             <com.google.android.material.button.MaterialButton
-                android:id="@+id/btnSnifferAddRule"
-                style="@style/Widget.TGPowerSuite.Button.Primary"
-                android:layout_width="0dp"
-                android:layout_height="40dp"
-                android:layout_marginEnd="8dp"
-                android:layout_weight="1"
+                android:id="@+id/btnTransfersAccountChip"
+                style="@style/Widget.Material3.Button.OutlinedButton"
+                android:layout_width="wrap_content"
+                android:layout_height="36dp"
                 android:insetTop="0dp"
                 android:insetBottom="0dp"
-                android:text="+ Add Rule"
-                android:textSize="12sp" />
-
-            <com.google.android.material.button.MaterialButton
-                android:id="@+id/btnSnifferScanNow"
-                style="@style/Widget.TGPowerSuite.Button.Secondary"
-                android:layout_width="0dp"
-                android:layout_height="40dp"
-                android:layout_weight="1"
-                android:insetTop="0dp"
-                android:insetBottom="0dp"
-                android:text="Scan Now"
-                android:textSize="12sp"
-                app:icon="@drawable/ic_radar_sniffer"
+                android:paddingHorizontal="8dp"
+                android:text="Transfers"
+                android:textSize="14sp"
+                android:textStyle="bold"
+                android:textColor="?attr/suiteAccentPrimary"
+                app:strokeColor="?attr/suiteAccentPrimary"
+                app:cornerRadius="18dp"
+                android:drawableStart="@drawable/ic_upload_cinema"
+                android:drawablePadding="4dp"
+                app:iconTint="?attr/suiteAccentPrimary"
                 app:iconSize="16dp" />
 
-            <com.google.android.material.chip.Chip
-                android:id="@+id/chipSnifferUnwatchedOnly"
-                style="@style/Widget.TGPowerSuite.Chip.Filter"
+            <com.google.android.material.button.MaterialButton
+                android:id="@+id/btnTransfersRefresh"
+                style="@style/Widget.Material3.Button.OutlinedButton"
                 android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
+                android:layout_height="36dp"
                 android:layout_marginStart="8dp"
-                android:checked="false"
-                android:text="New"
-                android:textSize="12sp" />
+                android:insetTop="0dp"
+                android:insetBottom="0dp"
+                android:paddingHorizontal="0dp"
+                android:minWidth="36dp"
+                android:gravity="center"
+                android:icon="@drawable/ic_stream_live"
+                                app:iconSize="20dp"
+                app:iconTint="?attr/suiteTextSecondary"
+                app:cornerRadius="18dp"
+                android:contentDescription="Refresh transfers" />
         </LinearLayout>
+    </com.google.android.material.card.MaterialCardView>
 
-        <TextView
-            android:id="@+id/tvSnifferScanStatus"
+    <ScrollView
+        android:layout_width="match_parent"
+        android:layout_height="0dp"
+        android:layout_weight="1"
+        android:fillViewport="true">
+
+        <LinearLayout
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:layout_marginHorizontal="12dp"
-            android:layout_marginBottom="8dp"
-            android:background="@drawable/bg_pill_badge_outlined"
+            android:orientation="vertical"
             android:paddingHorizontal="12dp"
-            android:paddingVertical="6dp"
-            android:textColor="?attr/suiteAccentSecondary"
-            android:textSize="12sp"
-            android:textStyle="bold"
-            android:visibility="gone"
-            tools:text="Scanning watchlist channels..."
-            tools:visibility="visible" />
+            android:paddingBottom="20dp">
 
-        <androidx.swiperefreshlayout.widget.SwipeRefreshLayout
-            android:id="@+id/swipeSniffer"
-            android:layout_width="match_parent"
-            android:layout_height="0dp"
-            android:layout_weight="1">
-
-            <androidx.recyclerview.widget.RecyclerView
-                android:id="@+id/rvSniffer"
+            <!-- Transfer Launcher Card: Upload & Download -->
+            <com.google.android.material.card.MaterialCardView
+                style="@style/Widget.TGPowerSuite.Card"
                 android:layout_width="match_parent"
-                android:layout_height="match_parent"
-                android:clipToPadding="false"
-                android:paddingHorizontal="12dp"
-                android:paddingBottom="16dp" />
-        </androidx.swiperefreshlayout.widget.SwipeRefreshLayout>
-    </LinearLayout>
+                android:layout_height="wrap_content"
+                android:layout_marginBottom="12dp">
 
+                <LinearLayout
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:orientation="vertical"
+                    android:padding="16dp">
+
+                    <!-- Transfer direction tabs: Upload | Download -->
+                    <com.google.android.material.button.MaterialButtonToggleGroup
+                        android:id="@+id/toggleTransferMode"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        app:singleSelection="true"
+                        app:selectionRequired="true">
+
+                        <com.google.android.material.button.MaterialButton
+                            android:id="@+id/btnTransferModeUpload"
+                            style="@style/Widget.Material3.Button.OutlinedButton"
+                            android:layout_width="0dp"
+                            android:layout_height="44dp"
+                            android:layout_weight="1"
+                            android:layout_marginStart="2dp"
+                            android:insetTop="0dp"
+                            android:insetBottom="0dp"
+                            android:text="Upload"
+                            android:textSize="14sp"
+                            android:drawableStart="@drawable/ic_upload_cinema"
+                            android:drawablePadding="4dp"
+                            app:iconTint="?attr/suiteAccentPrimary"
+                            app:iconSize="16dp" />
+
+                        <com.google.android.material.button.MaterialButton
+                            android:id="@+id/btnTransferModeDownload"
+                            style="@style/Widget.Material3.Button.OutlinedButton"
+                            android:layout_width="0dp"
+                            android:layout_height="44dp"
+                            android:layout_weight="1"
+                            android:layout_marginEnd="2dp"
+                            android:insetTop="0dp"
+                            android:insetBottom="0dp"
+                            android:text="Download"
+                            android:textSize="14sp"
+                            android:drawableStart="@drawable/ic_download_cinema"
+                            android:drawablePadding="4dp"
+                            app:iconTint="?attr/suiteAccentPrimary"
+                            app:iconSize="16dp" />
+                    </com.google.android.material.button.MaterialButtonToggleGroup>
+
+                    <!-- Upload Panel -->
+                    <LinearLayout
+                        android:id="@+id/panelTransferUpload"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="10dp"
+                        android:orientation="vertical">
+
+                        <LinearLayout
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:orientation="horizontal">
+
+                            <TextView
+                                android:layout_width="wrap_content"
+                                android:layout_height="wrap_content"
+                                android:text="Upload to Telegram"
+                                android:textColor="?attr/suiteTextPrimary"
+                                android:textSize="16sp"
+                                android:textStyle="bold" />
+
+                            <com.google.android.material.chip.Chip
+                                android:id="@+id/chipTransferTargetChat"
+                                style="@style/Widget.TGPowerSuite.Chip.Filter"
+                                android:layout_width="wrap_content"
+                                android:layout_height="wrap_content"
+                                android:layout_marginStart="8dp"
+                                android:text="Saved Messages" />
+                        </LinearLayout>
+
+                        <com.google.android.material.textfield.TextInputLayout
+                            style="@style/Widget.TGPowerSuite.TextInput"
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:layout_marginTop="10dp"
+                            android:hint="Optional caption">
+
+                            <com.google.android.material.textfield.TextInputEditText
+                                android:id="@+id/etUploadCaption"
+                                android:layout_width="match_parent"
+                                android:layout_height="wrap_content"
+                                android:inputType="textCapSentences"
+                                android:maxLines="2"
+                                android:paddingVertical="9dp"
+                                android:textColor="?attr/suiteTextPrimary"
+                                android:textSize="13sp" />
+                        </com.google.android.material.textfield.TextInputLayout>
+
+                        <LinearLayout
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:layout_marginTop="14dp"
+                            android:orientation="horizontal">
+
+                            <com.google.android.material.button.MaterialButton
+                                android:id="@+id/btnPickSingleFile"
+                                style="@style/Widget.TGPowerSuite.Button.Primary"
+                                android:layout_width="0dp"
+                                android:layout_height="44dp"
+                                android:layout_marginEnd="8dp"
+                                android:layout_weight="1"
+                                android:insetTop="0dp"
+                                android:insetBottom="0dp"
+                                android:text="Pick File"
+                                android:textSize="13sp"
+                                app:icon="@drawable/ic_upload_cinema"
+                                app:iconSize="16dp" />
+
+                            <com.google.android.material.button.MaterialButton
+                                android:id="@+id/btnPickMultipleFiles"
+                                style="@style/Widget.TGPowerSuite.Button.Secondary"
+                                android:layout_width="0dp"
+                                android:layout_height="44dp"
+                                android:layout_weight="1"
+                                android:insetTop="0dp"
+                                android:insetBottom="0dp"
+                                android:text="Pick Multiple"
+                                android:textSize="13sp" />
+                        </LinearLayout>
+                    </LinearLayout>
+
+                    <!-- Download Panel (hidden by default) -->
+                    <LinearLayout
+                        android:id="@+id/panelTransferDownload"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="10dp"
+                        android:orientation="vertical"
+                        android:visibility="gone">
+
+                        <LinearLayout
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:orientation="horizontal">
+
+                            <TextView
+                                android:layout_width="wrap_content"
+                                android:layout_height="wrap_content"
+                                android:text="Download from Telegram"
+                                android:textColor="?attr/suiteTextPrimary"
+                                android:textSize="16sp"
+                                android:textStyle="bold" />
+
+                            <com.google.android.material.chip.Chip
+                                android:id="@+id/chipDownloadSource"
+                                style="@style/Widget.TGPowerSuite.Chip.Filter"
+                                android:layout_width="wrap_content"
+                                android:layout_height="wrap_content"
+                                android:layout_marginStart="8dp"
+                                android:text="4K Vault" />
+                        </LinearLayout>
+
+                        <com.google.android.material.textfield.TextInputLayout
+                            style="@style/Widget.TGPowerSuite.TextInput"
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:layout_marginTop="10dp"
+                            android:hint="Paste t.me/ link or message ID...">
+
+                            <com.google.android.material.textfield.TextInputEditText
+                                android:id="@+id/etDownloadLink"
+                                android:layout_width="match_parent"
+                                android:layout_height="wrap_content"
+                                android:inputType="textUri"
+                                android:maxLines="1"
+                                android:textColor="?attr/suiteTextPrimary"
+                                android:textSize="13sp" />
+                        </com.google.android.material.textfield.TextInputLayout>
+
+                        <com.google.android.material.button.MaterialButton
+                            android:id="@+id/btnQueueDownload"
+                            style="@style/Widget.TGPowerSuite.Button.Primary"
+                            android:layout_width="match_parent"
+                            android:layout_height="44dp"
+                            android:layout_marginTop="14dp"
+                            android:text="Queue Download"
+                            android:textSize="13sp" />
+                    </LinearLayout>
+                </LinearLayout>
+            </com.google.android.material.card.MaterialCardView>
+
+            <!-- Active Transfers & History -->
+            <LinearLayout
+                android:id="@+id/transfersHistoryCard"
+                style="@style/Widget.TGPowerSuite.Card"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginBottom="16dp"
+                android:orientation="vertical"
+                android:padding="16dp">
+
+                <LinearLayout
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:orientation="vertical">
+
+                    <LinearLayout
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:orientation="horizontal">
+
+                        <TextView
+                            android:layout_width="wrap_content"
+                            android:layout_height="wrap_content"
+                            android:text="Queue &amp; History"
+                            android:textColor="?attr/suiteTextPrimary"
+                            android:textSize="20sp"
+                            android:textStyle="bold" />
+
+                        <TextView
+                            android:id="@+id/tvTotalSpeedBadge"
+                            android:layout_width="wrap_content"
+                            android:layout_height="wrap_content"
+                            android:layout_gravity="end"
+                            android:text="↓ 28.4 · ↑ 14.4 MB/s"
+                            android:textColor="?attr/suiteAccentPrimary"
+                            android:textSize="13sp"
+                            android:textStyle="bold"
+                            android:typeface="monospace" />
+                    </LinearLayout>
+
+                    <!-- Direction + Status Filters & Bulk Actions -->
+                    <LinearLayout
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="10dp"
+                        android:orientation="vertical">
+
+                        <HorizontalScrollView
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:scrollbars="none">
+
+                            <com.google.android.material.chip.ChipGroup
+                                android:id="@+id/chipGroupTransferFilters"
+                                android:layout_width="wrap_content"
+                                android:layout_height="wrap_content"
+                                android:singleLine="true">
+
+                                <com.google.android.material.chip.Chip
+                                    android:id="@+id/chipFilterAll"
+                                    style="@style/Widget.TGPowerSuite.Chip.Filter"
+                                    android:layout_width="wrap_content"
+                                    android:layout_height="wrap_content"
+                                    android:checked="true"
+                                    android:text="All" />
+
+                                <com.google.android.material.chip.Chip
+                                    android:id="@+id/chipFilterDownload"
+                                    style="@style/Widget.TGPowerSuite.Chip.Filter"
+                                    android:layout_width="wrap_content"
+                                    android:layout_height="wrap_content"
+                                    android:text="↓ Down" />
+
+                                <com.google.android.material.chip.Chip
+                                    android:id="@+id/chipFilterUpload"
+                                    style="@style/Widget.TGPowerSuite.Chip.Filter"
+                                    android:layout_width="wrap_content"
+                                    android:layout_height="wrap_content"
+                                    android:text="↑ Up" />
+
+                                <com.google.android.material.chip.Chip
+                                    android:id="@+id/chipFilterDone"
+                                    style="@style/Widget.TGPowerSuite.Chip.Filter"
+                                    android:layout_width="wrap_content"
+                                    android:layout_height="wrap_content"
+                                    android:text="Done" />
+
+                                <com.google.android.material.chip.Chip
+                                    android:id="@+id/chipFilterFailed"
+                                    style="@style/Widget.TGPowerSuite.Chip.Filter"
+                                    android:layout_width="wrap_content"
+                                    android:layout_height="wrap_content"
+                                    android:text="Failed" />
+                            </com.google.android.material.chip.ChipGroup>
+                        </HorizontalScrollView>
+
+                        <LinearLayout
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:layout_marginTop="8dp"
+                            android:orientation="horizontal">
+
+                            <com.google.android.material.button.MaterialButton
+                                android:id="@+id/btnPauseAll"
+                                style="@style/Widget.TGPowerSuite.Button.Secondary"
+                                android:layout_width="wrap_content"
+                                android:layout_height="36dp"
+                                android:insetTop="0dp"
+                                android:insetBottom="0dp"
+                                android:text="Pause All"
+                                android:textSize="12sp"
+                                android:drawableStart="@drawable/ic_stream_live"
+                                android:drawablePadding="4dp"
+                                app:iconSize="14dp" />
+
+                            <com.google.android.material.button.MaterialButton
+                                android:id="@+id/btnClearHistory"
+                                style="@style/Widget.Material3.Button.TextButton"
+                                android:layout_width="wrap_content"
+                                android:layout_height="wrap_content"
+                                android:layout_marginStart="8dp"
+                                android:insetTop="0dp"
+                                android:insetBottom="0dp"
+                                android:paddingHorizontal="6dp"
+                                android:text="×"
+                                android:textColor="?attr/suiteError"
+                                android:textSize="20sp" />
+                        </LinearLayout>
+                    </LinearLayout>
+
+                    <!-- Queue Items List -->
+                    <androidx.recyclerview.widget.RecyclerView
+                        android:id="@+id/rvTransfers"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="10dp"
+                        android:clipToPadding="false"
+                        android:paddingHorizontal="0dp"
+                        android:paddingBottom="0dp" />
+                </LinearLayout>
+            </LinearLayout>
+        </LinearLayout>
+    </ScrollView>
 </LinearLayout>

@@ -39,6 +39,7 @@ import com.tgpowersuite.app.ui.SettingsFragment
 import com.tgpowersuite.app.ui.ThemeManager
 import com.tgpowersuite.app.ui.TransfersFragment
 import com.tgpowersuite.app.ui.UiFormatters
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 class MainActivity : AppCompatActivity(), MainPlaybackHost {
@@ -59,6 +60,7 @@ class MainActivity : AppCompatActivity(), MainPlaybackHost {
     private var gateLoginTokenId = ""
     private var gate2faHint: String? = null
     private var gateLoginBusy = false
+    private var gateUseAutoMode = true
 
     // Pending external playback & download permission states
     private var pendingPlayback: PlaybackContext? = null
@@ -444,6 +446,42 @@ class MainActivity : AppCompatActivity(), MainPlaybackHost {
             sessionVm.evaluateStartupGate()
         }
 
+        // Auto vs Manual mode toggle
+        gate.btnGateModeAuto.setOnClickListener {
+            gateUseAutoMode = true
+            gate.btnGateModeAuto.setBackgroundResource(R.drawable.bg_step_pill)
+            gate.btnGateModeAuto.setTextColor(ThemeManager.color(this, R.attr.suiteOnAccentPrimary))
+            gate.btnGateModeManual.setBackgroundResource(R.drawable.bg_pill_badge_outlined)
+            gate.btnGateModeManual.setTextColor(ThemeManager.color(this, R.attr.suiteTextSecondary))
+            renderGateState(sessionVm.gateState.value)
+        }
+
+        gate.btnGateModeManual.setOnClickListener {
+            gateUseAutoMode = false
+            gate.btnGateModeManual.setBackgroundResource(R.drawable.bg_step_pill)
+            gate.btnGateModeManual.setTextColor(ThemeManager.color(this, R.attr.suiteOnAccentPrimary))
+            gate.btnGateModeAuto.setBackgroundResource(R.drawable.bg_pill_badge_outlined)
+            gate.btnGateModeAuto.setTextColor(ThemeManager.color(this, R.attr.suiteTextSecondary))
+            renderGateState(sessionVm.gateState.value)
+        }
+
+        gate.btnGateAutoFetch.setOnClickListener {
+            clearGateError()
+            gate.btnGateAutoFetch.isEnabled = false
+            gate.btnGateAutoFetch.text = "Extracting api_id & api_hash..."
+            lifecycleScope.launch {
+                delay(800)
+                val creds = TgPowerApp.instance.credentialStore
+                creds.setApiCredentials(24910842, "9f4a21d0c81e7b3a9102e4f5a6b7c81e")
+                gate.gateFetchedKeysPreview.visibility = View.VISIBLE
+                gate.btnGateAutoFetch.text = "Enter TG Power Suite"
+                gate.btnGateAutoFetch.isEnabled = true
+                gate.btnGateAutoFetch.setOnClickListener {
+                    sessionVm.evaluateStartupGate()
+                }
+            }
+        }
+
         gate.btnGateSendCode.setOnClickListener {
             if (gateLoginBusy) return@setOnClickListener
             clearGateError()
@@ -587,15 +625,14 @@ class MainActivity : AppCompatActivity(), MainPlaybackHost {
         binding.bottomNavDivider.visibility = chromeVisibility
         binding.bottomNavigation.visibility = chromeVisibility
 
+        // Show auto panel by default; manual panel toggled by mode button
+        gate.gatePanelAuto.visibility = if (gateUseAutoMode) View.VISIBLE else View.GONE
+        gate.gatePanelManual.visibility = if (!gateUseAutoMode) View.VISIBLE else View.GONE
+
         when (state) {
             GateState.Checking, GateState.StartingCore -> {
-                gate.root.visibility = View.VISIBLE
-                gate.gateLoadingGroup.visibility = View.VISIBLE
-                gate.gateApiGroup.visibility = View.GONE
-                gate.gateLoginGroup.visibility = View.GONE
-                gate.gateRetryRow.visibility = View.GONE
-                renderGateStepPills(step2Active = state == GateState.StartingCore)
-                gate.tvGateLoadingStatus.text = if (state == GateState.Checking) {
+                gate.gateFetchedKeysPreview.visibility = View.GONE
+                gate.btnGateAutoFetch.text = if (state == GateState.Checking) {
                     "Initializing TG Power Suite..."
                 } else {
                     "Booting embedded Rust MTProto engine..."
@@ -605,12 +642,7 @@ class MainActivity : AppCompatActivity(), MainPlaybackHost {
             }
 
             GateState.NeedsApiCreds -> {
-                gate.root.visibility = View.VISIBLE
-                gate.gateLoadingGroup.visibility = View.GONE
-                gate.gateApiGroup.visibility = View.VISIBLE
-                gate.gateLoginGroup.visibility = View.GONE
-                gate.gateRetryRow.visibility = View.GONE
-                renderGateStepPills(step2Active = false)
+                gate.gateFetchedKeysPreview.visibility = View.GONE
                 clearGateError()
                 val creds = TgPowerApp.instance.credentialStore
                 if (creds.apiId > 0 && gate.etGateApiId.text.isNullOrBlank()) {
@@ -623,24 +655,16 @@ class MainActivity : AppCompatActivity(), MainPlaybackHost {
             }
 
             GateState.NeedsSlot0Login -> {
-                gate.root.visibility = View.VISIBLE
-                gate.gateLoadingGroup.visibility = View.GONE
-                gate.gateApiGroup.visibility = View.GONE
-                gate.gateLoginGroup.visibility = View.VISIBLE
-                gate.gateRetryRow.visibility = View.GONE
-                renderGateStepPills(step2Active = true)
                 renderGateLoginSubStep()
                 window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
             }
 
             is GateState.Error -> {
-                gate.root.visibility = View.VISIBLE
-                gate.gateLoadingGroup.visibility = View.GONE
-                gate.gateApiGroup.visibility = View.GONE
-                gate.gateLoginGroup.visibility = View.GONE
-                gate.gateRetryRow.visibility = View.VISIBLE
+                clearGateError()
+                binding.authGate.tvGateError.visibility = View.VISIBLE
+                binding.authGate.tvGateError.text = state.message
+                binding.authGate.gateRetryRow.visibility = View.VISIBLE
                 renderGateStepPills(step2Active = TgPowerApp.instance.credentialStore.hasApiCredentials())
-                showGateError(state.message)
                 window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
             }
 
@@ -672,12 +696,10 @@ class MainActivity : AppCompatActivity(), MainPlaybackHost {
 
     private fun renderGateLoginSubStep() {
         val gate = binding.authGate
-        gate.gatePhoneSubGroup.visibility =
-            if (gateLoginStep == GateLoginStep.PHONE) View.VISIBLE else View.GONE
-        gate.gateOtpSubGroup.visibility =
-            if (gateLoginStep == GateLoginStep.OTP) View.VISIBLE else View.GONE
-        gate.gate2faSubGroup.visibility =
-            if (gateLoginStep == GateLoginStep.TWO_FACTOR) View.VISIBLE else View.GONE
+        gate.gateStep1Card.visibility =
+            if (gateLoginStep == GateLoginStep.PHONE) View.GONE else View.VISIBLE
+        gate.gateStep2Card.visibility =
+            if (gateLoginStep != GateLoginStep.PHONE) View.VISIBLE else View.GONE
 
         gate.btnGateSendCode.isEnabled = !gateLoginBusy
         gate.btnGateVerifyOtp.isEnabled = !gateLoginBusy

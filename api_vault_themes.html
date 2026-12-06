@@ -1,0 +1,455 @@
+<!DOCTYPE html><html lang="en"><head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Settings — TG Power Suite</title>
+  <script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
+  <script id="tailwind-config">/** @type {import('tailwindcss').Config} */
+globalThis.tailwind = globalThis.tailwind || {};
+globalThis.tailwind.config = {
+  darkMode: 'class',
+  theme: {
+    extend: {
+      colors: {
+        'accent': '#E11D48',
+        'success': '#15803D',
+        'on-success': '#FFFFFF',
+        'warning': '#B45309',
+        'on-warning': '#FFFFFF',
+        'light-primary': '#0037B0',
+        'light-on-primary': '#FFFFFF',
+        'light-primary-container': '#1D4ED8',
+        'light-on-primary-container': '#CAD3FF',
+        'light-secondary': '#BA0035',
+        'light-on-secondary': '#FFFFFF',
+        'light-secondary-container': '#E21E49',
+        'light-on-secondary-container': '#FFFBFF',
+        'light-tertiary': '#7F2500',
+        'light-on-tertiary': '#FFFFFF',
+        'light-tertiary-container': '#A73400',
+        'light-on-tertiary-container': '#FFC9B7',
+        'light-error': '#BA1A1A',
+        'light-on-error': '#FFFFFF',
+        'light-error-container': '#FFDAD6',
+        'light-on-error-container': '#93000A',
+        'light-background': '#F7F9FB',
+        'light-on-background': '#191C1E',
+        'light-surface': '#F7F9FB',
+        'light-surface-dim': '#D8DADC',
+        'light-surface-bright': '#F7F9FB',
+        'light-surface-container-lowest': '#FFFFFF',
+        'light-surface-container-low': '#F2F4F6',
+        'light-surface-container': '#ECEEF0',
+        'light-surface-container-high': '#E6E8EA',
+        'light-surface-container-highest': '#E0E3E5',
+        'light-on-surface': '#191C1E',
+        'light-surface-variant': '#E0E1F4',
+        'light-on-surface-variant': '#434655',
+        'light-outline': '#747686',
+        'light-outline-variant': '#C4C5D7',
+        'light-inverse-surface': '#2D3133',
+        'light-inverse-on-surface': '#EFF1F3',
+        'light-inverse-primary': '#B7C4FF',
+        'dark-primary': '#B7C4FF',
+        'dark-on-primary': '#002682',
+        'dark-primary-container': '#1D4ED8',
+        'dark-on-primary-container': '#CAD3FF',
+        'dark-secondary': '#FFB3B6',
+        'dark-on-secondary': '#68001A',
+        'dark-secondary-container': '#CC003C',
+        'dark-on-secondary-container': '#FFDCDC',
+        'dark-tertiary': '#FFB59C',
+        'dark-on-tertiary': '#5C1900',
+        'dark-tertiary-container': '#A73400',
+        'dark-on-tertiary-container': '#FFC9B7',
+        'dark-error': '#FFB4AB',
+        'dark-on-error': '#690005',
+        'dark-error-container': '#93000A',
+        'dark-on-error-container': '#FFDAD6',
+        'dark-background': '#101415',
+        'dark-on-background': '#E0E3E5',
+        'dark-surface': '#101415',
+        'dark-surface-dim': '#101415',
+        'dark-surface-bright': '#363A3B',
+        'dark-surface-container-lowest': '#0B0F10',
+        'dark-surface-container-low': '#191C1E',
+        'dark-surface-container': '#1D2022',
+        'dark-surface-container-high': '#272A2C',
+        'dark-surface-container-highest': '#323537',
+        'dark-on-surface': '#E0E3E5',
+        'dark-surface-variant': '#434655',
+        'dark-on-surface-variant': '#C4C5D7',
+        'dark-outline': '#8E90A0',
+        'dark-outline-variant': '#434655',
+        'dark-inverse-surface': '#E0E3E5',
+        'dark-inverse-on-surface': '#2D3133',
+        'dark-inverse-primary': '#2151DA',
+      },
+      borderRadius: {
+        'sm': '8px',
+        'DEFAULT': '12px',
+        'md': '12px',
+        'lg': '24px',
+        'xl': '28px',
+        'full': '9999px',
+      },
+      spacing: {
+        'gutter-xs': '4px',
+        'gutter-sm': '8px',
+        'gutter-md': '12px',
+        'gutter-lg': '20px',
+        'gutter-xl': '28px',
+        'section': '32px',
+        'page-margin': '20px',
+      },
+      fontFamily: {
+        'display': ['"Plus Jakarta Sans"', 'sans-serif'],
+        'headline': ['"Plus Jakarta Sans"', 'sans-serif'],
+        'title': ['"Plus Jakarta Sans"', 'sans-serif'],
+        'body': ['"Instrument Sans"', 'sans-serif'],
+        'label': ['"Instrument Sans"', 'sans-serif'],
+        'mono': ['"Source Code Pro"', 'monospace'],
+      },
+      fontSize: {
+        'display-lg': ['36px', { lineHeight: '42px', letterSpacing: '-0.5px', fontWeight: '700' }],
+        'display-lg-mobile': ['28px', { lineHeight: '34px', letterSpacing: '-0.25px', fontWeight: '700' }],
+        'headline-lg': ['24px', { lineHeight: '30px', letterSpacing: '-0.2px', fontWeight: '700' }],
+        'headline-md': ['20px', { lineHeight: '26px', letterSpacing: '-0.1px', fontWeight: '600' }],
+        'title-md': ['16px', { lineHeight: '22px', letterSpacing: '0px', fontWeight: '600' }],
+        'body-lg': ['16px', { lineHeight: '24px', letterSpacing: '0px', fontWeight: '400' }],
+        'body-md': ['14px', { lineHeight: '20px', letterSpacing: '0px', fontWeight: '400' }],
+        'label-lg': ['14px', { lineHeight: '18px', letterSpacing: '0.1px', fontWeight: '600' }],
+        'label-md': ['12px', { lineHeight: '16px', letterSpacing: '0.2px', fontWeight: '500' }],
+        'label-sm': ['11px', { lineHeight: '14px', letterSpacing: '0.3px', fontWeight: '500' }],
+        'mono-md': ['13px', { lineHeight: '18px', letterSpacing: '0px', fontWeight: '500' }],
+        'mono-sm': ['11px', { lineHeight: '14px', letterSpacing: '0.2px', fontWeight: '500' }],
+      },
+      transitionDuration: {
+        'state-change': '120ms',
+        'surface-enter': '240ms',
+        'surface-exit': '160ms',
+      },
+      transitionDelay: {
+        'state-change': '0ms',
+        'surface-enter': '0ms',
+        'surface-exit': '0ms',
+      },
+      transitionTimingFunction: {
+        'state-change': 'ease-out',
+        'surface-enter': 'cubic-bezier(0.2, 0, 0, 1)',
+        'surface-exit': 'cubic-bezier(0.3, 0, 1, 1)',
+      },
+    },
+  },
+};
+if (typeof module !== 'undefined') module.exports = globalThis.tailwind.config;
+</script>
+  <link href="https://fonts.googleapis.com/css2?family=Instrument+Sans:wght@400;500;600;700&amp;family=Plus+Jakarta+Sans:wght@600;700&amp;family=Source+Code+Pro:wght@500&amp;display=swap" rel="stylesheet">
+  <link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=block" rel="stylesheet">
+  <style>.material-symbols-outlined, .material-symbols-rounded, .material-symbols-sharp, .material-icons { display: inline-block; width: 1em; height: 1em; line-height: 1 !important; box-sizing: content-box; overflow: hidden; white-space: nowrap; direction: ltr; vertical-align: middle; }</style>
+</head>
+<body class="bg-light-surface text-light-on-surface font-body antialiased">
+  <div class="min-h-[884px] w-full max-w-[390px] mx-auto bg-light-surface flex flex-col relative pb-28" data-stitch-vh="min-h-[884px]===min-h-screen">
+    
+    <!-- Shared App Shell Header -->
+    <header class="px-page-margin pt-6 pb-4 flex items-center justify-between gap-3">
+      <h1 data-component-id="typography-display" data-component-type="typography" data-component-variant="display" data-design-text-token="display-lg-mobile" class="font-display text-display-lg-mobile text-light-on-surface text-balance">
+        Settings
+      </h1>
+      <button data-component-id="chip-with-icon" data-component-type="chip" data-component-variant="with-icon" type="button" class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-light-surface-container-lowest border border-light-outline-variant text-light-on-surface hover:bg-light-surface-container-low transition-colors duration-state-change ease-state-change">
+        <span class="material-symbols-outlined text-[16px] text-light-primary" aria-hidden="true">account_circle</span>
+        <span data-design-text-token="label-md" class="font-label text-label-md">@alex_media</span>
+      </button>
+    </header>
+
+    <main class="px-page-margin flex flex-col gap-4">
+      <!-- Group 1: Appearance -->
+      <section aria-label="Appearance settings" class="flex flex-col gap-1.5">
+        <h2 data-design-text-token="label-md" class="px-1 font-label text-label-md text-light-primary">Appearance</h2>
+        <div class="rounded-lg bg-light-surface-container-lowest shadow-sm divide-y divide-light-outline-variant overflow-hidden">
+          <div>
+            <button type="button" data-settings-toggle="panel-theme" aria-expanded="true" class="w-full px-3.5 py-3 flex items-center justify-between gap-3 text-left hover:bg-light-surface-container-low transition-colors duration-state-change ease-state-change">
+              <div class="min-w-0 flex items-center gap-3">
+                <div class="w-9 h-9 rounded-full bg-light-surface-container-high text-light-primary flex items-center justify-center shrink-0">
+                  <span class="material-symbols-outlined text-[18px]" aria-hidden="true">palette</span>
+                </div>
+                <div class="min-w-0">
+                  <p data-design-text-token="title-md" class="font-title text-title-md text-light-on-surface truncate">Suite Theme</p>
+                  <p id="theme-value-label" data-design-text-token="body-md" class="font-body text-body-md text-light-on-surface-variant truncate">Clean Daylight</p>
+                </div>
+              </div>
+              <span class="material-symbols-outlined text-[18px] text-light-on-surface-variant shrink-0" aria-hidden="true">expand_less</span>
+            </button>
+            <div id="panel-theme" class="px-3.5 pb-3 pt-1 flex items-center gap-1.5 overflow-x-auto">
+              <button type="button" data-theme-opt="Cyber Emerald" class="shrink-0 px-3 py-1 rounded-full bg-light-surface-container text-light-on-surface font-label text-label-sm">Cyber Emerald</button>
+              <button type="button" data-theme-opt="Crimson Neon" class="shrink-0 px-3 py-1 rounded-full bg-light-surface-container text-light-on-surface font-label text-label-sm">Crimson Neon</button>
+              <button type="button" data-theme-opt="Midnight Obsidian" class="shrink-0 px-3 py-1 rounded-full bg-light-surface-container text-light-on-surface font-label text-label-sm">Midnight Obsidian</button>
+              <button type="button" data-theme-opt="Pure AMOLED" class="shrink-0 px-3 py-1 rounded-full bg-light-surface-container text-light-on-surface font-label text-label-sm">Pure AMOLED</button>
+              <button type="button" data-theme-opt="Clean Daylight" aria-pressed="true" class="shrink-0 px-3 py-1 rounded-full bg-light-primary text-light-on-primary font-label text-label-sm">Clean Daylight</button>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Group 2: Sessions & Turbo Pool -->
+      <section aria-label="Sessions and pool settings" class="flex flex-col gap-1.5">
+        <h2 data-design-text-token="label-md" class="px-1 font-label text-label-md text-light-primary">Sessions &amp; Pool</h2>
+        <div class="rounded-lg bg-light-surface-container-lowest shadow-sm divide-y divide-light-outline-variant overflow-hidden">
+          <div>
+            <button type="button" data-settings-toggle="panel-pool" aria-expanded="false" class="w-full px-3.5 py-3 flex items-center justify-between gap-3 text-left hover:bg-light-surface-container-low transition-colors duration-state-change ease-state-change">
+              <div class="min-w-0 flex items-center gap-3">
+                <div class="w-9 h-9 rounded-full bg-light-surface-container-high text-light-primary flex items-center justify-center shrink-0">
+                  <span class="material-symbols-outlined text-[18px]" aria-hidden="true">bolt</span>
+                </div>
+                <div class="min-w-0">
+                  <p data-design-text-token="title-md" class="font-title text-title-md text-light-on-surface truncate">Multi-Account Turbo Pool</p>
+                  <p data-design-text-token="mono-sm" class="font-mono text-mono-sm text-light-on-surface-variant truncate">Slots 0–3 · 3 active</p>
+                </div>
+              </div>
+              <span class="material-symbols-outlined text-[18px] text-light-on-surface-variant shrink-0" aria-hidden="true">expand_more</span>
+            </button>
+            <div id="panel-pool" class="hidden px-3.5 pb-3 pt-1 flex-col gap-2.5">
+              <div class="grid grid-cols-2 gap-2">
+                <div class="rounded-md bg-light-surface-container-low px-2.5 py-1.5 flex items-center justify-between">
+                  <span data-design-text-token="mono-sm" class="font-mono text-mono-sm text-light-on-surface">0 · @alex_media</span>
+                  <span class="w-2 h-2 rounded-full bg-success" aria-hidden="true"></span>
+                </div>
+                <div class="rounded-md bg-light-surface-container-low px-2.5 py-1.5 flex items-center justify-between">
+                  <span data-design-text-token="mono-sm" class="font-mono text-mono-sm text-light-on-surface">1 · @work_ops</span>
+                  <span class="w-2 h-2 rounded-full bg-success" aria-hidden="true"></span>
+                </div>
+                <div class="rounded-md bg-light-surface-container-low px-2.5 py-1.5 flex items-center justify-between">
+                  <span data-design-text-token="mono-sm" class="font-mono text-mono-sm text-light-on-surface">2 · @archive</span>
+                  <span class="w-2 h-2 rounded-full bg-success" aria-hidden="true"></span>
+                </div>
+                <div class="rounded-md bg-light-surface-container-low px-2.5 py-1.5 flex items-center justify-between">
+                  <span data-design-text-token="mono-sm" class="font-mono text-mono-sm text-light-on-surface-variant">3 · Empty</span>
+                </div>
+              </div>
+              <button type="button" class="self-end px-3 py-1.5 rounded-full bg-light-surface-container-high text-light-on-surface hover:bg-light-surface-container font-label text-label-md">Refresh Pool</button>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Group 3: Playback & Storage -->
+      <section aria-label="Playback and storage settings" class="flex flex-col gap-1.5">
+        <h2 data-design-text-token="label-md" class="px-1 font-label text-label-md text-light-primary">Playback &amp; Storage</h2>
+        <div class="rounded-lg bg-light-surface-container-lowest shadow-sm divide-y divide-light-outline-variant overflow-hidden">
+          <!-- Row: Preferred External Player -->
+          <div>
+            <button type="button" data-settings-toggle="panel-player" aria-expanded="false" class="w-full px-3.5 py-3 flex items-center justify-between gap-3 text-left hover:bg-light-surface-container-low transition-colors duration-state-change ease-state-change">
+              <div class="min-w-0 flex items-center gap-3">
+                <div class="w-9 h-9 rounded-full bg-light-surface-container-high text-light-primary flex items-center justify-center shrink-0">
+                  <span class="material-symbols-outlined text-[18px]" aria-hidden="true">play_circle</span>
+                </div>
+                <div class="min-w-0">
+                  <p data-design-text-token="title-md" class="font-title text-title-md text-light-on-surface truncate">Preferred External Player</p>
+                  <p id="player-value-label" data-design-text-token="body-md" class="font-body text-body-md text-light-on-surface-variant truncate">Auto (Best installed: VLC / MX)</p>
+                </div>
+              </div>
+              <span class="material-symbols-outlined text-[18px] text-light-on-surface-variant shrink-0" aria-hidden="true">expand_more</span>
+            </button>
+            <div id="panel-player" class="hidden px-3.5 pb-3 pt-1 flex-col gap-1.5">
+              <label class="flex items-center gap-2.5 py-1 cursor-pointer">
+                <input type="radio" name="player" value="Auto (Best installed: VLC / MX)" checked class="text-light-primary focus:ring-light-primary">
+                <span data-design-text-token="body-md" class="font-body text-body-md text-light-on-surface">Auto (Best installed: VLC / MX)</span>
+              </label>
+              <label class="flex items-center gap-2.5 py-1 cursor-pointer">
+                <input type="radio" name="player" value="VLC for Android" class="text-light-primary focus:ring-light-primary">
+                <span data-design-text-token="body-md" class="font-body text-body-md text-light-on-surface">VLC for Android</span>
+              </label>
+              <label class="flex items-center gap-2.5 py-1 cursor-pointer">
+                <input type="radio" name="player" value="MX Player (Pro / Free)" class="text-light-primary focus:ring-light-primary">
+                <span data-design-text-token="body-md" class="font-body text-body-md text-light-on-surface">MX Player (Pro / Free)</span>
+              </label>
+              <label class="flex items-center gap-2.5 py-1 cursor-pointer">
+                <input type="radio" name="player" value="System Chooser" class="text-light-primary focus:ring-light-primary">
+                <span data-design-text-token="body-md" class="font-body text-body-md text-light-on-surface">System Chooser (Ask every time)</span>
+              </label>
+            </div>
+          </div>
+
+          <!-- Row: Stream & Thumbnail Cache -->
+          <div>
+            <button type="button" data-settings-toggle="panel-cache" aria-expanded="false" class="w-full px-3.5 py-3 flex items-center justify-between gap-3 text-left hover:bg-light-surface-container-low transition-colors duration-state-change ease-state-change">
+              <div class="min-w-0 flex items-center gap-3">
+                <div class="w-9 h-9 rounded-full bg-light-surface-container-high text-light-primary flex items-center justify-center shrink-0">
+                  <span class="material-symbols-outlined text-[18px]" aria-hidden="true">storage</span>
+                </div>
+                <div class="min-w-0">
+                  <p data-design-text-token="title-md" class="font-title text-title-md text-light-on-surface truncate">Stream &amp; Thumbnail Cache</p>
+                  <p id="cache-value-label" data-design-text-token="mono-sm" class="font-mono text-mono-sm text-light-on-surface-variant truncate tabular-nums">RAM 142 MB · Disk 418 MB</p>
+                </div>
+              </div>
+              <span class="material-symbols-outlined text-[18px] text-light-on-surface-variant shrink-0" aria-hidden="true">expand_more</span>
+            </button>
+            <div id="panel-cache" class="hidden px-3.5 pb-3 pt-1 flex-col gap-2.5">
+              <div class="flex items-center justify-between">
+                <span data-design-text-token="label-sm" class="font-label text-label-sm text-light-on-surface-variant">Disk Cache Cap</span>
+                <span id="cache-cap-label" data-design-text-token="mono-sm" class="font-mono text-mono-sm text-light-primary tabular-nums">512 MB</span>
+              </div>
+              <input id="cache-cap-range" type="range" min="128" max="2048" value="512" aria-label="Disk Cache Cap" class="w-full accent-light-primary">
+              <button id="clear-cache-btn" type="button" class="w-full py-2 rounded-full bg-light-surface-container-high text-light-on-surface hover:bg-light-surface-container-highest font-label text-label-md">Clear Stream &amp; Thumbnail Cache</button>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Group 4: Background Services -->
+      <section aria-label="Background services settings" class="flex flex-col gap-1.5">
+        <h2 data-design-text-token="label-md" class="px-1 font-label text-label-md text-light-primary">Background Services</h2>
+        <div class="rounded-lg bg-light-surface-container-lowest shadow-sm divide-y divide-light-outline-variant overflow-hidden">
+          <div>
+            <button type="button" data-settings-toggle="panel-polling" aria-expanded="false" class="w-full px-3.5 py-3 flex items-center justify-between gap-3 text-left hover:bg-light-surface-container-low transition-colors duration-state-change ease-state-change">
+              <div class="min-w-0 flex items-center gap-3">
+                <div class="w-9 h-9 rounded-full bg-light-surface-container-high text-light-primary flex items-center justify-center shrink-0">
+                  <span class="material-symbols-outlined text-[18px]" aria-hidden="true">radar</span>
+                </div>
+                <div class="min-w-0">
+                  <p data-design-text-token="title-md" class="font-title text-title-md text-light-on-surface truncate">Sniffer Background Monitor</p>
+                  <p id="polling-value-label" data-design-text-token="mono-sm" class="font-mono text-mono-sm text-light-on-surface-variant truncate">ON · Live MTProto</p>
+                </div>
+              </div>
+              <span class="material-symbols-outlined text-[18px] text-light-on-surface-variant shrink-0" aria-hidden="true">expand_more</span>
+            </button>
+            <div id="panel-polling" class="hidden px-3.5 pb-3 pt-1">
+              <div class="grid grid-cols-3 p-1 rounded-full bg-light-surface-container-high gap-1">
+                <button type="button" data-poll-set="Live MTProto" class="py-1.5 rounded-full bg-light-surface-container-lowest text-light-on-surface shadow-sm font-label text-label-md">Live</button>
+                <button type="button" data-poll-set="Every 5 min" class="py-1.5 rounded-full text-light-on-surface-variant font-label text-label-md">5 min</button>
+                <button type="button" data-poll-set="Every 15 min" class="py-1.5 rounded-full text-light-on-surface-variant font-label text-label-md">15 min</button>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Group 5: Security & API Vault (Hidden by default at the end) -->
+      <section aria-label="Security and API credentials" class="flex flex-col gap-1.5">
+        <h2 data-design-text-token="label-md" class="px-1 font-label text-label-md text-light-on-surface-variant">Security &amp; Advanced</h2>
+        <div class="rounded-lg bg-light-surface-container-lowest shadow-sm overflow-hidden">
+          <button id="toggle-api-vault-btn" type="button" data-settings-toggle="api-vault-details" aria-expanded="false" aria-controls="api-vault-details" class="w-full px-3.5 py-3 flex items-center justify-between gap-3 text-left hover:bg-light-surface-container-low transition-colors duration-state-change ease-state-change">
+            <div class="min-w-0 flex items-center gap-3">
+              <div class="w-9 h-9 rounded-full bg-light-surface-container-high text-light-on-surface-variant flex items-center justify-center shrink-0">
+                <span class="material-symbols-outlined text-[18px]" aria-hidden="true">key</span>
+              </div>
+              <div class="min-w-0">
+                <p data-design-text-token="title-md" class="font-title text-title-md text-light-on-surface truncate">Telegram API Credentials</p>
+                <p data-design-text-token="mono-sm" class="font-mono text-mono-sm text-light-on-surface-variant truncate">Encrypted in Keystore</p>
+              </div>
+            </div>
+            <div class="flex items-center gap-1.5 shrink-0">
+              <span data-design-text-token="mono-sm" class="px-2 py-0.5 rounded-full bg-success text-on-success font-mono text-mono-sm">Keystore</span>
+              <span class="material-symbols-outlined text-[18px] text-light-on-surface-variant" aria-hidden="true">expand_more</span>
+            </div>
+          </button>
+          <div id="api-vault-details" class="hidden px-3.5 pb-3.5 pt-2 border-t border-light-outline-variant flex-col gap-3">
+            <p data-design-text-token="mono-md" class="font-mono text-mono-md text-light-on-surface-variant tabular-nums">api_id: 24910842 configured in Keystore</p>
+            <div class="grid grid-cols-2 gap-3">
+              <button data-component-id="button-secondary" data-component-type="button" data-component-variant="secondary" type="button" class="px-4 py-2 rounded-full bg-light-surface-container-high text-light-on-surface hover:bg-light-surface-container-highest">
+                <span data-design-text-token="label-lg" class="font-label text-label-lg">Edit Keys</span>
+              </button>
+              <button data-component-id="button-destructive" data-component-type="button" data-component-variant="destructive" type="button" class="px-4 py-2 rounded-full border border-light-error text-light-error bg-light-surface-container-lowest hover:bg-light-error-container">
+                <span data-design-text-token="label-lg" class="font-label text-label-lg">Clear Keys</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <!-- Bottom Navigation: Chat, Transfers, Sniffer, Settings -->
+    <nav aria-label="Primary navigation" class="fixed bottom-3 left-1/2 -translate-x-1/2 z-40 w-[calc(100%-32px)] max-w-[358px] rounded-full bg-light-inverse-surface text-light-inverse-on-surface p-1.5 shadow-lg grid grid-cols-4 gap-1">
+      <a href="../cinema-library/CinemaLibrary.html" class="flex flex-col items-center justify-center gap-0.5 py-1.5 rounded-full text-light-inverse-on-surface opacity-80 hover:opacity-100 transition-opacity duration-state-change ease-state-change">
+        <span class="material-symbols-outlined text-[20px]" aria-hidden="true">forum</span>
+        <span data-design-text-token="label-sm" class="font-label text-label-sm">Chat</span>
+      </a>
+      <a href="../multi-account-transfers/MultiAccountTransfers.html" class="flex flex-col items-center justify-center gap-0.5 py-1.5 rounded-full text-light-inverse-on-surface opacity-80 hover:opacity-100 transition-opacity duration-state-change ease-state-change">
+        <span class="material-symbols-outlined text-[20px]" aria-hidden="true">swap_vert</span>
+        <span data-design-text-token="label-sm" class="font-label text-label-sm">Transfers</span>
+      </a>
+      <a href="../watchlist-sniffer/WatchlistSniffer.html" class="flex flex-col items-center justify-center gap-0.5 py-1.5 rounded-full text-light-inverse-on-surface opacity-80 hover:opacity-100 transition-opacity duration-state-change ease-state-change">
+        <span class="material-symbols-outlined text-[20px]" aria-hidden="true">radar</span>
+        <span data-design-text-token="label-sm" class="font-label text-label-sm">Sniffer</span>
+      </a>
+      <a href="../vault-theme-studio/VaultThemeStudio.html" aria-current="page" class="flex flex-col items-center justify-center gap-0.5 py-1.5 rounded-full bg-light-primary text-light-on-primary transition-colors duration-state-change ease-state-change">
+        <span class="material-symbols-outlined text-[20px]" style="font-variation-settings: &#39;FILL&#39; 1;" aria-hidden="true">settings</span>
+        <span data-design-text-token="label-sm" class="font-label text-label-sm">Settings</span>
+      </a>
+    </nav>
+  </div>
+  <script>
+    (function () {
+      document.querySelectorAll('[data-settings-toggle]').forEach(function (btn) {
+        btn.addEventListener('click', function () {
+          var targetId = btn.getAttribute('data-settings-toggle');
+          var panel = document.getElementById(targetId);
+          if (!panel) return;
+          var expanded = btn.getAttribute('aria-expanded') === 'true';
+          btn.setAttribute('aria-expanded', expanded ? 'false' : 'true');
+          panel.classList.toggle('hidden', expanded);
+          if (targetId !== 'panel-theme') {
+            panel.classList.toggle('flex', !expanded);
+          }
+          var icons = btn.querySelectorAll('.material-symbols-outlined');
+          var chevron = icons[icons.length - 1];
+          if (chevron) chevron.textContent = expanded ? 'expand_more' : 'expand_less';
+        });
+      });
+
+      var themeLabel = document.getElementById('theme-value-label');
+      var themeOpts = document.querySelectorAll('[data-theme-opt]');
+      themeOpts.forEach(function (btn) {
+        btn.addEventListener('click', function () {
+          var name = btn.getAttribute('data-theme-opt');
+          themeOpts.forEach(function (b) {
+            var active = b === btn;
+            b.setAttribute('aria-pressed', active ? 'true' : 'false');
+            b.className = active
+              ? 'shrink-0 px-3 py-1 rounded-full bg-light-primary text-light-on-primary font-label text-label-sm'
+              : 'shrink-0 px-3 py-1 rounded-full bg-light-surface-container text-light-on-surface font-label text-label-sm';
+          });
+          if (themeLabel) themeLabel.textContent = name;
+        });
+      });
+
+      var playerLabel = document.getElementById('player-value-label');
+      document.querySelectorAll('input[name="player"]').forEach(function (radio) {
+        radio.addEventListener('change', function () {
+          if (playerLabel) playerLabel.textContent = radio.value;
+        });
+      });
+
+      var cacheRange = document.getElementById('cache-cap-range');
+      var cacheCapLabel = document.getElementById('cache-cap-label');
+      var cacheValLabel = document.getElementById('cache-value-label');
+      var clearCacheBtn = document.getElementById('clear-cache-btn');
+      if (cacheRange && cacheCapLabel) {
+        cacheRange.addEventListener('input', function () {
+          cacheCapLabel.textContent = cacheRange.value + ' MB';
+        });
+      }
+      if (clearCacheBtn && cacheValLabel) {
+        clearCacheBtn.addEventListener('click', function () {
+          cacheValLabel.textContent = 'RAM 18 MB · Disk 0 MB';
+        });
+      }
+
+      var pollLabel = document.getElementById('polling-value-label');
+      var pollBtns = document.querySelectorAll('[data-poll-set]');
+      pollBtns.forEach(function (btn) {
+        btn.addEventListener('click', function () {
+          var val = btn.getAttribute('data-poll-set');
+          pollBtns.forEach(function (b) {
+            var active = b === btn;
+            b.className = active
+              ? 'py-1.5 rounded-full bg-light-surface-container-lowest text-light-on-surface shadow-sm font-label text-label-md'
+              : 'py-1.5 rounded-full text-light-on-surface-variant font-label text-label-md';
+          });
+          if (pollLabel) pollLabel.textContent = 'ON · Every ' + val;
+        });
+      });
+    })();
+  </script>
+
+
+</body></html>

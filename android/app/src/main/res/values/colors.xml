@@ -189,7 +189,10 @@
     <!-- =================================================================== -->
     <!-- Shared Scrims (always dark over media thumbnails across all themes) -->
     <!-- =================================================================== -->
-    <color name="suite_scrim_transparent">#00070D17</color>
+    <color name="suite_on_success">#041510</color>
+<color name="suite_on_error">#FFFFFF</color>
+
+<color name="suite_scrim_transparent">#00070D17</color>
     <color name="suite_scrim_mid">#44070D17</color>
     <color name="suite_scrim_dark">#CC070D17</color>
     <color name="suite_scrim_text_white">#FFFFFF</color>

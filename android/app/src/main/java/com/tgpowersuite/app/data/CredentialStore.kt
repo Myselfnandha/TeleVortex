@@ -86,8 +86,12 @@ class CredentialStore(context: Context) {
         require(apiId > 0) { "api_id must be a positive integer" }
         val cleanHash = apiHash.trim()
         require(cleanHash.isNotEmpty()) { "api_hash cannot be empty" }
-        this.apiId = apiId
-        this.apiHash = cleanHash
+        // Single atomic commit so a crash between writes can't leave one value persisted
+        // without the other.
+        prefs.edit()
+            .putInt(KEY_API_ID, apiId)
+            .putString(KEY_API_HASH, cleanHash)
+            .apply()
     }
 
     fun clearApiCredentials() {

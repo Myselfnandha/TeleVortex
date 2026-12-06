@@ -4,7 +4,8 @@
     xmlns:tools="http://schemas.android.com/tools"
     android:layout_width="match_parent"
     android:layout_height="match_parent"
-    android:background="?attr/suiteBg">
+    android:background="?attr/suiteBg"
+    android:fillViewport="true">
 
     <LinearLayout
         android:layout_width="match_parent"
@@ -12,185 +13,299 @@
         android:orientation="vertical"
         android:padding="12dp">
 
-        <!-- 1. Suite Theme Picker Card -->
-        <com.google.android.material.card.MaterialCardView
-            style="@style/Widget.TGPowerSuite.Card"
+        <!-- Header: App title + account chip -->
+        <LinearLayout
             android:layout_width="match_parent"
-            android:layout_height="wrap_content">
+            android:layout_height="wrap_content"
+            android:gravity="center_vertical"
+            android:orientation="horizontal"
+            android:paddingBottom="8dp">
 
-            <LinearLayout
+            <TextView
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="Settings"
+                android:textColor="?attr/suiteTextPrimary"
+                android:textSize="28sp"
+                android:textStyle="bold" />
+
+            <com.google.android.material.chip.Chip
+                android:id="@+id/chipSettingsAccount"
+                style="@style/Widget.TGPowerSuite.Chip.Filter"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_gravity="end"
+                android:text="@string/app_name" />
+        </LinearLayout>
+
+        <!-- Group 1: Appearance -->
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="4dp"
+            android:orientation="vertical">
+
+            <TextView
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:orientation="vertical"
-                android:padding="14dp">
+                android:text="Appearance"
+                android:textColor="?attr/suiteAccentPrimary"
+                android:textSize="14sp"
+                android:textStyle="bold" />
+
+            <com.google.android.material.card.MaterialCardView
+                style="@style/Widget.TGPowerSuite.Card"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="4dp">
 
                 <LinearLayout
+                    android:id="@+id/settingsRowTheme"
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
                     android:gravity="center_vertical"
-                    android:orientation="horizontal">
+                    android:orientation="horizontal"
+                    android:padding="14dp">
 
                     <ImageView
-                        android:layout_width="18dp"
-                        android:layout_height="18dp"
-                        android:contentDescription="Suite Theme"
+                        android:layout_width="20dp"
+                        android:layout_height="20dp"
                         android:src="@drawable/ic_palette_theme"
                         app:tint="?attr/suiteAccentPrimary" />
 
-                    <TextView
+                    <LinearLayout
                         android:layout_width="0dp"
                         android:layout_height="wrap_content"
                         android:layout_marginStart="8dp"
                         android:layout_weight="1"
-                        android:text="Suite Theme"
-                        android:textColor="?attr/suiteAccentPrimary"
-                        android:textSize="13sp"
-                        android:textStyle="bold" />
+                        android:orientation="vertical">
 
-                    <TextView
-                        android:id="@+id/tvActiveThemeBadge"
-                        android:layout_width="wrap_content"
-                        android:layout_height="wrap_content"
-                        android:background="@drawable/bg_pill_badge"
-                        android:paddingHorizontal="9dp"
-                        android:paddingVertical="3dp"
-                        android:textColor="?attr/suiteAccentPrimary"
-                        android:textSize="10sp"
-                        android:textStyle="bold"
-                        tools:text="CYBER EMERALD" />
+                        <TextView
+                            android:id="@+id/tvSettingsThemeTitle"
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:text="Suite Theme"
+                            android:textColor="?attr/suiteTextPrimary"
+                            android:textSize="16sp"
+                            android:textStyle="bold" />
+
+                        <TextView
+                            android:id="@+id/tvActiveThemeBadge"
+                            android:layout_width="wrap_content"
+                            android:layout_height="wrap_content"
+                            android:text="Clean Daylight"
+                            android:textColor="?attr/suiteTextSecondary"
+                            android:textSize="14sp" />
+                    </LinearLayout>
+
+                    <ImageView
+                        android:layout_width="18dp"
+                        android:layout_height="18dp"
+                        android:src="@drawable/ic_arrow_back"
+                        app:tint="?attr/suiteTextMuted" />
                 </LinearLayout>
-
-                <TextView
-                    android:layout_width="match_parent"
-                    android:layout_height="wrap_content"
-                    android:layout_marginTop="4dp"
-                    android:text="Instant signature palette across every tab, dialog, and Share sheet."
-                    android:textColor="?attr/suiteTextSecondary"
-                    android:textSize="12sp" />
 
                 <LinearLayout
                     android:id="@+id/settingsThemeCardsContainer"
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
-                    android:layout_marginTop="10dp"
-                    android:orientation="vertical" />
-            </LinearLayout>
-        </com.google.android.material.card.MaterialCardView>
-
-        <!-- 2. Telegram API Credentials -->
-        <com.google.android.material.card.MaterialCardView
-            style="@style/Widget.TGPowerSuite.Card"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="12dp">
-
-            <LinearLayout
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:orientation="vertical"
-                android:padding="14dp">
-
-                <TextView
-                    android:layout_width="wrap_content"
-                    android:layout_height="wrap_content"
-                    android:text="Telegram API Credentials"
-                    android:textColor="?attr/suiteAccentPrimary"
-                    android:textSize="13sp"
-                    android:textStyle="bold" />
-
-                <TextView
-                    android:id="@+id/tvSettingsApiSummary"
-                    android:layout_width="match_parent"
-                    android:layout_height="wrap_content"
-                    android:layout_marginTop="4dp"
-                    android:textColor="?attr/suiteTextSecondary"
-                    android:textSize="13sp"
-                    tools:text="api_id: 123456 • api_hash configured in Keystore" />
+                    android:orientation="vertical"
+                    android:layout_marginTop="10dp" />
 
                 <LinearLayout
+                    android:id="@+id/settingsThemeOptionsContainer"
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
-                    android:layout_marginTop="10dp"
-                    android:orientation="horizontal">
+                    android:orientation="horizontal"
+                    android:paddingHorizontal="14dp"
+                    android:paddingTop="4dp"
+                    android:paddingBottom="8dp"
+                    android:visibility="gone">
 
-                    <com.google.android.material.button.MaterialButton
-                        android:id="@+id/btnSettingsEditApi"
-                        style="@style/Widget.TGPowerSuite.Button.Secondary"
-                        android:layout_width="0dp"
-                        android:layout_height="38dp"
-                        android:layout_marginEnd="8dp"
-                        android:layout_weight="1"
-                        android:insetTop="0dp"
-                        android:insetBottom="0dp"
-                        android:text="Edit Keys"
-                        android:textSize="12sp" />
+                    <com.google.android.material.chip.Chip
+                        android:id="@+id/chipThemeCyberEmerald"
+                        style="@style/Widget.TGPowerSuite.Chip.Filter"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:text="Cyber Emerald" />
 
-                    <com.google.android.material.button.MaterialButton
-                        android:id="@+id/btnSettingsClearApi"
-                        style="@style/Widget.Material3.Button.OutlinedButton"
-                        android:layout_width="0dp"
-                        android:layout_height="38dp"
-                        android:layout_weight="1"
-                        android:insetTop="0dp"
-                        android:insetBottom="0dp"
-                        android:text="Clear Keys"
-                        android:textColor="?attr/suiteError"
-                        android:textSize="12sp"
-                        app:cornerRadius="12dp"
-                        app:strokeColor="?attr/suiteError" />
+                    <com.google.android.material.chip.Chip
+                        android:id="@+id/chipThemeCrimsonNeon"
+                        style="@style/Widget.TGPowerSuite.Chip.Filter"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:text="Crimson Neon" />
+
+                    <com.google.android.material.chip.Chip
+                        android:id="@+id/chipThemeMidnightObsidian"
+                        style="@style/Widget.TGPowerSuite.Chip.Filter"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:text="Midnight Obsidian" />
+
+                    <com.google.android.material.chip.Chip
+                        android:id="@+id/chipThemePureAmoled"
+                        style="@style/Widget.TGPowerSuite.Chip.Filter"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:text="Pure AMOLED" />
+
+                    <com.google.android.material.chip.Chip
+                        android:id="@+id/chipThemeCleanDaylight"
+                        style="@style/Widget.TGPowerSuite.Chip.Filter"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:text="Clean Daylight" />
                 </LinearLayout>
-            </LinearLayout>
-        </com.google.android.material.card.MaterialCardView>
+            </com.google.android.material.card.MaterialCardView>
+        </LinearLayout>
 
-        <!-- 3. Multi-Account Turbo Pool (Slots 0..3) -->
-        <com.google.android.material.card.MaterialCardView
-            style="@style/Widget.TGPowerSuite.Card"
+        <!-- Group 2: Telegram API Credentials -->
+        <LinearLayout
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:layout_marginTop="12dp">
+            android:layout_marginTop="12dp"
+            android:orientation="vertical">
 
-            <LinearLayout
+            <TextView
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:orientation="vertical"
-                android:padding="14dp">
+                android:text="Telegram API Credentials"
+                android:textColor="?attr/suiteAccentPrimary"
+                android:textSize="14sp"
+                android:textStyle="bold" />
+
+            <com.google.android.material.card.MaterialCardView
+                style="@style/Widget.TGPowerSuite.Card"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="4dp">
 
                 <LinearLayout
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
-                    android:gravity="center_vertical"
-                    android:orientation="horizontal">
+                    android:orientation="vertical"
+                    android:padding="14dp">
 
                     <TextView
-                        android:layout_width="0dp"
+                        android:layout_width="wrap_content"
                         android:layout_height="wrap_content"
-                        android:layout_weight="1"
-                        android:text="Multi-Account Turbo Pool (Slots 0–3)"
-                        android:textColor="?attr/suiteAccentSecondary"
+                        android:text="Telegram API Credentials"
+                        android:textColor="?attr/suiteAccentPrimary"
                         android:textSize="13sp"
                         android:textStyle="bold" />
 
-                    <com.google.android.material.button.MaterialButton
-                        android:id="@+id/btnSettingsRefreshPool"
-                        style="@style/Widget.Material3.Button.TextButton"
-                        android:layout_width="wrap_content"
-                        android:layout_height="32dp"
-                        android:insetTop="0dp"
-                        android:insetBottom="0dp"
-                        android:minWidth="0dp"
-                        android:paddingHorizontal="8dp"
-                        android:text="Refresh"
-                        android:textColor="?attr/suiteAccentSecondary"
-                        android:textSize="12sp" />
-                </LinearLayout>
+                    <TextView
+                        android:id="@+id/tvSettingsApiSummary"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="4dp"
+                        android:textColor="?attr/suiteTextSecondary"
+                        android:textSize="13sp"
+                        tools:text="api_id: 123456 • api_hash configured in Keystore" />
 
-                <TextView
+                    <LinearLayout
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="10dp"
+                        android:orientation="horizontal">
+
+                        <com.google.android.material.button.MaterialButton
+                            android:id="@+id/btnSettingsEditApi"
+                            style="@style/Widget.TGPowerSuite.Button.Secondary"
+                            android:layout_width="0dp"
+                            android:layout_height="38dp"
+                            android:layout_marginEnd="8dp"
+                            android:layout_weight="1"
+                            android:insetTop="0dp"
+                            android:insetBottom="0dp"
+                            android:text="Edit Keys"
+                            android:textSize="12sp" />
+
+                        <com.google.android.material.button.MaterialButton
+                            android:id="@+id/btnSettingsClearApi"
+                            style="@style/Widget.Material3.Button.OutlinedButton"
+                            android:layout_width="0dp"
+                            android:layout_height="38dp"
+                            android:layout_weight="1"
+                            android:insetTop="0dp"
+                            android:insetBottom="0dp"
+                            android:text="Clear Keys"
+                            android:textColor="?attr/suiteError"
+                            android:textSize="12sp"
+                            app:cornerRadius="12dp"
+                            app:strokeColor="?attr/suiteError" />
+                    </LinearLayout>
+                </LinearLayout>
+            </com.google.android.material.card.MaterialCardView>
+        </LinearLayout>
+
+        <!-- Group 3: Sessions & Turbo Pool -->
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="12dp"
+            android:orientation="vertical">
+
+            <TextView
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:text="Sessions &amp; Pool"
+                android:textColor="?attr/suiteAccentPrimary"
+                android:textSize="14sp"
+                android:textStyle="bold" />
+
+            <com.google.android.material.card.MaterialCardView
+                style="@style/Widget.TGPowerSuite.Card"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="4dp">
+
+                <LinearLayout
+                    android:id="@+id/settingsRowPool"
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
-                    android:layout_marginTop="2dp"
-                    android:text="Link up to 4 Telegram sessions for parallel MTProto range streaming."
-                    android:textColor="?attr/suiteTextMuted"
-                    android:textSize="12sp" />
+                    android:gravity="center_vertical"
+                    android:orientation="horizontal"
+                    android:padding="14dp">
+
+                    <ImageView
+                        android:layout_width="20dp"
+                        android:layout_height="20dp"
+                        android:src="@drawable/ic_notification_bolt"
+                        app:tint="?attr/suiteAccentPrimary" />
+
+                    <LinearLayout
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_marginStart="8dp"
+                        android:layout_weight="1"
+                        android:orientation="vertical">
+
+                        <TextView
+                            android:id="@+id/tvSettingsPoolTitle"
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:text="Multi-Account Turbo Pool"
+                            android:textColor="?attr/suiteTextPrimary"
+                            android:textSize="16sp"
+                            android:textStyle="bold" />
+
+                        <TextView
+                            android:id="@+id/tvSettingsPoolValue"
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:text="Slots 0–3 · 3 active"
+                            android:textColor="?attr/suiteTextSecondary"
+                            android:textSize="14sp" />
+                    </LinearLayout>
+
+                    <ImageView
+                        android:layout_width="18dp"
+                        android:layout_height="18dp"
+                        android:src="@drawable/ic_arrow_back"
+                        app:tint="?attr/suiteTextMuted" />
+                </LinearLayout>
 
                 <LinearLayout
                     android:id="@+id/settingsSlotsContainer"
@@ -198,260 +313,487 @@
                     android:layout_height="wrap_content"
                     android:layout_marginTop="10dp"
                     android:orientation="vertical" />
-            </LinearLayout>
-        </com.google.android.material.card.MaterialCardView>
-
-        <!-- 4. Preferred External Player -->
-        <com.google.android.material.card.MaterialCardView
-            style="@style/Widget.TGPowerSuite.Card"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="12dp">
-
-            <LinearLayout
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:orientation="vertical"
-                android:padding="14dp">
-
-                <TextView
-                    android:layout_width="wrap_content"
-                    android:layout_height="wrap_content"
-                    android:text="Preferred External Player"
-                    android:textColor="?attr/suiteAccentTertiary"
-                    android:textSize="13sp"
-                    android:textStyle="bold" />
-
-                <RadioGroup
-                    android:id="@+id/rgExternalPlayer"
-                    android:layout_width="match_parent"
-                    android:layout_height="wrap_content"
-                    android:layout_marginTop="6dp">
-
-                    <RadioButton
-                        android:id="@+id/rbPlayerAuto"
-                        android:layout_width="match_parent"
-                        android:layout_height="wrap_content"
-                        android:text="Auto (Best installed: VLC / MX)"
-                        android:textColor="?attr/suiteTextPrimary"
-                        android:textSize="13sp" />
-
-                    <RadioButton
-                        android:id="@+id/rbPlayerVlc"
-                        android:layout_width="match_parent"
-                        android:layout_height="wrap_content"
-                        android:text="VLC for Android"
-                        android:textColor="?attr/suiteTextPrimary"
-                        android:textSize="13sp" />
-
-                    <RadioButton
-                        android:id="@+id/rbPlayerMx"
-                        android:layout_width="match_parent"
-                        android:layout_height="wrap_content"
-                        android:text="MX Player (Pro / Free)"
-                        android:textColor="?attr/suiteTextPrimary"
-                        android:textSize="13sp" />
-
-                    <RadioButton
-                        android:id="@+id/rbPlayerChooser"
-                        android:layout_width="match_parent"
-                        android:layout_height="wrap_content"
-                        android:text="System Chooser (Ask every time)"
-                        android:textColor="?attr/suiteTextPrimary"
-                        android:textSize="13sp" />
-                </RadioGroup>
-            </LinearLayout>
-        </com.google.android.material.card.MaterialCardView>
-
-        <!-- 5. Cache Control -->
-        <com.google.android.material.card.MaterialCardView
-            style="@style/Widget.TGPowerSuite.Card"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="12dp">
-
-            <LinearLayout
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:orientation="vertical"
-                android:padding="14dp">
-
-                <TextView
-                    android:layout_width="wrap_content"
-                    android:layout_height="wrap_content"
-                    android:text="Stream &amp; Thumbnail Cache"
-                    android:textColor="?attr/suiteAccentPrimary"
-                    android:textSize="13sp"
-                    android:textStyle="bold" />
-
-                <TextView
-                    android:id="@+id/tvCacheHealthUsage"
-                    android:layout_width="match_parent"
-                    android:layout_height="wrap_content"
-                    android:layout_marginTop="6dp"
-                    android:text="RAM: --  •  Disk: --"
-                    android:textColor="?attr/suiteTextSecondary"
-                    android:textSize="13sp" />
 
                 <LinearLayout
+                    android:id="@+id/settingsPoolContainer"
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
-                    android:layout_marginTop="10dp"
-                    android:gravity="center_vertical"
-                    android:orientation="horizontal">
+                    android:orientation="vertical"
+                    android:paddingHorizontal="14dp"
+                    android:paddingTop="4dp"
+                    android:paddingBottom="8dp"
+                    android:visibility="gone">
 
-                    <TextView
-                        android:layout_width="0dp"
+                    <GridLayout
+                        android:layout_width="match_parent"
                         android:layout_height="wrap_content"
-                        android:layout_weight="1"
-                        android:text="Disk Cache Cap"
-                        android:textColor="?attr/suiteTextPrimary"
-                        android:textSize="13sp" />
+                        android:columnCount="2"
+                        android:rowCount="2">
 
-                    <TextView
-                        android:id="@+id/tvCacheCapValue"
+                        <LinearLayout
+                            android:layout_width="0dp"
+                            android:layout_height="wrap_content"
+                            android:layout_columnWeight="1"
+                            android:layout_gravity="fill"
+                            android:background="?attr/suiteSurfaceVariant"
+                            android:gravity="center_vertical"
+                            android:orientation="horizontal"
+                            android:padding="10dp">
+
+                            <TextView
+                                android:layout_width="wrap_content"
+                                android:layout_height="wrap_content"
+                                android:text="0 · @alex_media"
+                                android:textColor="?attr/suiteTextPrimary"
+                                android:textSize="13sp"
+                                android:typeface="monospace" />
+
+                            <View
+                                android:layout_width="8dp"
+                                android:layout_height="8dp"
+                                android:layout_gravity="end"
+                                android:background="?attr/suiteSuccess" />
+                        </LinearLayout>
+
+                        <LinearLayout
+                            android:layout_width="0dp"
+                            android:layout_height="wrap_content"
+                            android:layout_columnWeight="1"
+                            android:layout_gravity="fill"
+                            android:background="?attr/suiteSurfaceVariant"
+                            android:gravity="center_vertical"
+                            android:orientation="horizontal"
+                            android:padding="10dp">
+
+                            <TextView
+                                android:layout_width="wrap_content"
+                                android:layout_height="wrap_content"
+                                android:text="1 · @work_ops"
+                                android:textColor="?attr/suiteTextPrimary"
+                                android:textSize="13sp"
+                                android:typeface="monospace" />
+
+                            <View
+                                android:layout_width="8dp"
+                                android:layout_height="8dp"
+                                android:layout_gravity="end"
+                                android:background="?attr/suiteSuccess" />
+                        </LinearLayout>
+
+                        <LinearLayout
+                            android:layout_width="0dp"
+                            android:layout_height="wrap_content"
+                            android:layout_columnWeight="1"
+                            android:layout_gravity="fill"
+                            android:background="?attr/suiteSurfaceVariant"
+                            android:gravity="center_vertical"
+                            android:orientation="horizontal"
+                            android:padding="10dp">
+
+                            <TextView
+                                android:layout_width="wrap_content"
+                                android:layout_height="wrap_content"
+                                android:text="2 · @archive"
+                                android:textColor="?attr/suiteTextPrimary"
+                                android:textSize="13sp"
+                                android:typeface="monospace" />
+
+                            <View
+                                android:layout_width="8dp"
+                                android:layout_height="8dp"
+                                android:layout_gravity="end"
+                                android:background="?attr/suiteSuccess" />
+                        </LinearLayout>
+
+                        <LinearLayout
+                            android:layout_width="0dp"
+                            android:layout_height="wrap_content"
+                            android:layout_columnWeight="1"
+                            android:layout_gravity="fill"
+                            android:background="?attr/suiteSurfaceVariant"
+                            android:gravity="center_vertical"
+                            android:orientation="horizontal"
+                            android:padding="10dp">
+
+                            <TextView
+                                android:layout_width="wrap_content"
+                                android:layout_height="wrap_content"
+                                android:text="3 · Empty"
+                                android:textColor="?attr/suiteTextMuted"
+                                android:textSize="13sp"
+                                android:typeface="monospace" />
+
+                            <View
+                                android:layout_width="8dp"
+                                android:layout_height="8dp"
+                                android:layout_gravity="end"
+                                android:background="?attr/suiteDivider" />
+                        </LinearLayout>
+                    </GridLayout>
+
+                    <com.google.android.material.button.MaterialButton
+                        android:id="@+id/btnSettingsRefreshPool"
+                        style="@style/Widget.TGPowerSuite.Button.Secondary"
                         android:layout_width="wrap_content"
-                        android:layout_height="wrap_content"
-                        android:text="512 MB"
-                        android:textColor="?attr/suiteAccentSecondary"
-                        android:textSize="13sp"
-                        android:textStyle="bold" />
+                        android:layout_height="36dp"
+                        android:layout_marginTop="8dp"
+                        android:insetTop="0dp"
+                        android:insetBottom="0dp"
+                        android:text="Refresh Pool"
+                        android:textSize="12sp" />
                 </LinearLayout>
+            </com.google.android.material.card.MaterialCardView>
+        </LinearLayout>
 
-                <com.google.android.material.slider.Slider
-                    android:id="@+id/sliderDiskCacheCap"
-                    android:layout_width="match_parent"
-                    android:layout_height="wrap_content"
-                    android:stepSize="64.0"
-                    android:value="512.0"
-                    android:valueFrom="128.0"
-                    android:valueTo="2048.0"
-                    app:thumbColor="?attr/suiteAccentPrimary"
-                    app:trackColorActive="?attr/suiteAccentPrimary"
-                    app:trackColorInactive="?attr/suiteSurfaceHigh" />
-
-                <com.google.android.material.button.MaterialButton
-                    android:id="@+id/btnSettingsClearCache"
-                    style="@style/Widget.TGPowerSuite.Button.Secondary"
-                    android:layout_width="match_parent"
-                    android:layout_height="38dp"
-                    android:layout_marginTop="6dp"
-                    android:insetTop="0dp"
-                    android:insetBottom="0dp"
-                    android:text="Clear Stream &amp; Thumbnail Cache"
-                    android:textSize="12sp" />
-            </LinearLayout>
-        </com.google.android.material.card.MaterialCardView>
-
-        <!-- 6. Sniffer Background Polling -->
-        <com.google.android.material.card.MaterialCardView
-            style="@style/Widget.TGPowerSuite.Card"
+        <!-- Group 3: Playback & Storage -->
+        <LinearLayout
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginTop="12dp"
-            android:layout_marginBottom="16dp">
+            android:orientation="vertical">
 
-            <LinearLayout
+            <TextView
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:orientation="vertical"
-                android:padding="14dp">
+                android:text="Playback &amp; Storage"
+                android:textColor="?attr/suiteAccentPrimary"
+                android:textSize="14sp"
+                android:textStyle="bold" />
+
+            <com.google.android.material.card.MaterialCardView
+                style="@style/Widget.TGPowerSuite.Card"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="4dp">
 
                 <LinearLayout
+                    android:id="@+id/settingsRowPlayer"
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
                     android:gravity="center_vertical"
-                    android:orientation="horizontal">
+                    android:orientation="horizontal"
+                    android:padding="14dp">
+
+                    <ImageView
+                        android:layout_width="20dp"
+                        android:layout_height="20dp"
+                        android:src="@drawable/ic_play_cinema"
+                        app:tint="?attr/suiteAccentPrimary" />
 
                     <LinearLayout
                         android:layout_width="0dp"
                         android:layout_height="wrap_content"
+                        android:layout_marginStart="8dp"
                         android:layout_weight="1"
                         android:orientation="vertical">
 
                         <TextView
-                            android:layout_width="wrap_content"
+                            android:id="@+id/tvSettingsPlayerTitle"
+                            android:layout_width="match_parent"
                             android:layout_height="wrap_content"
-                            android:text="Sniffer Background Polling"
-                            android:textColor="?attr/suiteAccentSecondary"
-                            android:textSize="13sp"
+                            android:text="Preferred External Player"
+                            android:textColor="?attr/suiteTextPrimary"
+                            android:textSize="16sp"
                             android:textStyle="bold" />
 
                         <TextView
+                            android:id="@+id/tvSettingsPlayerValue"
                             android:layout_width="match_parent"
                             android:layout_height="wrap_content"
-                            android:layout_marginTop="2dp"
-                            android:text="Check watchlist rules periodically via WorkManager."
+                            android:text="Auto (Best installed: VLC / MX)"
                             android:textColor="?attr/suiteTextSecondary"
-                            android:textSize="12sp" />
+                            android:textSize="14sp" />
                     </LinearLayout>
 
-                    <com.google.android.material.materialswitch.MaterialSwitch
-                        android:id="@+id/switchSnifferPolling"
-                        android:layout_width="wrap_content"
-                        android:layout_height="wrap_content" />
+                    <ImageView
+                        android:layout_width="18dp"
+                        android:layout_height="18dp"
+                        android:src="@drawable/ic_arrow_back"
+                        app:tint="?attr/suiteTextMuted" />
                 </LinearLayout>
 
-                <TextView
-                    android:layout_width="wrap_content"
-                    android:layout_height="wrap_content"
-                    android:layout_marginTop="10dp"
-                    android:text="Polling Interval"
-                    android:textColor="?attr/suiteTextPrimary"
-                    android:textSize="12sp" />
-
-                <com.google.android.material.button.MaterialButtonToggleGroup
-                    android:id="@+id/toggleSnifferInterval"
+                <LinearLayout
+                    android:id="@+id/settingsPlayerContainer"
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
-                    android:layout_marginTop="6dp"
-                    app:checkedButton="@id/btnInterval30"
-                    app:selectionRequired="true"
-                    app:singleSelection="true">
+                    android:orientation="vertical"
+                    android:paddingHorizontal="14dp"
+                    android:paddingTop="4dp"
+                    android:paddingBottom="8dp"
+                    android:visibility="gone">
+
+                    <RadioGroup
+                        android:id="@+id/rgExternalPlayer"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:orientation="vertical">
+
+                        <RadioButton
+                            android:id="@+id/rbPlayerAuto"
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:buttonTint="?attr/suiteAccentPrimary"
+                            android:text="Auto (Best installed: VLC / MX)"
+                            android:textColor="?attr/suiteTextPrimary"
+                            android:textSize="14sp" />
+
+                        <RadioButton
+                            android:id="@+id/rbPlayerVlc"
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:buttonTint="?attr/suiteAccentPrimary"
+                            android:text="VLC for Android"
+                            android:textColor="?attr/suiteTextPrimary"
+                            android:textSize="14sp" />
+
+                        <RadioButton
+                            android:id="@+id/rbPlayerMx"
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:buttonTint="?attr/suiteAccentPrimary"
+                            android:text="MX Player (Pro / Free)"
+                            android:textColor="?attr/suiteTextPrimary"
+                            android:textSize="14sp" />
+
+                        <RadioButton
+                            android:id="@+id/rbPlayerChooser"
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:buttonTint="?attr/suiteAccentPrimary"
+                            android:text="System Chooser (Ask every time)"
+                            android:textColor="?attr/suiteTextPrimary"
+                            android:textSize="14sp" />
+                    </RadioGroup>
+                </LinearLayout>
+
+                <LinearLayout
+                    android:id="@+id/settingsRowCache"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:gravity="center_vertical"
+                    android:orientation="horizontal"
+                    android:padding="14dp">
+
+                    <ImageView
+                        android:layout_width="20dp"
+                        android:layout_height="20dp"
+                        android:src="@drawable/ic_download_cinema"
+                        app:tint="?attr/suiteAccentPrimary" />
+
+                    <LinearLayout
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_marginStart="8dp"
+                        android:layout_weight="1"
+                        android:orientation="vertical">
+
+                        <TextView
+                            android:id="@+id/tvSettingsCacheTitle"
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:text="Stream &amp; Thumbnail Cache"
+                            android:textColor="?attr/suiteTextPrimary"
+                            android:textSize="16sp"
+                            android:textStyle="bold" />
+
+                        <TextView
+                            android:id="@+id/tvCacheHealthUsage"
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:text="RAM 142 MB · Disk 418 MB"
+                            android:textColor="?attr/suiteTextSecondary"
+                            android:textSize="14sp"
+                            android:typeface="monospace" />
+                    </LinearLayout>
+
+                    <ImageView
+                        android:layout_width="18dp"
+                        android:layout_height="18dp"
+                        android:src="@drawable/ic_arrow_back"
+                        app:tint="?attr/suiteTextMuted" />
+                </LinearLayout>
+
+                <LinearLayout
+                    android:id="@+id/settingsCacheContainer"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:orientation="vertical"
+                    android:paddingHorizontal="14dp"
+                    android:paddingTop="4dp"
+                    android:paddingBottom="8dp"
+                    android:visibility="gone">
+
+                    <LinearLayout
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:orientation="horizontal">
+
+                        <TextView
+                            android:layout_width="wrap_content"
+                            android:layout_height="wrap_content"
+                            android:text="Disk Cache Cap"
+                            android:textColor="?attr/suiteTextSecondary"
+                            android:textSize="13sp" />
+
+                        <TextView
+                            android:id="@+id/tvCacheCapValue"
+                            android:layout_width="wrap_content"
+                            android:layout_height="wrap_content"
+                            android:layout_gravity="end"
+                            android:text="512 MB"
+                            android:textColor="?attr/suiteAccentPrimary"
+                            android:textSize="13sp"
+                            android:textStyle="bold"
+                            android:typeface="monospace" />
+                    </LinearLayout>
+
+                    <com.google.android.material.slider.Slider
+                        android:id="@+id/sliderDiskCacheCap"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:stepSize="64.0"
+                        android:value="512.0"
+                        android:valueFrom="128.0"
+                        android:valueTo="2048.0"
+                        app:thumbColor="?attr/suiteAccentPrimary"
+                        app:trackColorActive="?attr/suiteAccentPrimary"
+                        app:trackColorInactive="?attr/suiteSurfaceHigh" />
 
                     <com.google.android.material.button.MaterialButton
-                        android:id="@+id/btnInterval15"
-                        style="@style/Widget.Material3.Button.OutlinedButton"
-                        android:layout_width="0dp"
+                        android:id="@+id/btnSettingsClearCache"
+                        style="@style/Widget.TGPowerSuite.Button.Secondary"
+                        android:layout_width="match_parent"
                         android:layout_height="36dp"
-                        android:layout_weight="1"
+                        android:layout_marginTop="8dp"
                         android:insetTop="0dp"
                         android:insetBottom="0dp"
-                        android:text="15 min"
-                        android:textColor="@color/selector_bottom_nav_color"
-                        android:textSize="12sp"
-                        app:backgroundTint="@color/selector_chip_bg"
-                        app:strokeColor="@color/selector_chip_stroke" />
+                        android:text="Clear Stream &amp; Thumbnail Cache"
+                        android:textSize="13sp" />
+                </LinearLayout>
+            </com.google.android.material.card.MaterialCardView>
+        </LinearLayout>
 
-                    <com.google.android.material.button.MaterialButton
-                        android:id="@+id/btnInterval30"
-                        style="@style/Widget.Material3.Button.OutlinedButton"
-                        android:layout_width="0dp"
-                        android:layout_height="36dp"
-                        android:layout_weight="1"
-                        android:insetTop="0dp"
-                        android:insetBottom="0dp"
-                        android:text="30 min"
-                        android:textColor="@color/selector_bottom_nav_color"
-                        android:textSize="12sp"
-                        app:backgroundTint="@color/selector_chip_bg"
-                        app:strokeColor="@color/selector_chip_stroke" />
+        <!-- Group 4: Background Services -->
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="12dp"
+            android:orientation="vertical">
 
-                    <com.google.android.material.button.MaterialButton
-                        android:id="@+id/btnInterval60"
-                        style="@style/Widget.Material3.Button.OutlinedButton"
+            <TextView
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:text="Background Services"
+                android:textColor="?attr/suiteAccentPrimary"
+                android:textSize="14sp"
+                android:textStyle="bold" />
+
+            <com.google.android.material.card.MaterialCardView
+                style="@style/Widget.TGPowerSuite.Card"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="4dp">
+
+                <LinearLayout
+                    android:id="@+id/settingsRowSniffer"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:gravity="center_vertical"
+                    android:orientation="horizontal"
+                    android:padding="14dp">
+
+                    <ImageView
+                        android:layout_width="20dp"
+                        android:layout_height="20dp"
+                        android:src="@drawable/ic_radar_sniffer"
+                        app:tint="?attr/suiteAccentPrimary" />
+
+                    <LinearLayout
                         android:layout_width="0dp"
-                        android:layout_height="36dp"
+                        android:layout_height="wrap_content"
+                        android:layout_marginStart="8dp"
                         android:layout_weight="1"
-                        android:insetTop="0dp"
-                        android:insetBottom="0dp"
-                        android:text="60 min"
-                        android:textColor="@color/selector_bottom_nav_color"
-                        android:textSize="12sp"
-                        app:backgroundTint="@color/selector_chip_bg"
-                        app:strokeColor="@color/selector_chip_stroke" />
-                </com.google.android.material.button.MaterialButtonToggleGroup>
-            </LinearLayout>
-        </com.google.android.material.card.MaterialCardView>
+                        android:orientation="vertical">
+
+                        <TextView
+                            android:id="@+id/tvSettingsSnifferTitle"
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:text="Sniffer Background Monitor"
+                            android:textColor="?attr/suiteTextPrimary"
+                            android:textSize="16sp"
+                            android:textStyle="bold" />
+
+                        <TextView
+                            android:id="@+id/tvSettingsSnifferValue"
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:text="ON · Live MTProto"
+                            android:textColor="?attr/suiteTextSecondary"
+                            android:textSize="14sp"
+                            android:typeface="monospace" />
+                    </LinearLayout>
+
+                    <ImageView
+                        android:layout_width="18dp"
+                        android:layout_height="18dp"
+                        android:src="@drawable/ic_arrow_back"
+                        app:tint="?attr/suiteTextMuted" />
+                </LinearLayout>
+
+                <LinearLayout
+                    android:id="@+id/settingsSnifferContainer"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:orientation="vertical"
+                    android:paddingHorizontal="14dp"
+                    android:paddingTop="4dp"
+                    android:paddingBottom="8dp"
+                    android:visibility="gone">
+
+                    <com.google.android.material.button.MaterialButtonToggleGroup
+                        android:id="@+id/toggleSnifferPollMode"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        app:singleSelection="true"
+                        app:selectionRequired="true">
+
+                        <com.google.android.material.button.MaterialButton
+                            android:id="@+id/btnPollLive"
+                            style="@style/Widget.TGPowerSuite.Button.Secondary"
+                            android:layout_width="0dp"
+                            android:layout_height="36dp"
+                            android:layout_weight="1"
+                            android:insetTop="0dp"
+                            android:insetBottom="0dp"
+                            android:text="Live"
+                            android:textSize="13sp" />
+
+                        <com.google.android.material.button.MaterialButton
+                            android:id="@+id/btnPoll5m"
+                            style="@style/Widget.TGPowerSuite.Button.Secondary"
+                            android:layout_width="0dp"
+                            android:layout_height="36dp"
+                            android:layout_weight="1"
+                            android:insetTop="0dp"
+                            android:insetBottom="0dp"
+                            android:text="5 min"
+                            android:textSize="13sp" />
+
+                        <com.google.android.material.button.MaterialButton
+                            android:id="@+id/btnPoll15m"
+                            style="@style/Widget.TGPowerSuite.Button.Secondary"
+                            android:layout_width="0dp"
+                            android:layout_height="36dp"
+                            android:layout_weight="1"
+                            android:insetTop="0dp"
+                            android:insetBottom="0dp"
+                            android:text="15 min"
+                            android:textSize="13sp" />
+                    </com.google.android.material.button.MaterialButtonToggleGroup>
+                </LinearLayout>
+            </com.google.android.material.card.MaterialCardView>
+        </LinearLayout>
+
     </LinearLayout>
 </ScrollView>

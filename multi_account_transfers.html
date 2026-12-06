@@ -1,0 +1,522 @@
+<!DOCTYPE html><html lang="en"><head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Transfers — TG Power Suite</title>
+  <script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
+  <script id="tailwind-config">/** @type {import('tailwindcss').Config} */
+globalThis.tailwind = globalThis.tailwind || {};
+globalThis.tailwind.config = {
+  darkMode: 'class',
+  theme: {
+    extend: {
+      colors: {
+        'accent': '#E11D48',
+        'success': '#15803D',
+        'on-success': '#FFFFFF',
+        'warning': '#B45309',
+        'on-warning': '#FFFFFF',
+        'light-primary': '#0037B0',
+        'light-on-primary': '#FFFFFF',
+        'light-primary-container': '#1D4ED8',
+        'light-on-primary-container': '#CAD3FF',
+        'light-secondary': '#BA0035',
+        'light-on-secondary': '#FFFFFF',
+        'light-secondary-container': '#E21E49',
+        'light-on-secondary-container': '#FFFBFF',
+        'light-tertiary': '#7F2500',
+        'light-on-tertiary': '#FFFFFF',
+        'light-tertiary-container': '#A73400',
+        'light-on-tertiary-container': '#FFC9B7',
+        'light-error': '#BA1A1A',
+        'light-on-error': '#FFFFFF',
+        'light-error-container': '#FFDAD6',
+        'light-on-error-container': '#93000A',
+        'light-background': '#F7F9FB',
+        'light-on-background': '#191C1E',
+        'light-surface': '#F7F9FB',
+        'light-surface-dim': '#D8DADC',
+        'light-surface-bright': '#F7F9FB',
+        'light-surface-container-lowest': '#FFFFFF',
+        'light-surface-container-low': '#F2F4F6',
+        'light-surface-container': '#ECEEF0',
+        'light-surface-container-high': '#E6E8EA',
+        'light-surface-container-highest': '#E0E3E5',
+        'light-on-surface': '#191C1E',
+        'light-surface-variant': '#E0E1F4',
+        'light-on-surface-variant': '#434655',
+        'light-outline': '#747686',
+        'light-outline-variant': '#C4C5D7',
+        'light-inverse-surface': '#2D3133',
+        'light-inverse-on-surface': '#EFF1F3',
+        'light-inverse-primary': '#B7C4FF',
+        'dark-primary': '#B7C4FF',
+        'dark-on-primary': '#002682',
+        'dark-primary-container': '#1D4ED8',
+        'dark-on-primary-container': '#CAD3FF',
+        'dark-secondary': '#FFB3B6',
+        'dark-on-secondary': '#68001A',
+        'dark-secondary-container': '#CC003C',
+        'dark-on-secondary-container': '#FFDCDC',
+        'dark-tertiary': '#FFB59C',
+        'dark-on-tertiary': '#5C1900',
+        'dark-tertiary-container': '#A73400',
+        'dark-on-tertiary-container': '#FFC9B7',
+        'dark-error': '#FFB4AB',
+        'dark-on-error': '#690005',
+        'dark-error-container': '#93000A',
+        'dark-on-error-container': '#FFDAD6',
+        'dark-background': '#101415',
+        'dark-on-background': '#E0E3E5',
+        'dark-surface': '#101415',
+        'dark-surface-dim': '#101415',
+        'dark-surface-bright': '#363A3B',
+        'dark-surface-container-lowest': '#0B0F10',
+        'dark-surface-container-low': '#191C1E',
+        'dark-surface-container': '#1D2022',
+        'dark-surface-container-high': '#272A2C',
+        'dark-surface-container-highest': '#323537',
+        'dark-on-surface': '#E0E3E5',
+        'dark-surface-variant': '#434655',
+        'dark-on-surface-variant': '#C4C5D7',
+        'dark-outline': '#8E90A0',
+        'dark-outline-variant': '#434655',
+        'dark-inverse-surface': '#E0E3E5',
+        'dark-inverse-on-surface': '#2D3133',
+        'dark-inverse-primary': '#2151DA',
+      },
+      borderRadius: {
+        'sm': '8px',
+        'DEFAULT': '12px',
+        'md': '12px',
+        'lg': '24px',
+        'xl': '28px',
+        'full': '9999px',
+      },
+      spacing: {
+        'gutter-xs': '4px',
+        'gutter-sm': '8px',
+        'gutter-md': '12px',
+        'gutter-lg': '20px',
+        'gutter-xl': '28px',
+        'section': '32px',
+        'page-margin': '20px',
+      },
+      fontFamily: {
+        'display': ['"Plus Jakarta Sans"', 'sans-serif'],
+        'headline': ['"Plus Jakarta Sans"', 'sans-serif'],
+        'title': ['"Plus Jakarta Sans"', 'sans-serif'],
+        'body': ['"Instrument Sans"', 'sans-serif'],
+        'label': ['"Instrument Sans"', 'sans-serif'],
+        'mono': ['"Source Code Pro"', 'monospace'],
+      },
+      fontSize: {
+        'display-lg': ['36px', { lineHeight: '42px', letterSpacing: '-0.5px', fontWeight: '700' }],
+        'display-lg-mobile': ['28px', { lineHeight: '34px', letterSpacing: '-0.25px', fontWeight: '700' }],
+        'headline-lg': ['24px', { lineHeight: '30px', letterSpacing: '-0.2px', fontWeight: '700' }],
+        'headline-md': ['20px', { lineHeight: '26px', letterSpacing: '-0.1px', fontWeight: '600' }],
+        'title-md': ['16px', { lineHeight: '22px', letterSpacing: '0px', fontWeight: '600' }],
+        'body-lg': ['16px', { lineHeight: '24px', letterSpacing: '0px', fontWeight: '400' }],
+        'body-md': ['14px', { lineHeight: '20px', letterSpacing: '0px', fontWeight: '400' }],
+        'label-lg': ['14px', { lineHeight: '18px', letterSpacing: '0.1px', fontWeight: '600' }],
+        'label-md': ['12px', { lineHeight: '16px', letterSpacing: '0.2px', fontWeight: '500' }],
+        'label-sm': ['11px', { lineHeight: '14px', letterSpacing: '0.3px', fontWeight: '500' }],
+        'mono-md': ['13px', { lineHeight: '18px', letterSpacing: '0px', fontWeight: '500' }],
+        'mono-sm': ['11px', { lineHeight: '14px', letterSpacing: '0.2px', fontWeight: '500' }],
+      },
+      transitionDuration: {
+        'state-change': '120ms',
+        'surface-enter': '240ms',
+        'surface-exit': '160ms',
+      },
+      transitionDelay: {
+        'state-change': '0ms',
+        'surface-enter': '0ms',
+        'surface-exit': '0ms',
+      },
+      transitionTimingFunction: {
+        'state-change': 'ease-out',
+        'surface-enter': 'cubic-bezier(0.2, 0, 0, 1)',
+        'surface-exit': 'cubic-bezier(0.3, 0, 1, 1)',
+      },
+    },
+  },
+};
+if (typeof module !== 'undefined') module.exports = globalThis.tailwind.config;
+</script>
+  <link href="https://fonts.googleapis.com/css2?family=Instrument+Sans:wght@400;500;600;700&amp;family=Plus+Jakarta+Sans:wght@600;700&amp;family=Source+Code+Pro:wght@500&amp;display=swap" rel="stylesheet">
+  <link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=block" rel="stylesheet">
+  <style>.material-symbols-outlined, .material-symbols-rounded, .material-symbols-sharp, .material-icons { display: inline-block; width: 1em; height: 1em; line-height: 1 !important; box-sizing: content-box; overflow: hidden; white-space: nowrap; direction: ltr; vertical-align: middle; }</style>
+</head>
+<body class="bg-light-surface text-light-on-surface font-body antialiased">
+  <div class="min-h-[884px] w-full max-w-[390px] mx-auto bg-light-surface flex flex-col relative pb-28" data-stitch-vh="min-h-[884px]===min-h-screen">
+    
+    <!-- Shared App Shell Header -->
+    <header class="px-page-margin pt-6 pb-4 flex items-center justify-between gap-3">
+      <h1 data-component-id="typography-display" data-component-type="typography" data-component-variant="display" data-design-text-token="display-lg-mobile" class="font-display text-display-lg-mobile text-light-on-surface text-balance">
+        Transfers
+      </h1>
+      <div class="flex items-center gap-2">
+        <button data-component-id="chip-with-icon" data-component-type="chip" data-component-variant="with-icon" type="button" class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-light-surface-container-lowest border border-light-outline-variant text-light-on-surface hover:bg-light-surface-container-low transition-colors duration-state-change ease-state-change">
+          <span class="material-symbols-outlined text-[16px] text-light-primary" aria-hidden="true">account_circle</span>
+          <span data-design-text-token="label-md" class="font-label text-label-md">@alex_media</span>
+        </button>
+        <button data-component-id="button-icon" data-component-type="button" data-component-variant="icon" type="button" aria-label="Refresh transfers" class="inline-flex items-center justify-center w-10 h-10 rounded-full bg-light-surface-container-low text-light-on-surface hover:bg-light-surface-container-high transition-colors duration-state-change ease-state-change">
+          <span class="material-symbols-outlined text-[20px]" aria-hidden="true">refresh</span>
+        </button>
+      </div>
+    </header>
+
+    <main class="px-page-margin flex flex-col gap-3.5">
+      <!-- Transfer Launcher Card: Upload & Download -->
+        <section aria-label="Download and upload launcher">
+          <article class="rounded-lg bg-light-surface-container-lowest p-3 flex flex-col gap-2 shadow-sm">
+            <div role="tablist" aria-label="Transfer direction" class="w-full grid grid-cols-2 p-0.5 rounded-full bg-light-surface-container-high gap-1">
+              <button role="tab" type="button" id="mode-upload-btn" aria-selected="true" class="py-1 rounded-full bg-light-surface-container-lowest text-light-on-surface shadow-sm inline-flex items-center justify-center gap-1 transition-colors duration-state-change ease-state-change">
+                <span class="material-symbols-outlined text-[15px] text-light-primary" aria-hidden="true">upload</span>
+                <span data-design-text-token="label-sm" class="font-label text-label-sm">Upload</span>
+              </button>
+              <button role="tab" type="button" id="mode-download-btn" aria-selected="false" class="py-1 rounded-full text-light-on-surface-variant hover:text-light-on-surface inline-flex items-center justify-center gap-1 transition-colors duration-state-change ease-state-change">
+                <span class="material-symbols-outlined text-[15px]" aria-hidden="true">download</span>
+                <span data-design-text-token="label-sm" class="font-label text-label-sm">Download</span>
+              </button>
+            </div>
+
+            <!-- Upload Panel -->
+            <div id="launcher-upload-pane" class="flex flex-col gap-2">
+              <div class="flex items-center justify-between gap-2">
+                <h2 data-design-text-token="title-md" class="font-title text-title-md text-light-on-surface">Upload to Telegram</h2>
+                <button data-component-id="chip-dropdown" data-component-type="chip" data-component-variant="action" type="button" class="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-light-surface-container-low text-light-on-surface hover:bg-light-surface-container">
+                  <span data-design-text-token="label-sm" class="font-label text-label-sm">Saved Messages</span>
+                  <span class="material-symbols-outlined text-[15px]" aria-hidden="true">arrow_drop_down</span>
+                </button>
+              </div>
+              <input type="text" placeholder="Optional caption..." class="w-full rounded-md bg-light-surface-container-low border border-light-outline-variant px-2.5 py-1.5 font-body text-body-md text-light-on-surface placeholder:text-light-on-surface-variant focus:border-light-primary focus:ring-0">
+              <div class="grid grid-cols-2 gap-2">
+                <button data-component-id="button-primary" data-component-type="button" data-component-variant="primary" type="button" class="inline-flex items-center justify-center gap-1.5 px-3 py-1.5 rounded-full bg-light-primary text-light-on-primary hover:bg-light-primary-container transition-colors duration-state-change ease-state-change">
+                  <span class="material-symbols-outlined text-[16px]" aria-hidden="true">upload_file</span>
+                  <span data-design-text-token="label-md" class="font-label text-label-md">Pick File</span>
+                </button>
+                <button data-component-id="button-secondary" data-component-type="button" data-component-variant="secondary" type="button" class="inline-flex items-center justify-center gap-1.5 px-3 py-1.5 rounded-full bg-light-surface-container-high text-light-on-surface hover:bg-light-surface-container-highest transition-colors duration-state-change ease-state-change">
+                  <span class="material-symbols-outlined text-[16px]" aria-hidden="true">library_add</span>
+                  <span data-design-text-token="label-md" class="font-label text-label-md">Pick Multiple</span>
+                </button>
+              </div>
+            </div>
+
+            <!-- Download Panel -->
+            <div id="launcher-download-pane" class="hidden flex-col gap-2">
+              <div class="flex items-center justify-between gap-2">
+                <h2 data-design-text-token="title-md" class="font-title text-title-md text-light-on-surface">Download from Telegram</h2>
+                <button type="button" class="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-light-surface-container-low text-light-on-surface hover:bg-light-surface-container">
+                  <span data-design-text-token="label-sm" class="font-label text-label-sm">4K Vault</span>
+                  <span class="material-symbols-outlined text-[15px]" aria-hidden="true">arrow_drop_down</span>
+                </button>
+              </div>
+              <input id="dl-link-input" type="text" placeholder="Paste t.me/ link or message ID..." class="w-full rounded-md bg-light-surface-container-low border border-light-outline-variant px-2.5 py-1.5 font-mono text-mono-sm text-light-on-surface placeholder:text-light-on-surface-variant focus:border-light-primary focus:ring-0">
+              <button id="queue-download-btn" type="button" class="w-full inline-flex items-center justify-center gap-1.5 px-3 py-1.5 rounded-full bg-light-primary text-light-on-primary hover:bg-light-primary-container transition-colors duration-state-change ease-state-change">
+                <span class="material-symbols-outlined text-[16px]" aria-hidden="true">download</span>
+                <span data-design-text-token="label-md" class="font-label text-label-md">Queue Download</span>
+              </button>
+            </div>
+          </article>
+        </section>
+
+        <!-- Active Transfers & History -->
+        <section aria-label="Active transfers and history" class="flex flex-col gap-3">
+          <div class="flex items-baseline justify-between gap-2">
+            <h2 data-design-text-token="headline-md" class="font-headline text-headline-md text-light-on-surface">Queue &amp; History</h2>
+            <span id="total-speed-badge" data-design-text-token="mono-sm" class="font-mono text-mono-sm text-light-primary tabular-nums">↓ 28.4 · ↑ 14.4 MB/s</span>
+          </div>
+
+          <!-- Direction + Status Filters & Bulk Actions -->
+          <div class="flex items-center justify-between gap-2">
+            <div class="flex items-center gap-1 overflow-x-auto">
+              <button type="button" data-dir-filter="all" aria-pressed="true" class="shrink-0 px-2.5 py-1 rounded-full bg-light-primary text-light-on-primary transition-colors duration-state-change ease-state-change">
+                <span data-design-text-token="label-sm" class="font-label text-label-sm">All</span>
+              </button>
+              <button type="button" data-dir-filter="download" aria-pressed="false" class="shrink-0 px-2.5 py-1 rounded-full bg-light-surface-container-high text-light-on-surface hover:bg-light-surface-container transition-colors duration-state-change ease-state-change">
+                <span data-design-text-token="label-sm" class="font-label text-label-sm">↓ Down</span>
+              </button>
+              <button type="button" data-dir-filter="upload" aria-pressed="false" class="shrink-0 px-2.5 py-1 rounded-full bg-light-surface-container-high text-light-on-surface hover:bg-light-surface-container transition-colors duration-state-change ease-state-change">
+                <span data-design-text-token="label-sm" class="font-label text-label-sm">↑ Up</span>
+              </button>
+              <button type="button" data-queue-filter="done" aria-pressed="false" class="shrink-0 px-2.5 py-1 rounded-full bg-light-surface-container-high text-light-on-surface hover:bg-light-surface-container transition-colors duration-state-change ease-state-change">
+                <span data-design-text-token="label-sm" class="font-label text-label-sm">Done</span>
+              </button>
+              <button type="button" data-queue-filter="failed" aria-pressed="false" class="shrink-0 px-2.5 py-1 rounded-full bg-light-surface-container-high text-light-on-surface hover:bg-light-surface-container transition-colors duration-state-change ease-state-change">
+                <span data-design-text-token="label-sm" class="font-label text-label-sm">Failed</span>
+              </button>
+            </div>
+            <div class="flex items-center gap-1 shrink-0">
+              <button id="pause-all-btn" type="button" aria-label="Pause all transfers" class="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-light-surface-container-lowest border border-light-outline-variant text-light-on-surface hover:bg-light-surface-container-low transition-colors duration-state-change ease-state-change">
+                <span id="pause-all-icon" class="material-symbols-outlined text-[14px]" aria-hidden="true">pause_circle</span>
+                <span id="pause-all-label" data-design-text-token="label-sm" class="font-label text-label-sm">Pause</span>
+              </button>
+              <button id="clear-history-btn" type="button" aria-label="Clear completed history" class="inline-flex items-center justify-center w-7 h-7 rounded-full bg-light-surface-container-lowest border border-light-outline-variant text-light-on-surface-variant hover:text-light-error hover:bg-light-surface-container-low transition-colors duration-state-change ease-state-change">
+                <span class="material-symbols-outlined text-[15px]" aria-hidden="true">delete_sweep</span>
+              </button>
+            </div>
+          </div>
+
+          <div id="queue-items-list" class="flex flex-col gap-3">
+            <!-- Active Download 1 -->
+            <article data-transfer-item data-status="active" data-direction="download" class="rounded-lg bg-light-surface-container-lowest p-4 flex flex-col gap-2.5 shadow-sm">
+              <div class="flex items-start justify-between gap-2">
+                <div class="min-w-0 flex flex-col gap-0.5">
+                  <h3 data-design-text-token="title-md" class="font-title text-title-md text-light-on-surface truncate">Dune_Part_Two_2160p.mkv</h3>
+                  <p data-transfer-sub data-design-text-token="mono-md" class="font-mono text-mono-md text-light-on-surface-variant tabular-nums">12.4 / 18.9 GB · 28.4 MB/s</p>
+                </div>
+                <div class="flex items-center gap-1 shrink-0">
+                  <button type="button" data-move-up aria-label="Prioritize transfer" class="w-8 h-8 rounded-full bg-light-surface-container-low text-light-on-surface-variant hover:bg-light-surface-container-high flex items-center justify-center">
+                    <span class="material-symbols-outlined text-[16px]" aria-hidden="true">arrow_upward</span>
+                  </button>
+                  <button type="button" data-toggle-pause aria-pressed="false" aria-label="Pause Dune Part Two download" class="w-8 h-8 rounded-full bg-light-surface-container-low text-light-primary hover:bg-light-surface-container-high flex items-center justify-center">
+                    <span class="material-symbols-outlined text-[18px]" aria-hidden="true">pause</span>
+                  </button>
+                  <button type="button" data-remove-item aria-label="Cancel transfer" class="w-8 h-8 rounded-full bg-light-surface-container-low text-light-on-surface-variant hover:text-light-error hover:bg-light-surface-container-high flex items-center justify-center">
+                    <span class="material-symbols-outlined text-[16px]" aria-hidden="true">close</span>
+                  </button>
+                </div>
+              </div>
+              <div class="w-full h-2 rounded-full bg-light-surface-container-high overflow-hidden">
+                <div class="h-full w-2/3 rounded-full bg-light-primary"></div>
+              </div>
+              <div class="flex items-center justify-between gap-2">
+                <span data-design-text-token="label-md" class="px-2.5 py-0.5 rounded-full bg-light-surface-container text-light-primary font-label text-label-md">↓ Download · @alex_media</span>
+                <span data-design-text-token="mono-sm" class="font-mono text-mono-sm text-light-on-surface-variant tabular-nums">ETA 03m 52s</span>
+              </div>
+            </article>
+
+            <!-- Active Upload 2 -->
+            <article data-transfer-item data-status="active" data-direction="upload" class="rounded-lg bg-light-surface-container-lowest p-4 flex flex-col gap-2.5 shadow-sm">
+              <div class="flex items-start justify-between gap-2">
+                <div class="min-w-0 flex flex-col gap-0.5">
+                  <h3 data-design-text-token="title-md" class="font-title text-title-md text-light-on-surface truncate">Project_Assets_v4.tar.zst</h3>
+                  <p data-transfer-sub data-design-text-token="mono-md" class="font-mono text-mono-md text-light-on-surface-variant tabular-nums">1.8 / 4.2 GB · 14.4 MB/s</p>
+                </div>
+                <div class="flex items-center gap-1 shrink-0">
+                  <button type="button" data-move-up aria-label="Prioritize transfer" class="w-8 h-8 rounded-full bg-light-surface-container-low text-light-on-surface-variant hover:bg-light-surface-container-high flex items-center justify-center">
+                    <span class="material-symbols-outlined text-[16px]" aria-hidden="true">arrow_upward</span>
+                  </button>
+                  <button type="button" data-toggle-pause aria-pressed="false" aria-label="Pause Project Assets upload" class="w-8 h-8 rounded-full bg-light-surface-container-low text-light-primary hover:bg-light-surface-container-high flex items-center justify-center">
+                    <span class="material-symbols-outlined text-[18px]" aria-hidden="true">pause</span>
+                  </button>
+                  <button type="button" data-remove-item aria-label="Cancel transfer" class="w-8 h-8 rounded-full bg-light-surface-container-low text-light-on-surface-variant hover:text-light-error hover:bg-light-surface-container-high flex items-center justify-center">
+                    <span class="material-symbols-outlined text-[16px]" aria-hidden="true">close</span>
+                  </button>
+                </div>
+              </div>
+              <div class="w-full h-2 rounded-full bg-light-surface-container-high overflow-hidden">
+                <div class="h-full w-5/12 rounded-full bg-light-secondary"></div>
+              </div>
+              <div class="flex items-center justify-between gap-2">
+                <span data-design-text-token="label-md" class="px-2.5 py-0.5 rounded-full bg-light-surface-container text-light-secondary font-label text-label-md">↑ Upload · @work_ops</span>
+                <span data-design-text-token="mono-sm" class="font-mono text-mono-sm text-light-on-surface-variant tabular-nums">ETA 02m 48s</span>
+              </div>
+            </article>
+
+            <!-- Failed Download with Retry / Remove -->
+            <article data-transfer-item data-status="failed" data-direction="download" class="rounded-lg bg-light-surface-container-lowest p-4 flex flex-col gap-2.5 shadow-sm">
+              <div class="flex items-start justify-between gap-2">
+                <div class="min-w-0 flex flex-col gap-0.5">
+                  <h3 data-design-text-token="title-md" class="font-title text-title-md text-light-on-surface truncate">Solaris_4K_HDR.mkv</h3>
+                  <p data-transfer-sub data-design-text-token="mono-md" class="font-mono text-mono-md text-light-error tabular-nums">↓ Download · DC5 reset · 6.2 / 24.1 GB</p>
+                </div>
+                <span data-design-text-token="mono-sm" class="shrink-0 px-2.5 py-0.5 rounded-full bg-light-error-container text-light-on-error-container font-mono text-mono-sm">Failed</span>
+              </div>
+              <div class="flex items-center justify-between gap-2 pt-1 border-t border-light-outline-variant">
+                <button type="button" data-retry-item class="inline-flex items-center gap-1 px-3 py-1 rounded-full bg-light-primary text-light-on-primary hover:bg-light-primary-container transition-colors duration-state-change ease-state-change">
+                  <span class="material-symbols-outlined text-[15px]" aria-hidden="true">refresh</span>
+                  <span data-design-text-token="label-sm" class="font-label text-label-sm">Retry</span>
+                </button>
+                <button type="button" data-remove-item aria-label="Remove failed transfer" class="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-light-surface-container-low text-light-on-surface-variant hover:text-light-error transition-colors duration-state-change ease-state-change">
+                  <span class="material-symbols-outlined text-[15px]" aria-hidden="true">delete_outline</span>
+                  <span data-design-text-token="label-sm" class="font-label text-label-sm">Remove</span>
+                </button>
+              </div>
+            </article>
+
+            <!-- Completed History Item 1 (Download) -->
+            <article data-transfer-item data-status="done" data-direction="download" class="rounded-lg bg-light-surface-container-lowest p-4 flex flex-col gap-2.5 shadow-sm">
+              <div class="flex items-start justify-between gap-2">
+                <div class="min-w-0 flex flex-col gap-0.5">
+                  <h3 data-design-text-token="title-md" class="font-title text-title-md text-light-on-surface truncate">Fallen_Angels_1080p.mkv</h3>
+                  <p data-design-text-token="mono-md" class="font-mono text-mono-md text-light-on-surface-variant tabular-nums">↓ Download · 8.6 GB · 11:14</p>
+                </div>
+                <span data-design-text-token="mono-sm" class="shrink-0 px-2.5 py-0.5 rounded-full bg-success text-on-success font-mono text-mono-sm">Done</span>
+              </div>
+              <div class="flex items-center justify-between gap-2 pt-1 border-t border-light-outline-variant">
+                <div class="flex items-center gap-1.5">
+                  <a href="../cinema-library/CinemaLibrary.html" class="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-light-surface-container text-light-primary hover:bg-light-primary hover:text-light-on-primary transition-colors duration-state-change ease-state-change">
+                    <span class="material-symbols-outlined text-[15px]" aria-hidden="true">play_arrow</span>
+                    <span data-design-text-token="label-sm" class="font-label text-label-sm">Stream</span>
+                  </a>
+                  <button type="button" aria-label="Forward to chat" class="w-7 h-7 rounded-full bg-light-surface-container-low text-light-on-surface-variant hover:text-light-primary flex items-center justify-center">
+                    <span class="material-symbols-outlined text-[15px]" aria-hidden="true">forward</span>
+                  </button>
+                  <button type="button" aria-label="Re-queue download" class="w-7 h-7 rounded-full bg-light-surface-container-low text-light-on-surface-variant hover:text-light-primary flex items-center justify-center">
+                    <span class="material-symbols-outlined text-[15px]" aria-hidden="true">replay</span>
+                  </button>
+                </div>
+                <button type="button" data-remove-item aria-label="Delete from history" class="w-7 h-7 rounded-full bg-light-surface-container-low text-light-on-surface-variant hover:text-light-error flex items-center justify-center">
+                  <span class="material-symbols-outlined text-[15px]" aria-hidden="true">delete_outline</span>
+                </button>
+              </div>
+            </article>
+          </div>
+      </section>
+    </main>
+
+    <!-- Bottom Navigation: Chat, Transfers, Sniffer, Settings -->
+    <nav aria-label="Primary navigation" class="fixed bottom-3 left-1/2 -translate-x-1/2 z-40 w-[calc(100%-32px)] max-w-[358px] rounded-full bg-light-inverse-surface text-light-inverse-on-surface p-1.5 shadow-lg grid grid-cols-4 gap-1">
+      <a href="../cinema-library/CinemaLibrary.html" class="flex flex-col items-center justify-center gap-0.5 py-1.5 rounded-full text-light-inverse-on-surface opacity-80 hover:opacity-100 transition-opacity duration-state-change ease-state-change">
+        <span class="material-symbols-outlined text-[20px]" aria-hidden="true">forum</span>
+        <span data-design-text-token="label-sm" class="font-label text-label-sm">Chat</span>
+      </a>
+      <a href="../multi-account-transfers/MultiAccountTransfers.html" aria-current="page" class="flex flex-col items-center justify-center gap-0.5 py-1.5 rounded-full bg-light-primary text-light-on-primary transition-colors duration-state-change ease-state-change">
+        <span class="material-symbols-outlined text-[20px]" style="font-variation-settings: &#39;FILL&#39; 1;" aria-hidden="true">swap_vert</span>
+        <span data-design-text-token="label-sm" class="font-label text-label-sm">Transfers</span>
+      </a>
+      <a href="../watchlist-sniffer/WatchlistSniffer.html" class="flex flex-col items-center justify-center gap-0.5 py-1.5 rounded-full text-light-inverse-on-surface opacity-80 hover:opacity-100 transition-opacity duration-state-change ease-state-change">
+        <span class="material-symbols-outlined text-[20px]" aria-hidden="true">radar</span>
+        <span data-design-text-token="label-sm" class="font-label text-label-sm">Sniffer</span>
+      </a>
+      <a href="../vault-theme-studio/VaultThemeStudio.html" class="flex flex-col items-center justify-center gap-0.5 py-1.5 rounded-full text-light-inverse-on-surface opacity-80 hover:opacity-100 transition-opacity duration-state-change ease-state-change">
+        <span class="material-symbols-outlined text-[20px]" aria-hidden="true">settings</span>
+        <span data-design-text-token="label-sm" class="font-label text-label-sm">Settings</span>
+      </a>
+    </nav>
+  </div>
+  <script>
+    (function () {
+      var list = document.getElementById('queue-items-list');
+      var upBtn = document.getElementById('mode-upload-btn');
+      var dlBtn = document.getElementById('mode-download-btn');
+      var upPane = document.getElementById('launcher-upload-pane');
+      var dlPane = document.getElementById('launcher-download-pane');
+      var dlInput = document.getElementById('dl-link-input');
+      var queueDlBtn = document.getElementById('queue-download-btn');
+      var allFilterChips = document.querySelectorAll('[data-dir-filter], [data-queue-filter]');
+      var pauseAllBtn = document.getElementById('pause-all-btn');
+      var pauseAllIcon = document.getElementById('pause-all-icon');
+      var pauseAllLabel = document.getElementById('pause-all-label');
+      var clearHistoryBtn = document.getElementById('clear-history-btn');
+      var allPaused = false;
+
+      function setLauncherMode(isUpload) {
+        upBtn.setAttribute('aria-selected', isUpload ? 'true' : 'false');
+        dlBtn.setAttribute('aria-selected', !isUpload ? 'true' : 'false');
+        upBtn.className = isUpload
+          ? 'py-1.5 rounded-full bg-light-surface-container-lowest text-light-on-surface shadow-sm inline-flex items-center justify-center gap-1 transition-colors duration-state-change ease-state-change'
+          : 'py-1.5 rounded-full text-light-on-surface-variant hover:text-light-on-surface inline-flex items-center justify-center gap-1 transition-colors duration-state-change ease-state-change';
+        dlBtn.className = !isUpload
+          ? 'py-1.5 rounded-full bg-light-surface-container-lowest text-light-on-surface shadow-sm inline-flex items-center justify-center gap-1 transition-colors duration-state-change ease-state-change'
+          : 'py-1.5 rounded-full text-light-on-surface-variant hover:text-light-on-surface inline-flex items-center justify-center gap-1 transition-colors duration-state-change ease-state-change';
+        upPane.classList.toggle('hidden', !isUpload);
+        upPane.classList.toggle('flex', isUpload);
+        dlPane.classList.toggle('hidden', isUpload);
+        dlPane.classList.toggle('flex', !isUpload);
+      }
+      if (upBtn && dlBtn) {
+        upBtn.addEventListener('click', function () { setLauncherMode(true); });
+        dlBtn.addEventListener('click', function () { setLauncherMode(false); });
+      }
+
+      if (queueDlBtn && list) {
+        queueDlBtn.addEventListener('click', function () {
+          var name = (dlInput && dlInput.value.trim()) ? dlInput.value.trim().split('/').pop() : 'Criterion_4K_Stream.mkv';
+          var card = document.createElement('article');
+          card.setAttribute('data-transfer-item', '');
+          card.setAttribute('data-status', 'active');
+          card.setAttribute('data-direction', 'download');
+          card.className = 'rounded-lg bg-light-surface-container-lowest p-4 flex flex-col gap-2.5 shadow-sm';
+          card.innerHTML = '<div class="flex items-start justify-between gap-2"><div class="min-w-0 flex flex-col gap-0.5"><h3 data-design-text-token="title-md" class="font-title text-title-md text-light-on-surface truncate"></h3><p data-design-text-token="mono-md" class="font-mono text-mono-md text-light-on-surface-variant tabular-nums">0.2 / 4.8 GB · 22.0 MB/s</p></div></div><div class="w-full h-2 rounded-full bg-light-surface-container-high overflow-hidden"><div class="h-full w-1/12 rounded-full bg-light-primary"></div></div><div class="flex items-center justify-between gap-2"><span data-design-text-token="label-md" class="px-2.5 py-0.5 rounded-full bg-light-surface-container text-light-primary font-label text-label-md">↓ Download · @alex_media</span><span data-design-text-token="mono-sm" class="font-mono text-mono-sm text-light-on-surface-variant tabular-nums">ETA 03m 30s</span></div>';
+          card.querySelector('h3').textContent = name;
+          list.prepend(card);
+          if (dlInput) dlInput.value = '';
+        });
+      }
+
+      allFilterChips.forEach(function (btn) {
+        btn.addEventListener('click', function () {
+          var dir = btn.getAttribute('data-dir-filter');
+          var st = btn.getAttribute('data-queue-filter');
+          allFilterChips.forEach(function (b) {
+            var active = b === btn;
+            b.setAttribute('aria-pressed', active ? 'true' : 'false');
+            b.className = active
+              ? 'shrink-0 px-2.5 py-1 rounded-full bg-light-primary text-light-on-primary transition-colors duration-state-change ease-state-change'
+              : 'shrink-0 px-2.5 py-1 rounded-full bg-light-surface-container-high text-light-on-surface hover:bg-light-surface-container transition-colors duration-state-change ease-state-change';
+          });
+          document.querySelectorAll('[data-transfer-item]').forEach(function (item) {
+            if (dir) {
+              item.classList.toggle('hidden', dir !== 'all' && item.getAttribute('data-direction') !== dir);
+            } else if (st) {
+              item.classList.toggle('hidden', item.getAttribute('data-status') !== st);
+            }
+          });
+        });
+      });
+
+      document.querySelectorAll('[data-toggle-pause]').forEach(function (btn) {
+        btn.addEventListener('click', function () {
+          var paused = btn.getAttribute('aria-pressed') === 'true';
+          btn.setAttribute('aria-pressed', paused ? 'false' : 'true');
+          btn.querySelector('.material-symbols-outlined').textContent = paused ? 'pause' : 'play_arrow';
+        });
+      });
+
+      document.querySelectorAll('[data-move-up]').forEach(function (btn) {
+        btn.addEventListener('click', function () {
+          var card = btn.closest('[data-transfer-item]');
+          if (card && card.previousElementSibling) {
+            list.insertBefore(card, card.previousElementSibling);
+          }
+        });
+      });
+
+      document.querySelectorAll('[data-remove-item]').forEach(function (btn) {
+        btn.addEventListener('click', function () {
+          var card = btn.closest('[data-transfer-item]');
+          if (card) card.remove();
+        });
+      });
+
+      document.querySelectorAll('[data-retry-item]').forEach(function (btn) {
+        btn.addEventListener('click', function () {
+          var card = btn.closest('[data-transfer-item]');
+          if (!card) return;
+          card.setAttribute('data-status', 'active');
+          var sub = card.querySelector('[data-transfer-sub]');
+          if (sub) {
+            sub.textContent = 'Retrying · 6.2 / 24.1 GB';
+            sub.classList.remove('text-light-error');
+            sub.classList.add('text-light-on-surface-variant');
+          }
+        });
+      });
+
+      if (pauseAllBtn) {
+        pauseAllBtn.addEventListener('click', function () {
+          allPaused = !allPaused;
+          pauseAllIcon.textContent = allPaused ? 'play_circle' : 'pause_circle';
+          pauseAllLabel.textContent = allPaused ? 'Resume' : 'Pause';
+          document.querySelectorAll('[data-toggle-pause]').forEach(function (btn) {
+            btn.setAttribute('aria-pressed', allPaused ? 'true' : 'false');
+            btn.querySelector('.material-symbols-outlined').textContent = allPaused ? 'play_arrow' : 'pause';
+          });
+        });
+      }
+
+      if (clearHistoryBtn) {
+        clearHistoryBtn.addEventListener('click', function () {
+          document.querySelectorAll('[data-transfer-item][data-status="done"]').forEach(function (card) {
+            card.remove();
+          });
+        });
+      }
+    })();
+  </script>
+
+
+</body></html>

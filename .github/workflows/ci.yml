@@ -130,7 +130,7 @@ jobs:
         run: |
           chmod +x gradlew || true
           ls -la gradlew
-          ./gradlew :app:testDebugUnitTest --no-daemon
+          ./gradlew :app:testPhoneDebugUnitTest --no-daemon
 
   security-scan:
     name: Secret & Hygiene Scan

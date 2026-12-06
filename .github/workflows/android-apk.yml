@@ -177,7 +177,7 @@ jobs:
 
       - name: Run Android Unit Tests
         working-directory: android
-        run: ./gradlew :app:testDebugUnitTest --no-daemon
+        run: ./gradlew :app:testPhoneDebugUnitTest --no-daemon
 
       - name: Configure Release Signing
         id: signing

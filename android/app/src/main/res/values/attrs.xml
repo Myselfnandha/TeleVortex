@@ -28,4 +28,5 @@
     <attr name="suiteErrorContainer" format="color" />
 <attr name="suiteOnSuccess" format="color" />
 <attr name="suiteOnError" format="color" />
+<attr name="suiteSurfaceContainer" format="color" />
 </resources>

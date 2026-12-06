@@ -4,9 +4,9 @@
     <string name="share_to_telegram">Upload to TG Power Suite</string>
 
     <!-- Bottom Navigation -->
-    <string name="nav_cinema">Cinema</string>
+    <string name="nav_chat">Chat</string>
     <string name="nav_transfers">Transfers</string>
-    <string name="nav_chats">Chats</string>
+    <string name="nav_sniffer">Sniffer</string>
     <string name="nav_settings">Settings</string>
 
     <!-- Notification Channels -->

@@ -30,12 +30,12 @@ import com.tgpowersuite.app.service.StreamingForegroundService
 import com.tgpowersuite.app.service.StreamingServiceState
 import com.tgpowersuite.app.ui.AuthDialogs
 import com.tgpowersuite.app.ui.ChatsFragment
-import com.tgpowersuite.app.ui.CinemaFragment
 import com.tgpowersuite.app.ui.GateState
 import com.tgpowersuite.app.ui.MainPlaybackHost
 import com.tgpowersuite.app.ui.MainSessionViewModel
 import com.tgpowersuite.app.ui.PlaybackSavedEvent
 import com.tgpowersuite.app.ui.SettingsFragment
+import com.tgpowersuite.app.ui.SnifferFragment
 import com.tgpowersuite.app.ui.ThemeManager
 import com.tgpowersuite.app.ui.TransfersFragment
 import com.tgpowersuite.app.ui.UiFormatters
@@ -47,11 +47,11 @@ class MainActivity : AppCompatActivity(), MainPlaybackHost {
     private lateinit var binding: ActivityMainBinding
     private val sessionVm: MainSessionViewModel by viewModels()
 
-    private lateinit var cinemaFragment: CinemaFragment
     private lateinit var transfersFragment: TransfersFragment
     private lateinit var chatsFragment: ChatsFragment
+    private lateinit var snifferFragment: SnifferFragment
     private lateinit var settingsFragment: SettingsFragment
-    private var activeTabId: Int = R.id.nav_cinema
+    private var activeTabId: Int = R.id.nav_chat
 
     // Slot 0 Gate Login state
     private enum class GateLoginStep { PHONE, OTP, TWO_FACTOR }
@@ -130,7 +130,7 @@ class MainActivity : AppCompatActivity(), MainPlaybackHost {
         applySystemBarInsets()
 
         if (savedInstanceState != null) {
-            activeTabId = savedInstanceState.getInt(STATE_ACTIVE_TAB, R.id.nav_cinema)
+            activeTabId = savedInstanceState.getInt(STATE_ACTIVE_TAB, R.id.nav_chat)
             askedNotificationPermission = savedInstanceState.getBoolean(STATE_ASKED_NOTIF, false)
             // Restore auth-gate login state.
             gateLoginStep = GateLoginStep.values()[savedInstanceState.getInt(STATE_GATE_STEP, GateLoginStep.PHONE.ordinal)]
@@ -263,20 +263,20 @@ class MainActivity : AppCompatActivity(), MainPlaybackHost {
 
         val fm = supportFragmentManager
         if (savedInstanceState == null) {
-            cinemaFragment = CinemaFragment()
             transfersFragment = TransfersFragment()
             chatsFragment = ChatsFragment()
+            snifferFragment = SnifferFragment()
             settingsFragment = SettingsFragment()
             fm.beginTransaction()
                 .add(R.id.fragmentContainer, settingsFragment, TAG_SETTINGS).hide(settingsFragment)
+                .add(R.id.fragmentContainer, snifferFragment, TAG_SNIFFER).hide(snifferFragment)
                 .add(R.id.fragmentContainer, chatsFragment, TAG_CHATS).hide(chatsFragment)
-                .add(R.id.fragmentContainer, transfersFragment, TAG_TRANSFERS).hide(transfersFragment)
-                .add(R.id.fragmentContainer, cinemaFragment, TAG_CINEMA)
+                .add(R.id.fragmentContainer, transfersFragment, TAG_TRANSFERS)
                 .commitNow()
         } else {
-            cinemaFragment = (fm.findFragmentByTag(TAG_CINEMA) as? CinemaFragment) ?: CinemaFragment()
             transfersFragment = (fm.findFragmentByTag(TAG_TRANSFERS) as? TransfersFragment) ?: TransfersFragment()
             chatsFragment = (fm.findFragmentByTag(TAG_CHATS) as? ChatsFragment) ?: ChatsFragment()
+            snifferFragment = (fm.findFragmentByTag(TAG_SNIFFER) as? SnifferFragment) ?: SnifferFragment()
             settingsFragment = (fm.findFragmentByTag(TAG_SETTINGS) as? SettingsFragment) ?: SettingsFragment()
             switchTabFragment(activeTabId)
         }
@@ -292,11 +292,12 @@ class MainActivity : AppCompatActivity(), MainPlaybackHost {
         activeTabId = itemId
         val target: Fragment = when (itemId) {
             R.id.nav_transfers -> transfersFragment
-            R.id.nav_chats -> chatsFragment
+            R.id.nav_chat -> chatsFragment
+            R.id.nav_sniffer -> snifferFragment
             R.id.nav_settings -> settingsFragment
-            else -> cinemaFragment
+            else -> chatsFragment
         }
-        val all = listOf(cinemaFragment, transfersFragment, chatsFragment, settingsFragment)
+        val all = listOf(transfersFragment, chatsFragment, snifferFragment, settingsFragment)
         val tx = supportFragmentManager.beginTransaction()
         for (frag in all) {
             if (frag === target) tx.show(frag) else tx.hide(frag)
@@ -314,7 +315,7 @@ class MainActivity : AppCompatActivity(), MainPlaybackHost {
             this,
             object : OnBackPressedCallback(true) {
                 override fun handleOnBackPressed() {
-                    if (activeTabId == R.id.nav_chats && chatsFragment.handleBackPressed()) {
+                    if (activeTabId == R.id.nav_chat && chatsFragment.handleBackPressed()) {
                         return
                     }
                     isEnabled = false
@@ -850,9 +851,9 @@ class MainActivity : AppCompatActivity(), MainPlaybackHost {
     }
 
     private companion object {
-        const val TAG_CINEMA = "tab_cinema"
         const val TAG_TRANSFERS = "tab_transfers"
         const val TAG_CHATS = "tab_chats"
+        const val TAG_SNIFFER = "tab_sniffer"
         const val TAG_SETTINGS = "tab_settings"
 
         const val STATE_ACTIVE_TAB = "state_active_tab"
